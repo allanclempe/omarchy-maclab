@@ -199,35 +199,54 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 		return refuse(http.StatusInternalServerError, "The lab could not read this Mac's handle. Try again.")
 	}
 	name := v.snapshot().Name
-	before, err := s.reports.AssignHandle(key, k.AccountID, k.Handle, replace, s.now())
-	var signedIn reports.ErrSignedInAs
+	by := credentialOf(r)
+	if by == nil {
+		return refuse(http.StatusForbidden, "Only a Maintainer assigns a Mac handle.")
+	}
+	before, err := s.reports.MacHandleOf(key)
 	switch {
-	case errors.As(err, &signedIn):
-		return refuse(http.StatusConflict, "%s is signed in as @%s from the Mac. Replace overwrites that: the Mac is signed out, and @%s is its handle, not validated.", name, signedIn.Handle, k.Handle)
 	case err != nil:
 		return err
+	case before.SignedIn && before.AccountID != k.AccountID && !replace:
+		return signedInAs(name, before.Handle, k.Handle)
 	case before.AccountID == k.AccountID && before.Handle == k.Handle:
 		return nil
+	}
+	// The record comes first: a change of a Mac's handle is never made
+	// without its line, and a record of one that then fails says so.
+	what := "set the Mac handle of " + name + " to"
+	if before.Handle != "" {
+		what = fmt.Sprintf("set the Mac handle of %s (was @%s) to", name, before.Handle)
+	}
+	line := recordLine{At: s.now(), ActorID: by.AccountID, Actor: by.Handle, What: what, AboutID: k.AccountID, About: k.Handle}
+	if err := s.store.addRecord(line); err != nil {
+		return err
+	}
+	if _, err = s.reports.AssignHandle(key, k.AccountID, k.Handle, replace, s.now()); err != nil {
+		line.At, line.What = s.now(), "could not set the Mac handle of "+name+" to"
+		if err := s.store.addRecord(line); err != nil {
+			s.log.Printf("the People record: %v", err)
+		}
+		var raced reports.ErrSignedInAs
+		if errors.As(err, &raced) {
+			return signedInAs(name, raced.Handle, k.Handle)
+		}
+		return err
 	}
 	// A Block that landed while this was on its way takes the handle off.
 	if now, err := s.store.knownPerson(k.AccountID); err == nil && now.Blocked {
 		s.handlesBlocked(k.AccountID)
 		return refuse(http.StatusConflict, "@%s is Blocked: a Blocked account is no Mac's handle.", k.Handle)
 	}
-	what := "set the Mac handle of " + name + " to"
-	if before.Handle != "" {
-		what = fmt.Sprintf("set the Mac handle of %s (was @%s) to", name, before.Handle)
-	}
-	by := credentialOf(r)
-	if by == nil {
-		return refuse(http.StatusForbidden, "Only a Maintainer assigns a Mac handle.")
-	}
-	if err := s.store.addRecord(recordLine{At: s.now(), ActorID: by.AccountID, Actor: by.Handle, What: what, AboutID: k.AccountID, About: k.Handle}); err != nil {
-		return err
-	}
 	s.agents.MacHandleAssigned(by.Handle, name, k.Handle, before.Handle)
 	s.macChanged(v)
 	return nil
+}
+
+// signedInAs is the refusal of a handle over a Mac signed in from the Mac
+// as another account.
+func signedInAs(mac, was, handle string) error {
+	return refuse(http.StatusConflict, "%s is signed in as @%s from the Mac. Replace overwrites that: the Mac is signed out, and @%s is its handle, not validated.", mac, was, handle)
 }
 
 // asksToBeForgotten reports whether the person has asked to be forgotten.

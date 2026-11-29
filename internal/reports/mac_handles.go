@@ -261,13 +261,17 @@ func (s *Store) AddMachineKey(deviceKey, machineID string, at time.Time) (bool, 
 		return false, err
 	}
 	if held == deviceKey {
-		return true, nil
+		// A key the Mac had before, used again, is its current key again.
+		if err := s.used(tx, machineID, at); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
 	}
 	if _, err := handleIn(tx, deviceKey); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`INSERT INTO mac_handle_keys (machine_id, device_key, created_at) VALUES (?, ?, ?)
-		ON CONFLICT (machine_id) DO UPDATE SET device_key = excluded.device_key, created_at = excluded.created_at`, machineID, deviceKey, at.UnixMicro()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mac_handle_keys (machine_id, device_key, created_at, used_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (machine_id) DO UPDATE SET device_key = excluded.device_key, created_at = excluded.created_at, used_at = excluded.used_at`, machineID, deviceKey, at.UnixMicro(), at.UnixMicro()); err != nil {
 		return false, err
 	}
 	if held != "" {
@@ -284,8 +288,23 @@ func (s *Store) AddMachineKey(deviceKey, machineID string, at time.Time) (bool, 
 	return true, tx.Commit()
 }
 
-// settle sets a Mac's state from its latest Machine key, the one tied to it
-// or signed in last: signed in, the Mac's handle is that sign-in's account;
+// used makes the Machine key its Mac's current key, as of at, and sets the
+// Mac's state from it. A key no Mac holds changes nothing.
+func (s *Store) used(tx *sql.Tx, machineID string, at time.Time) error {
+	var key string
+	err := tx.QueryRow(`UPDATE mac_handle_keys SET used_at = max(used_at, ?) WHERE machine_id = ? RETURNING device_key`, at.UnixMicro(), machineID).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.settle(tx, key, at)
+	return err
+}
+
+// settle sets a Mac's state from its current Machine key, the one tied to
+// it, signing a report or signed in last: signed in, the Mac's handle is that sign-in's account;
 // not, the handle stays and is not validated. It gives the Mac as it was.
 func (s *Store) settle(tx *sql.Tx, deviceKey string, at time.Time) (before *MacHandle, err error) {
 	before, err = handleIn(tx, deviceKey)
@@ -295,7 +314,7 @@ func (s *Store) settle(tx *sql.Tx, deviceKey string, at time.Time) (before *MacH
 	var account sql.NullInt64
 	var handle sql.NullString
 	err = tx.QueryRow(`SELECT s.account_id, s.handle FROM mac_handle_keys k LEFT JOIN mac_sign_ins s ON s.machine_id = k.machine_id
-		WHERE k.device_key = ? ORDER BY max(k.created_at, coalesce(s.updated_at, 0)) DESC, k.id DESC LIMIT 1`, deviceKey).Scan(&account, &handle)
+		WHERE k.device_key = ? ORDER BY max(k.used_at, coalesce(s.updated_at, 0)) DESC, k.id DESC LIMIT 1`, deviceKey).Scan(&account, &handle)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -326,7 +345,7 @@ func (s *Store) settleMachine(tx *sql.Tx, machineID string, at time.Time) (befor
 		if _, err := tx.Exec(`INSERT INTO mac_handles (device_key, standalone, updated_at) VALUES (?, 1, ?)`, key, at.UnixMicro()); err != nil {
 			return nil, nil, err
 		}
-		if _, err := tx.Exec(`INSERT INTO mac_handle_keys (machine_id, device_key, created_at) VALUES (?, ?, ?)`, machineID, key, at.UnixMicro()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO mac_handle_keys (machine_id, device_key, created_at, used_at) VALUES (?, ?, ?, ?)`, machineID, key, at.UnixMicro(), at.UnixMicro()); err != nil {
 			return nil, nil, err
 		}
 		if _, err := s.settle(tx, key, at); err != nil {

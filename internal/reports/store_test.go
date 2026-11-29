@@ -308,7 +308,7 @@ func TestWhatReportsDBHolds(t *testing.T) {
 	for table, want := range map[string]string{
 		"perf_macs":       "id mac_key kind board cpu_cores gpu_cores created_at",
 		"mac_handles":     "id device_key account_id handle signed_in on_team retired standalone updated_at",
-		"mac_handle_keys": "id machine_id device_key created_at",
+		"mac_handle_keys": "id machine_id device_key created_at used_at",
 		"perf_releases":   "id release_key kernel verdict position created_at",
 		"perf_values":     "id mac_key set_name side release_key macos_version macos_build metric value spread unit api capacity reason booted measured_at adds",
 	} {

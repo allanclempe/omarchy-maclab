@@ -312,3 +312,20 @@ func TestARenameStaysAndAReplaceSignsEveryKeyOut(t *testing.T) {
 		}
 	}
 }
+
+// A Mac's state is its current key's, the key used last: one that signed in
+// under key A, ran under an unsigned key B, then ran under A again is
+// validated again.
+func TestAnEarlierKeyUsedAgainIsTheCurrentKey(t *testing.T) {
+	h := newHandles(t)
+	h.team[1] = true
+	mac := h.mac(1, "ada", "key-a")
+	h.signIn("key-a", 1, "ada")
+	h.is(mac, "ada", HandleValidated)
+	h.key(mac, "key-b")
+	h.is(mac, "ada", HandleNotValidated)
+	h.key(mac, "key-a")
+	h.is(mac, "ada", HandleValidated)
+	h.key(mac, "key-b")
+	h.is(mac, "ada", HandleNotValidated)
+}

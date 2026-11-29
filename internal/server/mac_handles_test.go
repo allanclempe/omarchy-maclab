@@ -171,3 +171,33 @@ func TestASignInFromTheMacReplacesItsHandle(t *testing.T) {
 		t.Errorf("the People record: %q", got)
 	}
 }
+
+// A handle change is never made without its People record line: when the
+// line cannot be written, the handle stays and "Agents" is told nothing.
+func TestAHandleChangeIsNotMadeWithoutItsRecord(t *testing.T) {
+	l := publishLab(t, nil)
+	ravi := l.lrMaintainer()
+	l.signedIn(graceID)
+	v := l.lrMac("m2-max", "j416c", nil)
+	agents := l.toldAgents()
+	if _, err := l.s.store.db.Exec(`ALTER TABLE people_record RENAME TO people_record_away`); err != nil {
+		t.Fatal(err)
+	}
+	if w := ravi.form("/macs/m2-max/handle", "handle", "grace", "back", "mac"); w.Code == http.StatusSeeOther {
+		t.Fatal("the handle was assigned with no record")
+	}
+	l.handleIs(v, "", reports.HandleNone)
+	if got := agents.lines(); len(got) != 0 {
+		t.Errorf(`"Agents" was told %q`, got)
+	}
+	if _, err := l.s.store.db.Exec(`ALTER TABLE people_record_away RENAME TO people_record`); err != nil {
+		t.Fatal(err)
+	}
+	if w := ravi.form("/macs/m2-max/handle", "handle", "grace", "back", "mac"); w.Code != http.StatusSeeOther {
+		t.Fatalf("the retry: %d %s", w.Code, refusalIn(w.Body.String()))
+	}
+	l.handleIs(v, "grace", reports.HandleNotValidated)
+	if got := l.recordLines(1); len(got) != 1 || got[0] != "@ravi set the Mac handle of m2-max to @grace" {
+		t.Errorf("the People record: %q", got)
+	}
+}
