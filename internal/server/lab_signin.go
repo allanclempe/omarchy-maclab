@@ -210,14 +210,12 @@ func (s *Server) hLabSignInWait(w http.ResponseWriter, r *http.Request) {
 	}
 	wait := waitFor(r, "wait", 25*time.Second)
 	s.held(w, r, func() (any, error) {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
 		select {
 		case <-t.done:
 			return t.view, nil
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
-		case <-timer.C:
+		case <-s.clock().After(wait):
 		}
 		if t.ended() {
 			return t.view, nil
@@ -301,21 +299,29 @@ func (s *Server) labSignIn(ctx context.Context, t *labSignIn, who githubIdentity
 	if err := s.maySignIn(v, &p); err != nil {
 		return refused("%v", err)
 	}
-	// A forgetting waits for a sign-in under way, and the other way round.
-	s.forgetting.RLock()
-	defer s.forgetting.RUnlock()
-	key := s.macHandleKey(v)
-	if key == "" {
-		return refused("The lab could not read %s's handle. Try again.%s", t.mac, unchanged)
+	// The handle is read before the Mac is asked, so that a refusal costs
+	// the Mac nothing, and again once it has answered.
+	handle := func() (*reports.MacHandle, bool, *api.MacSignIn) {
+		key := s.macHandleKey(v)
+		if key == "" {
+			r := refused("The lab could not read %s's handle. Try again.%s", t.mac, unchanged)
+			return nil, false, &r
+		}
+		before, err := s.reports.MacHandleOf(key)
+		if err != nil {
+			s.log.Printf("lab sign-in of %s: %v", t.mac, err)
+			r := refused("The lab could not read %s's handle. Try again.%s", t.mac, unchanged)
+			return nil, false, &r
+		}
+		replacing := before.Handle != "" && before.AccountID != who.ID
+		if replacing && !t.replace {
+			r := refused("%s's handle is @%s, and you signed in as @%s. To make @%s its handle, run lab sign-in %s --replace.%s", t.mac, before.Handle, who.Login, who.Login, t.mac, unchanged)
+			return nil, false, &r
+		}
+		return before, replacing, nil
 	}
-	before, err := s.reports.MacHandleOf(key)
-	if err != nil {
-		s.log.Printf("lab sign-in of %s: %v", t.mac, err)
-		return refused("The lab could not read %s's handle. Try again.%s", t.mac, unchanged)
-	}
-	replacing := before.Handle != "" && before.AccountID != who.ID
-	if replacing && !t.replace {
-		return refused("%s's handle is @%s, and you signed in as @%s. To make @%s its handle, run lab sign-in %s --replace.%s", t.mac, before.Handle, who.Login, who.Login, t.mac, unchanged)
+	if _, _, no := handle(); no != nil {
+		return *no
 	}
 
 	// The challenge goes as the person's command: a Volunteer's Mac signs
@@ -343,6 +349,26 @@ func (s *Server) labSignIn(ctx context.Context, t *labSignIn, who githubIdentity
 	if err != nil {
 		s.log.Printf("lab sign-in of %s: the Mac's answer: %v", t.mac, err)
 		return refused("%s's answer is no signature of the lab's challenge (%v).%s", t.mac, err, unchanged)
+	}
+
+	// A forgetting waits for a sign-in under way, and the other way round;
+	// the Mac's answer is not waited for under it. What may have changed
+	// meanwhile is asked again.
+	s.forgetting.RLock()
+	defer s.forgetting.RUnlock()
+	if p, err = s.person(who.ID); err != nil {
+		s.log.Printf("lab sign-in of %s as @%s: %v", t.mac, who.Login, err)
+		return refused("The lab could not read who you are. Try again.%s", unchanged)
+	}
+	if err := s.maySignIn(v, &p); err != nil {
+		return refused("%v", err)
+	}
+	if v.snapshot().ID != t.device {
+		return refused("%s has left the lab.%s", t.mac, unchanged)
+	}
+	before, replacing, no := handle()
+	if no != nil {
+		return *no
 	}
 
 	// The record comes first, as for an assignment: a change of a Mac's
