@@ -35,6 +35,9 @@ type Report struct {
 	LabJob         string
 	AskedHandle    string
 	AskedAccountID int64
+	// Mac is the handle of the Mac the report's Machine key is of, as it is
+	// now; nil when no Mac holds the key.
+	Mac *MacHandle
 
 	deletionTokenDigest string
 	// signedInForgotten and askedForgotten mark a person since Forgotten
@@ -140,7 +143,14 @@ func scanReport(row scanner) (*Report, error) {
 
 // Report is the report with that public id, hidden or not, or ErrNoReport.
 func (s *Store) Report(publicID string) (*Report, error) {
-	return scanReport(s.db.QueryRow(`SELECT `+reportColumns+` FROM reports WHERE public_id = ?`, publicID))
+	report, err := scanReport(s.db.QueryRow(`SELECT `+reportColumns+` FROM reports WHERE public_id = ?`, publicID))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.withHandles([]*Report{report}); err != nil {
+		return nil, err
+	}
+	return report, nil
 }
 
 // Stored is a report just stored. DeletionToken is the secret of its
@@ -163,9 +173,9 @@ type Lab struct {
 	Job       string
 	Handle    string
 	AccountID int64
-	// Machine is the machine id the lab recorded for the job's Mac, "" when
-	// it has none yet: a report signed by another Machine key is refused.
-	Machine string
+	// Device is the device key of the job's Mac, "" for none: a report
+	// signed by a Machine key another Mac holds is refused.
+	Device string
 }
 
 // held tells of the report with that digest: whether the lab has stored it,
@@ -241,6 +251,13 @@ func (s *Store) add(judged *Judged, at time.Time, onMTeam func(accountID int64) 
 	}
 	if _, err := tx.Exec(`UPDATE report_digests SET report_id = ? WHERE digest = ?`, id, digest); err != nil {
 		return nil, "", false, err
+	}
+	// The key that signed a report its Mac sent is the Mac's current key; a
+	// lab job's was made so when the lab collected it.
+	if lab == nil {
+		if err := s.used(tx, judged.MachineID, at); err != nil {
+			return nil, "", false, err
+		}
 	}
 	return stored, "", false, tx.Commit()
 }

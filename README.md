@@ -1382,7 +1382,8 @@ disruptive sections (lid, Wi-Fi reload) don't happen. The run takes 1 to 3 minut
     who deleted it and when, and the lab does not publish that job again.
   - Reports shows Maintainers how each report arrived: by the Mac's own tool,
     or by the lab with the job and who asked. A lab run's public page says
-    "run by the lab" and names nobody.
+    "run by the lab" and names nobody who asked; like every report, it shows
+    its Mac's handle (ADR 0006).
   - With Preview on, the lab publishes nothing.
 
 ```sh

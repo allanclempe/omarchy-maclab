@@ -259,6 +259,8 @@ type Server struct {
 	// under its Mac's auditMu, and held by a forgetting's sweep of them: a
 	// Mac that Joins during the sweep waits as an enrolled one does.
 	auditWrite sync.RWMutex
+	// handlesMu makes a Mac's handle row once (macHandleKey).
+	handlesMu sync.Mutex
 	// retiredAudit is where labd's copy of each Mac retired since it started
 	// keeps its Audit log, under mu (access.go).
 	retiredAudit map[*dev]string
@@ -450,6 +452,7 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 			github = macSignInGitHub{cfg.GitHub}
 		}
 		s.macSignIns = reports.NewMacSignIns(rep, rules, s.now, github, macSignInPeople{s})
+		s.macSignIns.OnReplaced = s.handleReplaced
 	}
 	if s.site, err = web.New(s.basePath()); err != nil {
 		return nil, err
@@ -503,6 +506,7 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		}
 		go s.deviceLoop(v)
 	}
+	s.seedMacHandles()
 	s.adoptReleases()
 	s.publishPerf()
 	s.termsTookEffect()
@@ -1379,7 +1383,10 @@ type DeviceView struct {
 	// TermsWaiting is whether the Mac takes nothing from the lab until its
 	// Volunteer accepts the lab's changed terms on My Macs.
 	TermsWaiting bool `json:"terms_waiting,omitempty"`
-	// SignIn is why a Lab-owned Mac's runs are Community runs (signInGap),
+	// MacHandle is the Mac's GitHub handle and its state, as everyone sees
+	// it; nil on the stream.
+	MacHandle *api.MacHandle `json:"mac_handle,omitempty"`
+	// SignIn is why a Lab-owned Mac's runs are Community runs (macHandleGap),
 	// told to Maintainers; "" when they are Verified runs.
 	SignIn string `json:"sign_in,omitempty"`
 }
@@ -1438,6 +1445,27 @@ func (s *Server) hPatchDevice(w http.ResponseWriter, r *http.Request) {
 		var err error
 		if link, err = volunteerLogin(*p.VolunteerLogin); err != nil {
 			httpErr(w, 400, "%v", err)
+			return
+		}
+	}
+	if p.VolunteerLogin != nil && (p.Handle != nil || p.Refresh) {
+		httpErr(w, 400, "a Mac's handle is set on its own, not with a linked login")
+		return
+	}
+	if p.Handle != nil && p.Refresh {
+		httpErr(w, 400, "--handle reads the handle from GitHub already: give it without --refresh")
+		return
+	}
+	if p.Handle != nil || p.Refresh {
+		var err error
+		if p.Handle != nil {
+			err = s.assignHandle(r, v, *p.Handle, p.Replace)
+		}
+		if err == nil && p.Refresh {
+			err = s.refreshHandle(r.Context(), v)
+		}
+		if err != nil {
+			httpErr(w, statusOr500(err), "%v", err)
 			return
 		}
 	}

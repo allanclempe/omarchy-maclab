@@ -167,10 +167,13 @@ func TestTheRulesAreTheSpecs(t *testing.T) {
 	public, bypass, guard := cache[0], cache[1], cache[2]
 	px := public["expression"].(string)
 	const token = `any(lower(http.request.headers.names[*])[*] eq "authorization")`
-	for _, want := range []string{onLab, `not http.cookie contains "lab_session="`, `not ` + token, `"/terms"`, `"/privacy"`, `"/install"`} {
+	for _, want := range []string{onLab, `not http.cookie contains "lab_session="`, `not ` + token, `"/terms"`, `"/install"`} {
 		if !strings.Contains(px, want) {
 			t.Errorf("the public pages' cache rule lacks %s", want)
 		}
+	}
+	if strings.Contains(px, `"/privacy"`) {
+		t.Error("the public pages' cache rule names /privacy, which is gone")
 	}
 	// Under /api/ the rule names the exports and nothing else: each by its
 	// whole path, never a prefix.

@@ -63,6 +63,6 @@
 {{with .ForgetRefused}}<p class="flash flash-alert" role="alert">{{.}}</p>
 {{end}}{{if .ForgetAsked}}<p>You asked to be forgotten on {{.ForgetAsked}}. A Maintainer carries it out by {{.ForgetBy}}.</p>
 {{else}}<p>{{template "take" ($.Take "/me/forget" "Ask to be forgotten" "Ask to be forgotten: a Maintainer erases what the lab keeps of you within 30 days. It cannot be undone")}}</p>
-<p class="dim">Your record, sessions, Lab tokens, Leases and Mac sign-ins go, and your Macs leave the lab; your reports stay without your name. The <a href="{{href "/privacy"}}">privacy statement</a> says what is kept.</p>
+<p class="dim">Your record, sessions, Lab tokens, Leases and Mac sign-ins go, and your Macs leave the lab; your reports stay without your name.</p>
 {{end}}</section>
 {{end}}{{end}}
