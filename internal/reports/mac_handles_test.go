@@ -350,3 +350,37 @@ func TestSigningOutTheCurrentKeyLeavesItCurrent(t *testing.T) {
 	}
 	h.is(mac, "ada", HandleNotValidated)
 }
+
+// A sign-in from the lab ties its key and signs it in only while the Mac's
+// handle is the one the person was asked about; a handle changed meanwhile
+// changes nothing, and a key another Mac holds is refused.
+func TestASignInFromTheLabReplacesOnlyTheHandleItWasAskedAbout(t *testing.T) {
+	h := newHandles(t)
+	mac := h.mac(10, "owner", "key:a")
+	asked := h.of(mac)
+	h.signIn("key:a", 20, "grace") // from the Mac, after the person was asked
+	if _, err := h.store.signInFromLab(mac, "key:b", 30, "ravi", asked.AccountID, asked.Handle, h.tick()); !errors.Is(err, ErrHandleChanged) {
+		t.Fatalf("over a handle changed meanwhile: %v", err)
+	}
+	if got := h.of(mac); got.Handle != "grace" || !got.SignedIn {
+		t.Errorf("the handle after a refused sign-in: %+v", got)
+	}
+	if key, _ := h.store.DeviceKeyOf("key:b"); key != "" {
+		t.Errorf("a refused sign-in tied its key to %q", key)
+	}
+
+	now := h.of(mac)
+	if _, err := h.store.signInFromLab(mac, "key:b", 30, "ravi", now.AccountID, now.Handle, h.tick()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.of(mac); got.Handle != "ravi" || got.AccountID != 30 || !got.SignedIn {
+		t.Errorf("the handle after the sign-in: %+v", got)
+	}
+	other := h.mac(40, "linus", "key:c")
+	if _, err := h.store.signInFromLab(mac, "key:c", 30, "ravi", 30, "ravi", h.tick()); !errors.Is(err, ErrAnotherMacsKey) {
+		t.Errorf("another Mac's key: %v", err)
+	}
+	if got := h.of(other); got.Handle != "linus" {
+		t.Errorf("the other Mac: %+v", got)
+	}
+}

@@ -451,21 +451,31 @@ func (s *Server) labSignIn(ctx context.Context, t *labSignIn, who githubIdentity
 		}
 		return refused("%s", why)
 	}
-	if !s.bindKey(v, d.ID, machineID, true) {
-		return failed(fmt.Sprintf("The Machine key %s signed with is another Mac's, so it was not signed in.", t.mac))
-	}
-	if held, err := s.reports.DeviceKeyOf(machineID); err != nil || held == "" || held != v.snapshot().DeviceKey {
-		s.log.Printf("lab sign-in of %s: its Machine key is not tied to it (%v)", t.mac, err)
-		return failed("The lab could not tie the Machine key to " + t.mac + ". Try again.")
-	}
-	_, verified, err := s.macSignIns.SignInMachine(machineID, who.ID, who.Login)
+	// The key is tied to the Mac and signed in in one go, and only while
+	// the handle is the one read above: a sign-in from the Mac, or a report,
+	// that changed it meanwhile makes this one refused. A key of another
+	// install of the Mac, signed in as someone else, is no change of its
+	// own: the one change is this sign-in's, in the line above.
+	verified, err := s.macSignIns.SignInFromLab(before.DeviceKey, machineID, who.ID, who.Login, before)
 	switch {
+	case errors.Is(err, reports.ErrHandleChanged):
+		return failed(fmt.Sprintf("%s's handle changed while it was being signed in. Nothing was changed: run lab sign-in again.", t.mac))
+	case errors.Is(err, reports.ErrAnotherMacsKey):
+		return failed(fmt.Sprintf("The Machine key %s signed with is another Mac's, so it was not signed in.", t.mac))
 	case errors.Is(err, reports.ErrBlocked):
 		return failed(blockedSentence)
 	case err != nil:
 		s.log.Printf("lab sign-in of %s as @%s: %v", t.mac, who.Login, err)
 		return failed("The lab could not sign " + t.mac + " in. Try again.")
 	}
+	// The key signed with now is the Mac's machine id, as a collected
+	// report's is.
+	v.mu.Lock()
+	if v.d.ID == d.ID && !v.forgotten && v.d.MachineID != machineID {
+		v.d.MachineID = machineID
+		v.saveLocked()
+	}
+	v.mu.Unlock()
 	was := ""
 	if replacing {
 		was = before.Handle

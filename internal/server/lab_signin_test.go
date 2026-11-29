@@ -26,6 +26,8 @@ type macAgent struct {
 	key   string
 	quiet bool
 	got   []api.Command
+	// first, when set, runs once, as the Mac takes its first challenge.
+	first func()
 }
 
 func (l *signInLab) answersSignIn(v *dev, key string) *macAgent {
@@ -57,7 +59,12 @@ func (l *signInLab) answersSignIn(v *dev, key string) *macAgent {
 				if c.Kind == api.CmdSignIn {
 					m.mu.Lock()
 					m.got = append(m.got, c)
+					first := m.first
+					m.first = nil
 					m.mu.Unlock()
+					if first != nil {
+						first()
+					}
 					var args api.SignInChallenge
 					json.Unmarshal(c.Args, &args)
 					k := macKey(key)
@@ -432,5 +439,63 @@ func TestALabSignInsIDStaysOutOfTheLogs(t *testing.T) {
 		if got := secretFreePath(path); got != want {
 			t.Errorf("%s is logged as %s, want %s", path, got, want)
 		}
+	}
+}
+
+// A sign-in from the Mac that changes its handle while the Mac answers the
+// lab's challenge is what --replace is asked about: without it the lab's
+// sign-in is refused, and the record names the handle the Mac has.
+func TestASignInFromTheMacMeanwhileIsNotOverwritten(t *testing.T) {
+	l := publishLab(t, nil)
+	ravi := l.lrMaintainer()
+	l.signedIn(graceID)
+	v := l.lrMac("m2-max", "j416c", nil)
+	if _, err := l.s.omtPublish(l.ran("j-base", "m2-max", 0, nil, func(j *api.Job) { j.Spec.Baseline, j.DeviceID = true, "d-m2-max" }), Person{}); err != nil {
+		t.Fatal(err)
+	}
+	mac := l.answersSignIn(v, "m2-max")
+	mac.mu.Lock()
+	mac.first = func() { l.macSignIn("m2-max", graceID) }
+	mac.mu.Unlock()
+	ticket := ravi.mustStartSignIn("m2-max", false)
+	if w := l.browser().gitHubAt(ticket.URL, maintainerID); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "m2-max's handle is @grace") {
+		t.Errorf("a lab sign-in over a sign-in from the Mac meanwhile: %d %s", w.Code, w.Body)
+	}
+	l.handleIs(v, "grace", reports.HandleNotOnTeam)
+	if len(l.macSignIns(maintainerID)) != 0 {
+		t.Error("the lab's sign-in overwrote the Mac's own")
+	}
+}
+
+// When the key the Mac signs with is another install's, signed in from the
+// Mac as someone else, the lab's sign-in is the one change: one People
+// record line, the person's, naming the handle the Mac showed.
+func TestALabSignInWithAnotherInstallsKeyIsOneChange(t *testing.T) {
+	l := publishLab(t, nil)
+	ravi := l.lrMaintainer()
+	v := l.lrMac("m2-max", "j416c", nil)
+	if _, err := l.s.omtPublish(l.ran("j-base", "m2-max", 0, nil, func(j *api.Job) { j.Spec.Baseline, j.DeviceID = true, "d-m2-max" }), Person{}); err != nil {
+		t.Fatal(err)
+	}
+	l.mustMacSignIn("m2-max", graceID)
+	// The other install signed in as edith before the lab knew its key.
+	l.mustMacSignIn("m2-max-other", edithID)
+	l.handleIs(v, "grace", reports.HandleNotOnTeam)
+	l.answersSignIn(v, "m2-max-other")
+	ravi.labToken()
+	agents := l.toldAgents()
+	ticket := ravi.mustStartSignIn("m2-max", true)
+	if w := l.browser().gitHubAt(ticket.URL, maintainerID); w.Code != http.StatusOK {
+		t.Fatalf("lab sign-in: %d %s", w.Code, w.Body)
+	}
+	l.handleIs(v, "ravi", reports.HandleValidated)
+	if got := l.recordLines(2); len(got) != 2 || got[0] != "@ravi signed m2-max in from the lab, replacing its Mac handle @grace" || strings.Contains(got[1], "edith") {
+		t.Errorf("the People record: %q", got)
+	}
+	if got := signInLines(agents); len(got) != 1 {
+		t.Errorf(`"Agents" was told %q`, got)
+	}
+	if got := v.snapshot().MachineID; got != machineIDOf(t, "m2-max-other") {
+		t.Errorf("the Mac's machine id is %q", got)
 	}
 }

@@ -269,6 +269,14 @@ func (s *Store) addMachineKey(deviceKey, machineID string, at time.Time, use boo
 		return false, err
 	}
 	defer tx.Rollback()
+	if ok, err := s.addMachineKeyIn(tx, deviceKey, machineID, at, use); err != nil || !ok {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// addMachineKeyIn is addMachineKey in tx.
+func (s *Store) addMachineKeyIn(tx *sql.Tx, deviceKey, machineID string, at time.Time, use bool) (bool, error) {
 	held, free, err := keyFree(tx, deviceKey, machineID)
 	if err != nil || !free {
 		return false, err
@@ -281,7 +289,7 @@ func (s *Store) addMachineKey(deviceKey, machineID string, at time.Time, use boo
 		if _, _, err := s.used(tx, machineID, at); err != nil {
 			return false, err
 		}
-		return true, tx.Commit()
+		return true, nil
 	}
 	if _, err := handleIn(tx, deviceKey); err != nil {
 		return false, err
@@ -301,7 +309,7 @@ func (s *Store) addMachineKey(deviceKey, machineID string, at time.Time, use boo
 	if _, err := s.settle(tx, deviceKey, at); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, nil
 }
 
 // used makes the Machine key its Mac's current key, as of at, and sets the

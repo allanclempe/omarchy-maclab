@@ -110,6 +110,14 @@ func (s *Store) signIn(machineID string, accountID int64, handle string, at time
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	if signIn, was, err = s.signInIn(tx, machineID, accountID, handle, at); err != nil {
+		return nil, nil, err
+	}
+	return signIn, was, tx.Commit()
+}
+
+// signInIn is signIn in tx.
+func (s *Store) signInIn(tx *sql.Tx, machineID string, accountID int64, handle string, at time.Time) (signIn *SignIn, was *MacHandle, err error) {
 	now := at.UnixMicro()
 	signIn, err = scanSignIn(tx.QueryRow(`INSERT INTO mac_sign_ins (machine_id, account_id, handle, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (machine_id) DO UPDATE SET account_id = excluded.account_id, handle = excluded.handle,
@@ -129,7 +137,48 @@ func (s *Store) signIn(machineID string, accountID int64, handle string, at time
 	if was, _, err = s.settleMachine(tx, machineID, at); err != nil {
 		return nil, nil, err
 	}
-	return signIn, was, tx.Commit()
+	return signIn, was, nil
+}
+
+// ErrHandleChanged is a sign-in from the lab refused because the Mac's
+// handle is no longer the one it was asked about.
+var ErrHandleChanged = errors.New("reports: the Mac's handle changed")
+
+// ErrAnotherMacsKey is a sign-in from the lab refused because the Machine
+// key that signed is another enrolled Mac's.
+var ErrAnotherMacsKey = errors.New("reports: " + AnotherMachineKey)
+
+// signInFromLab ties the Machine key to the Mac with that device key, as
+// its current key, and signs it in as the person, in one transaction, only
+// while the Mac's handle is still wasAccount and wasHandle (0 and "" for
+// none): what the person was asked about is what is replaced. A key whose
+// own sign-in tells another account is not announced: the one change is
+// this sign-in's.
+func (s *Store) signInFromLab(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, at time.Time) (*SignIn, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	before, err := handleIn(tx, deviceKey)
+	if err != nil {
+		return nil, err
+	}
+	if before.AccountID != wasAccount || before.Handle != wasHandle {
+		return nil, ErrHandleChanged
+	}
+	ok, err := s.addMachineKeyIn(tx, deviceKey, machineID, at, true)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrAnotherMacsKey
+	}
+	signIn, _, err := s.signInIn(tx, machineID, accountID, handle, at)
+	if err != nil {
+		return nil, err
+	}
+	return signIn, tx.Commit()
 }
 
 // SignInOf is the sign-in of the Mac with that machine id, nil for none.
@@ -413,6 +462,40 @@ func (m *MacSignIns) SignInMachine(machineID string, accountID int64, handle str
 		return nil, false, ErrBlocked
 	}
 	return was, m.people.OnMTeam(accountID), nil
+}
+
+// SignInFromLab is SignInMachine for `lab sign-in`: the key is tied to
+// the Mac with that device key and signed in, in one transaction, and only
+// while the Mac's handle is still was's (nil for none); otherwise
+// ErrHandleChanged, or ErrAnotherMacsKey for a key another Mac holds, and
+// nothing changed.
+func (m *MacSignIns) SignInFromLab(deviceKey, machineID string, accountID int64, handle string, was *MacHandle) (verified bool, err error) {
+	blocked, err := m.people.Know(accountID, handle)
+	if err != nil {
+		return false, err
+	}
+	if blocked {
+		return false, ErrBlocked
+	}
+	var wasAccount int64
+	var wasHandle string
+	if was != nil {
+		wasAccount, wasHandle = was.AccountID, was.Handle
+	}
+	signIn, err := m.store.signInFromLab(deviceKey, machineID, accountID, handle, wasAccount, wasHandle, m.now())
+	if err != nil {
+		return false, err
+	}
+	if m.people.Blocked(accountID) {
+		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
+			return false, err
+		}
+		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
+			return false, err
+		}
+		return false, ErrBlocked
+	}
+	return m.people.OnMTeam(accountID), nil
 }
 
 // NamespaceLabSignIn is the SSHSIG namespace of what lab-agent signs for
