@@ -376,6 +376,17 @@ func TestASignInFromTheLabReplacesOnlyTheHandleItWasAskedAbout(t *testing.T) {
 	if got := h.of(mac); got.Handle != "ravi" || got.AccountID != 30 || !got.SignedIn {
 		t.Errorf("the handle after the sign-in: %+v", got)
 	}
+	// Another key of the Mac signed in later, in the same tick of the
+	// clock, does not keep the handle from the lab's sign-in.
+	h.signIn("key:a", 20, "grace")
+	h.now = h.now.Add(-time.Minute)
+	now = h.of(mac)
+	if _, err := h.store.signInFromLab(mac, "key:b", 30, "ravi", now.AccountID, now.Handle, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.of(mac); got.Handle != "ravi" || !got.SignedIn {
+		t.Errorf("the handle after a sign-in older than another key's: %+v", got)
+	}
 	other := h.mac(40, "linus", "key:c")
 	if _, err := h.store.signInFromLab(mac, "key:c", 30, "ravi", 30, "ravi", h.tick()); !errors.Is(err, ErrAnotherMacsKey) {
 		t.Errorf("another Mac's key: %v", err)

@@ -178,6 +178,16 @@ func (s *Store) signInFromLab(deviceKey, machineID string, accountID int64, hand
 	if err != nil {
 		return nil, err
 	}
+	// The key just signed in is the Mac's current key, later than any other
+	// of its keys even within one tick of the clock.
+	if _, err := tx.Exec(`UPDATE mac_handle_keys SET used_at = 1 + (SELECT max(max(k.used_at, coalesce(s.updated_at, 0)))
+		FROM mac_handle_keys k LEFT JOIN mac_sign_ins s ON s.machine_id = k.machine_id WHERE k.device_key = ?)
+		WHERE machine_id = ?`, deviceKey, machineID); err != nil {
+		return nil, err
+	}
+	if _, err := s.settle(tx, deviceKey, at); err != nil {
+		return nil, err
+	}
 	return signIn, tx.Commit()
 }
 
