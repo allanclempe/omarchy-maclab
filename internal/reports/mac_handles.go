@@ -205,15 +205,16 @@ func handleArgs(accountID int64, handle string) (any, any) {
 
 // EnsureMac makes the row of a Mac labd enrolled, under that device key,
 // when it has none: with that handle (0 and "" for none), Retired or not. A
-// row with no handle takes that one, and a row a Mac sign-in made is the
-// lab's Mac from then on.
+// row a Mac sign-in made is the lab's Mac from then on, and takes the handle
+// when it has none. A Mac whose handle a Block or a forgetting took keeps
+// none.
 func (s *Store) EnsureMac(deviceKey string, accountID int64, handle string, retired bool, at time.Time) error {
 	account, name := handleArgs(accountID, handle)
 	_, err := s.db.Exec(`INSERT INTO mac_handles (device_key, account_id, handle, retired, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (device_key) DO UPDATE SET standalone = 0,
 			account_id = coalesce(mac_handles.account_id, excluded.account_id), handle = coalesce(mac_handles.handle, excluded.handle),
 			updated_at = excluded.updated_at
-		WHERE mac_handles.standalone = 1 OR mac_handles.account_id IS NULL`, deviceKey, account, name, retired, at.UnixMicro())
+		WHERE mac_handles.standalone = 1`, deviceKey, account, name, retired, at.UnixMicro())
 	return err
 }
 
@@ -381,6 +382,12 @@ func (s *Store) AssignHandle(deviceKey string, accountID int64, handle string, r
 	account, name := handleArgs(accountID, handle)
 	if _, err := tx.Exec(`UPDATE mac_handles SET account_id = ?, handle = ?, updated_at = ? WHERE device_key = ?`, account, name, at.UnixMicro(), deviceKey); err != nil {
 		return nil, err
+	}
+	// The handle as GitHub just said it, everywhere the account is.
+	if account != nil {
+		if err := renameIn(tx, accountID, handle, at); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := s.settle(tx, deviceKey, at); err != nil {
 		return nil, err

@@ -91,12 +91,19 @@ func TestTheOldSitesReportsOnceImportedAreServedLikeAnyOthers(t *testing.T) {
 		if row.MachineID != nil && signedInAs[*row.MachineID] != "" {
 			want, named = "@"+signedInAs[*row.MachineID], named+1
 		}
-		if got := list.sole(t, `tr[id="admin-report-`+row.PublicID+`"] .mac-handle-cell`).words(); !strings.HasPrefix(got, want) {
+		if got := list.sole(t, `tr[id="admin-report-`+row.PublicID+`"] .mac-handle-cell`).words(); got != want && !strings.HasPrefix(got, want+" ") {
 			t.Errorf("the Mac handle of %s: %q, want %s", row.PublicID, got, want)
 		}
 	}
 	if named == 0 {
 		t.Fatal("the corpus has no report of a Mac signed in")
+	}
+	// And every sign-in carried is a Mac with that handle, signed in.
+	for _, b := range corpus.Bindings {
+		h, err := l.s.reports.MacHandleOfMachine(b.MachineID)
+		if err != nil || h == nil || h.Handle != b.GitHubLogin || h.AccountID != b.GitHubID || !h.SignedIn {
+			t.Errorf("the Mac of the old site's sign-in %d: %+v %v", b.ID, h, err)
+		}
 	}
 	for _, id := range hidden {
 		if !l.seen("/reports/"+id).hasText(t, "#hidden", "hidden by a Maintainer") {

@@ -290,14 +290,18 @@ func (s *Server) teamChanged(accountID int64) {
 	}
 }
 
-// handlesBlocked takes a Blocked person's handle off every Mac.
-func (s *Server) handlesBlocked(accountID int64) {
+// handlesBlocked signs a Blocked person's Macs out and takes their handle
+// off every Mac. labd does it again for every Blocked person when it
+// starts, so one that failed is done then.
+func (s *Server) handlesBlocked(accountID int64) error {
 	if s.reports == nil {
-		return
+		return nil
 	}
-	if _, err := s.reports.ClearHandlesOf(accountID, s.now()); err != nil {
+	_, err := s.reports.ClearHandlesOf(accountID, s.now())
+	if err != nil {
 		s.log.Printf("the Mac handles of account %d: %v", accountID, err)
 	}
+	return err
 }
 
 // handleRetired greys a Retired Mac's handle.

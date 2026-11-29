@@ -594,7 +594,7 @@ func (s *Server) publishOMT(j *api.Job, by Person) (string, error) {
 	}
 	// The report's key is the Mac's before it is published, or it is not
 	// published at all.
-	if id, signed := s.uploads.SignedBy(body); signed && !s.bindKey(v, j.DeviceID, id) {
+	if id, signed := s.uploads.SignedBy(body); signed && !s.bindKey(v, d.ID, id) {
 		return "", errors.New(reports.AnotherMachineKey)
 	}
 	stored, refusal, err := s.uploads.ReceiveFromLab(body, site+"/install", reports.Lab{Job: j.ID, Handle: by.Handle, AccountID: by.AccountID, Device: key})

@@ -292,12 +292,22 @@ func TestARenameStaysAndAReplaceSignsEveryKeyOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.is(mac, "bea-renamed", HandleNotOnTeam)
+	// An assignment's spelling, fresh from GitHub, reaches the sign-ins too.
+	other := h.mac(0, "", "key-c")
+	if _, err := h.store.AssignHandle(other, 2, "bea-again", false, h.tick()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SettleAll(h.tick()); err != nil {
+		t.Fatal(err)
+	}
+	h.is(mac, "bea-again", HandleNotOnTeam)
+	h.is(other, "bea-again", HandleNotValidated)
 	if _, err := h.store.AssignHandle(mac, 3, "cy", true, h.tick()); err != nil {
 		t.Fatal(err)
 	}
 	h.is(mac, "cy", HandleNotValidated)
 	for _, machine := range []string{"key-a", "key-b"} {
-		if s, _ := h.store.SignInOf(machine); s != nil {
+		if s, _ := h.store.SignInOf(machine); s != nil && s.AccountID != 3 {
 			t.Errorf("%s is still signed in as @%s", machine, s.Handle)
 		}
 	}

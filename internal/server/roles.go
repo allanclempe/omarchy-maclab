@@ -488,7 +488,7 @@ func (s *Server) block(r *http.Request, k knownPerson, reason string) error {
 	s.changed(k.AccountID)
 	s.endLendingOf(k.Person, *by)
 	s.endLeasesOf(k.Person, wasBlocked(*by))
-	s.handlesBlocked(k.AccountID)
+	cleared := s.handlesBlocked(k.AccountID)
 	ended := s.endEnrollmentsOf(k.AccountID, leaving{how: leftBlocked, by: *by})
 	s.agents.Blocked(by.Handle, k.Handle)
 	if err := s.recordNoted(r, "blocked", &k.Person, reason); err != nil {
@@ -496,6 +496,9 @@ func (s *Server) block(r *http.Request, k knownPerson, reason string) error {
 	}
 	if ended != nil {
 		return refuse(http.StatusInternalServerError, "Blocked, but a Mac they lend could not leave the lab and its secret still works (%v): end its enrollment beside it.", ended)
+	}
+	if cleared != nil {
+		return refuse(http.StatusInternalServerError, "Blocked, but their Macs could not be signed out and their handle still shows (%v): labd does it when it starts again.", cleared)
 	}
 	return nil
 }

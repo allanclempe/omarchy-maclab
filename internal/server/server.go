@@ -1452,6 +1452,10 @@ func (s *Server) hPatchDevice(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "a Mac's handle is set on its own, not with a linked login")
 		return
 	}
+	if p.Handle != nil && p.Refresh {
+		httpErr(w, 400, "--handle reads the handle from GitHub already: give it without --refresh")
+		return
+	}
 	if p.Handle != nil || p.Refresh {
 		var err error
 		if p.Handle != nil {
