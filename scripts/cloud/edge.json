@@ -82,7 +82,6 @@
     }
   ],
   "alias": {"hostname": "maclab.omarchy.org", "fallback_origin": "lab.omarchy-mac.org", "wanted": false},
-  "mail": {"address": "privacy@omarchy-mac.org", "name": "privacy"},
   "owner": [
     {"name": "DNSSEC", "path": "/zones/{zone}/dnssec", "read": ".result.status", "accept": ["active"], "how": "Cloudflare: DNS > Settings > DNSSEC > Enable, then the DS record it shows goes in at Porkbun"},
     {"name": "the tunnel-health alert", "path": "/accounts/{account}/alerting/v3/policies", "read": "[.result[]? | select(.alert_type == \"tunnel_health_event\" and .enabled == true and ((.mechanisms.email // []) | length) > 0)] | length > 0", "accept": ["true"], "how": "Cloudflare: Notifications > Add > Tunnel Health Alert, by email"},

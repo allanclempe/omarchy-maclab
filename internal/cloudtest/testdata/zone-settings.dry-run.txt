@@ -69,13 +69,6 @@ the cache rules
 no redirect rule
   GET /zones/{zone}/rulesets/phases/http_request_dynamic_redirect/entrypoint
   PUT /zones/{zone}/rulesets/phases/http_request_dynamic_redirect/entrypoint {"rules":[]}
-the mail forwarding rule: privacy@omarchy-mac.org to the mailbox of --forward-to
-  GET /accounts/{account}/email/routing/addresses?per_page=50
-  POST /accounts/{account}/email/routing/addresses {"email":"<MAILBOX>"}
-  GET /zones/{zone}/email/routing
-  POST /zones/{zone}/email/routing/dns {}
-  GET /zones/{zone}/email/routing/rules?per_page=50
-  POST /zones/{zone}/email/routing/rules {"name":"privacy","enabled":true,"matchers":[{"type":"literal","field":"to","value":"privacy@omarchy-mac.org"}],"actions":[{"type":"forward","value":["<MAILBOX>"]}]}
 the Alias, once edge.json says alias.wanted (now: false)
 the fallback origin: lab.omarchy-mac.org, the Lab address, which the tunnel serves
   GET /zones/{zone}/custom_hostnames/fallback_origin

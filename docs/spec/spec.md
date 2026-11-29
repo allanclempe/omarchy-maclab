@@ -1010,7 +1010,7 @@ Ready waits for both Macs. **Accepted** in Preview means: checked in, baseline p
 | 22 | The import fills an emptied `reports.db`. Its three acceptance checks pass and the row counts match the dump. Reports are spot-checked signed in | scripts, owner looks | step 21 |
 | 23 | The OAuth app is renamed and its callback moved to the Lab address; its client secret goes into the mini's secrets; the lab switches from the development app to it | owner | step 22 |
 | 24 | The owner signs in and marks the 14 M team members on People | owner | step 23 |
-| 24a | `/terms` and `/privacy` are live with the texts of section 14 and the footer links to them; `privacy@omarchy-mac.org` exists and one test message has arrived ("Terms and privacy") | owner, scripts | before step 25 |
+| 24a | `/terms` is live with the terms of section 14 and the footer links to it; the lab has no privacy page and no mail address (ADR 0006) ("Terms and privacy") | owner, scripts | before step 25 |
 | 25 | **The lab opens. Point of no return.** In one step: uploads and Mac sign-in accepted; the Preview banner and `noindex` off; the edge cache purged once; a "omarchy-m-testing.org is now here" banner on the home page; the old name's 308 rule on, apex and `www`; 0.2.0 published in the new repository (the owner's approval of the tag); from this step the install lines serve the latest Lab release (decision S4). The lab is Live | scripts, owner starts | step 24; the owner says go |
 | 26 | The owner attaches 0.2.0's three files as the old repository's last release | owner | step 25 |
 | 27 | One line in the M team's Signal group: "omarchy-m-testing.org moved to lab.omarchy-mac.org today. Old links still work. Update omarchy-m-test when it asks." | owner | step 25 |
@@ -1131,7 +1131,6 @@ Everything a ticket marked "Not verified", "not tested" or left as a test, with 
 | The `MACLAB_URL` rule against an address differing by a trailing slash or case | CLI changes | the build |
 | What `lab` prints today on an edge 530 | Operations leftovers | the build |
 | The M4 Pro builder's current limits | Operations leftovers | not readable |
-| The limits of Cloudflare's mail forwarding on Free | Terms and privacy | step 24a, one test message |
 | How long Cloudflare and ntfy.sh keep their own logs; the iPhone Notice path; Signal's 24 hours | Terms and privacy | not checkable; the statement is worded for it |
 | Whether collected files are ever cleared by the artifact store's 20 GB budget | Terms and privacy | the build |
 | Two wording points in the privacy statement ("shows you the report" for a lab run; the machine id of reports that predate Machine keys) | Terms and privacy | for the owner to weigh at the build |
