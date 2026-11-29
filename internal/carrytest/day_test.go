@@ -162,9 +162,9 @@ func (o *outside) serveLab(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusSeeOther)
 	case "/install":
 		io.WriteString(w, "#!/bin/bash\n# https://github.com/omacom/omarchy-maclab/releases/latest/download\n")
-	case "/", "/terms", "/privacy":
+	case "/", "/terms":
 		if !noFooter {
-			io.WriteString(w, `<p><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a></p>`)
+			io.WriteString(w, `<p><a href="/terms">Terms</a></p>`)
 		}
 	default:
 		if strings.HasPrefix(r.URL.Path, "/reports/") {
@@ -738,7 +738,7 @@ func TestEachStepBeforeTheOpeningStopsWhenItsCheckIsFalse(t *testing.T) {
 	// Step 24a with no footer, and step 25 with /terms gone.
 	o.set(func() { o.app = existingApp; o.noFooter = true })
 	d.days("18", "19", "20", "21", "22a", "22", "23", "24")
-	d.stops(1, "", nil, "step 24a stops here: the home page's footer does not link to /terms and /privacy")
+	d.stops(1, "", nil, "step 24a stops here: the home page's footer does not link to /terms")
 	d.days("18", "19", "20", "21", "22a", "22", "23", "24", "24a")
 	d.stops(1, "", []string{"--go"}, "step 25 stops here: the home page's footer")
 	if exists(d.sshLog) || o.purges != 0 || len(o.writes) != 0 {

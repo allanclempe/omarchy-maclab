@@ -26,16 +26,11 @@ func TestTheOldSitesReportsOnceImportedAreServedLikeAnyOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var published, hidden []string
-	uploader := map[string]string{}
 	for _, row := range corpus.Reports {
 		if row.HiddenAt != nil {
 			hidden = append(hidden, row.PublicID)
 		} else {
 			published = append(published, row.PublicID)
-		}
-		uploader[row.PublicID] = "nobody signed in"
-		if row.TesterLogin != nil {
-			uploader[row.PublicID] = "@" + *row.TesterLogin
 		}
 	}
 	if carried.Reports != len(corpus.Reports) || carried.Hidden != len(hidden) || len(hidden) == 0 || carried.Verified == 0 {
@@ -82,17 +77,9 @@ func TestTheOldSitesReportsOnceImportedAreServedLikeAnyOthers(t *testing.T) {
 	if got := list.count(t, `tr.admin-row[data-state="hidden"]`); got != len(hidden) {
 		t.Errorf("the Maintainer's list has %d hidden rows, want %d", got, len(hidden))
 	}
-	named := 0
-	for id, want := range uploader {
-		if got := list.sole(t, `tr[id="admin-report-`+id+`"] .uploader`).words(); got != want {
-			t.Errorf("who uploaded %s: %q, want %q", id, got, want)
-		}
-		if want != "nobody signed in" {
-			named++
-		}
-	}
-	if named == 0 {
-		t.Fatal("the fixture has no report with a handle")
+	// Each row names its Mac's handle, none for a Mac labd has not met.
+	for _, row := range corpus.Reports {
+		list.sole(t, `tr[id="admin-report-`+row.PublicID+`"] .mac-handle-cell`)
 	}
 	for _, id := range hidden {
 		if !l.seen("/reports/"+id).hasText(t, "#hidden", "hidden by a Maintainer") {

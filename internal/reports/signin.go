@@ -98,22 +98,26 @@ func scanSignIn(row scanner) (*SignIn, error) {
 
 // signIn signs the Mac in as the person, in place of whoever it was signed
 // in as. A sign-in on a Mac is always later than the one before it, even
-// within one tick of the clock.
-func (s *Store) signIn(machineID string, accountID int64, handle string, at time.Time) (*SignIn, error) {
+// within one tick of the clock. was is the Mac's handle before, nil for a
+// Mac the lab did not know.
+func (s *Store) signIn(machineID string, accountID int64, handle string, at time.Time) (signIn *SignIn, was *MacHandle, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
 	now := at.UnixMicro()
-	signIn, err := scanSignIn(tx.QueryRow(`INSERT INTO mac_sign_ins (machine_id, account_id, handle, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+	signIn, err = scanSignIn(tx.QueryRow(`INSERT INTO mac_sign_ins (machine_id, account_id, handle, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (machine_id) DO UPDATE SET account_id = excluded.account_id, handle = excluded.handle,
 			updated_at = max(excluded.updated_at, mac_sign_ins.updated_at + 1)
 		RETURNING `+signInColumns, machineID, accountID, handle, now, now))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return signIn, tx.Commit()
+	if was, _, err = s.settleMachine(tx, machineID, at); err != nil {
+		return nil, nil, err
+	}
+	return signIn, was, tx.Commit()
 }
 
 // SignInOf is the sign-in of the Mac with that machine id, nil for none.
@@ -122,13 +126,23 @@ func (s *Store) SignInOf(machineID string) (*SignIn, error) {
 }
 
 // endSignIn ends that sign-in and no later one of its Mac.
-func (s *Store) endSignIn(signIn SignIn) (ended bool, err error) {
-	res, err := s.db.Exec(`DELETE FROM mac_sign_ins WHERE id = ? AND updated_at = ?`, signIn.ID, signIn.At.UnixMicro())
+func (s *Store) endSignIn(signIn SignIn, at time.Time) (ended bool, err error) {
+	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	return n == 1, err
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM mac_sign_ins WHERE id = ? AND updated_at = ?`, signIn.ID, signIn.At.UnixMicro())
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return false, err
+	}
+	if _, _, err := s.settleMachine(tx, signIn.MachineID, at); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (s *Store) signIns(where string, args ...any) ([]SignIn, error) {
@@ -169,18 +183,43 @@ func (s *Store) EndSignInOf(accountID, id int64) (*SignIn, error) {
 	if err != nil || signIn == nil {
 		return nil, err
 	}
+	if _, _, err := s.settleMachine(tx, signIn.MachineID, time.Now()); err != nil {
+		return nil, err
+	}
 	return signIn, tx.Commit()
 }
 
 // EndSignInsOf signs out every Mac signed in as the person, and says how
 // many there were.
 func (s *Store) EndSignInsOf(accountID int64) (int, error) {
-	res, err := s.db.Exec(`DELETE FROM mac_sign_ins WHERE account_id = ?`, accountID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
-	return int(n), err
+	defer tx.Rollback()
+	rows, err := tx.Query(`DELETE FROM mac_sign_ins WHERE account_id = ? RETURNING machine_id`, accountID)
+	if err != nil {
+		return 0, err
+	}
+	var machines []string
+	for rows.Next() {
+		var machine string
+		if err := rows.Scan(&machine); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		machines = append(machines, machine)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, machine := range machines {
+		if _, _, err := s.settleMachine(tx, machine, time.Now()); err != nil {
+			return 0, err
+		}
+	}
+	return len(machines), tx.Commit()
 }
 
 // MacOf is what the lab can say of a Mac it knows only by its machine id:
@@ -198,6 +237,11 @@ func (s *Store) MacOf(machineID string) (model string, reports int, err error) {
 // MacSignIns answers the two addresses of Mac sign-in. Its counts are in
 // memory, as the upload's are.
 type MacSignIns struct {
+	// OnReplaced is told when a sign-in from a Mac as one account replaces
+	// the Mac's handle of another: the device key, the handle it had and
+	// the account and handle it has now. Nil tells nobody.
+	OnReplaced func(deviceKey, was string, accountID int64, handle string)
+
 	store    *Store
 	rules    *Rules
 	now      func() time.Time
@@ -319,17 +363,23 @@ func (m *MacSignIns) HandleSignIn(w http.ResponseWriter, r *http.Request, addr s
 	if blocked {
 		return turnedAway(w, http.StatusForbidden, BlockedSentence)
 	}
-	signIn, err := m.store.signIn(m.rules.MachineID(key), accountID, handle, m.now())
+	signIn, was, err := m.store.signIn(m.rules.MachineID(key), accountID, handle, m.now())
 	if err != nil {
 		return failed(err)
 	}
 	// A Block ends the person's Mac sign-ins; one that landed while this
 	// sign-in was on its way must not leave this one behind.
 	if m.people.Blocked(accountID) {
-		if _, err := m.store.endSignIn(*signIn); err != nil {
+		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
+			return failed(err)
+		}
+		if err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
 			return failed(err)
 		}
 		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+	}
+	if was != nil && was.Handle != "" && was.AccountID != accountID && m.OnReplaced != nil {
+		m.OnReplaced(was.DeviceKey, was.Handle, accountID, handle)
 	}
 	verified := m.people.OnMTeam(accountID)
 	answerJSON(w, http.StatusCreated, map[string]any{"login": handle, "tester": verified, "message": SignInLine(handle, verified)})
@@ -400,7 +450,7 @@ func (m *MacSignIns) HandleRequest(w http.ResponseWriter, r *http.Request, addr 
 		named, _ := document.members["sign_in"].(string)
 		ended := false
 		if named == signIn.Name() {
-			if ended, err = m.store.endSignIn(*signIn); err != nil {
+			if ended, err = m.store.endSignIn(*signIn, now); err != nil {
 				turnedAway(w, http.StatusInternalServerError, "The lab could not sign this Mac out. Try again later.")
 				return fmt.Errorf("Mac sign-out of @%s: %w", signIn.Handle, err)
 			}

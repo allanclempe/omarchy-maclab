@@ -210,8 +210,8 @@ func TestTheCommandsAreTheSpecsTable(t *testing.T) {
 }
 
 // Nothing the spec keeps on the site has a flag either: `lab device` sets a
-// label and a model, `lab enroll` names no person, and `lab release --force`
-// carries only its reason.
+// label, a model and the Mac's handle (ADR 0006), `lab enroll` names no
+// person, and `lab release --force` carries only its reason.
 func TestNothingKeptOnTheSiteHasAFlag(t *testing.T) {
 	flags := func(fs *flag.FlagSet) (names []string) {
 		fs.VisitAll(func(f *flag.Flag) { names = append(names, f.Name) })
@@ -219,7 +219,7 @@ func TestNothingKeptOnTheSiteHasAFlag(t *testing.T) {
 	}
 	fs := flag.NewFlagSet("device", flag.ContinueOnError)
 	deviceFlags(fs)
-	if got := flags(fs); !slices.Equal(got, []string{"label", "model"}) {
+	if got := flags(fs); !slices.Equal(got, []string{"handle", "label", "model", "refresh", "replace"}) {
 		t.Errorf("lab device takes %v", got)
 	}
 	fs = flag.NewFlagSet("enroll", flag.ContinueOnError)

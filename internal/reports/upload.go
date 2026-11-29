@@ -84,8 +84,14 @@ func (u *Uploads) receive(body []byte, installURL string, lab *Lab) (*Stored, *R
 	if refusal != nil {
 		return nil, refusal, nil
 	}
-	if lab != nil && lab.Machine != "" && judged.MachineID != lab.Machine {
-		return nil, &Refusal{Status: http.StatusForbidden, Error: AnotherMachineKey}, nil
+	if lab != nil && lab.Device != "" {
+		free, err := u.store.MachineKeyFree(lab.Device, judged.MachineID)
+		if err != nil {
+			return nil, notStored, err
+		}
+		if !free {
+			return nil, &Refusal{Status: http.StatusForbidden, Error: AnotherMachineKey}, nil
+		}
 	}
 	heldAs, held, err := u.store.held(Digest(judged.MachineID, judged.Body))
 	if err != nil {
@@ -109,13 +115,13 @@ func (u *Uploads) receive(body []byte, installURL string, lab *Lab) (*Stored, *R
 	return stored, nil, nil
 }
 
-// AnotherMachineKey is why a lab run's report signed by a key other than
-// its Mac's is not published.
-const AnotherMachineKey = "The report is signed by another Machine key than the Mac's own: it is not this Mac's report."
+// AnotherMachineKey is why a lab run's report signed by a Machine key
+// another Mac holds is not published.
+const AnotherMachineKey = "The report is signed by the Machine key of another Mac: it is not this Mac's report."
 
 // SignedBy is the machine id of the Machine key whose valid signature body
 // carries; false for a body with none. It stores and counts nothing: the lab
-// reads it when it collects a run, to bind the Mac's key at its first report.
+// reads it when it collects a run, to tie the key to the Mac.
 func (u *Uploads) SignedBy(body []byte) (string, bool) {
 	payload, err := Parse(body)
 	if err != nil {
