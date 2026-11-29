@@ -65,7 +65,10 @@ func csrfToken(value string) string { return hashSecret("csrf:" + value) }
 
 type pendingSignIn struct {
 	returnTo string
-	expires  time.Time
+	// labSignIn is the `lab sign-in` this GitHub sign-in is for, "" for a
+	// browser's own (lab_signin.go).
+	labSignIn string
+	expires   time.Time
 }
 
 // signInStates are the OAuth states labd handed out and has not seen come
@@ -191,6 +194,10 @@ func (s *Server) hSignInCallback(w http.ResponseWriter, r *http.Request) {
 		if !s.tooManyRefused(w, r) {
 			httpErr(w, 503, "GitHub didn't sign you in (%v). %s", err, again)
 		}
+		return
+	}
+	if pending.labSignIn != "" {
+		s.finishLabSignIn(w, r, pending.labSignIn, who)
 		return
 	}
 	if k, err := s.store.knownPerson(who.ID); err == nil && k.Blocked {

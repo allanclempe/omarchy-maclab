@@ -230,6 +230,7 @@ type Server struct {
 	serialMu    sync.Mutex
 	callers     *callerLog
 	signIns     signInStates
+	labSignIns  labSignIns
 	site        *web.Site
 	// lines is the record of what the two Signal groups are told; labGroup
 	// and agents hold a function for each event (lines_lab.go, lines_agents.go).
@@ -447,6 +448,7 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 	if rules != nil {
 		s.uploads = reports.NewUploads(rep, rules, s.now)
 		s.uploads.OnMTeam = s.onMTeam
+		s.uploads.OnReplaced = s.handleReplaced
 		var github reports.GitHub
 		if cfg.GitHub != nil {
 			github = macSignInGitHub{cfg.GitHub}
@@ -776,6 +778,9 @@ func (s *Server) routes() []route {
 		{"GET /api/auth", anyone, s.hAuth},
 		{"GET /sign-in", anyone, s.hSignIn},
 		{"GET /auth/github/callback", anyone, s.hSignInCallback},
+		// `lab sign-in <mac>` (lab_signin.go): the person's browser signs
+		// in with GitHub at the address the first gives.
+		{"GET /sign-in/mac/{id}", anyone, s.hLabSignInBrowser},
 		{"POST /sign-out", anyone, s.hSignOut},
 		// Reports from omarchy-m-test, and the two links each is answered
 		// with (reports.go): the deletion link's secret is its credential.
@@ -821,6 +826,8 @@ func (s *Server) routes() []route {
 		{"GET /api/devices/{name}/screens", macNamed, s.hScreens},
 		{"GET /api/devices/{name}/screens/{file}", macNamed, s.hScreen},
 		{"GET /api/devices/{name}/logs", macNamed, s.hLogs},
+		{"POST /api/devices/{name}/sign-in", macNamed, s.hLabSignIn},
+		{"GET /api/devices/{name}/sign-in/{id}", macNamed, s.hLabSignInWait},
 		{"GET /api/devices/{name}/console", team, s.hNoConsole},
 		{"POST /api/devices/{name}/console", team, s.hNoConsole},
 		{"POST /api/devices/{name}/console/arm", team, s.hNoConsole},

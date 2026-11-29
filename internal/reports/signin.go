@@ -10,7 +10,11 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/omacom/omarchy-maclab/internal/api"
+	sshsigs "github.com/omacom/omarchy-maclab/internal/sshsig"
 )
 
 // Mac sign-in: `omarchy-m-test --sign-in` ties a Mac's Machine key to a
@@ -360,38 +364,73 @@ func (m *MacSignIns) HandleSignIn(w http.ResponseWriter, r *http.Request, addr s
 	}
 	m.github.Revoke(ctx, token)
 
-	failed := func(err error) error {
+	was, verified, err := m.SignInMachine(m.rules.MachineID(key), accountID, handle)
+	switch {
+	case errors.Is(err, ErrBlocked):
+		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+	case err != nil:
 		turnedAway(w, http.StatusInternalServerError, "The lab could not sign this Mac in. Try again later.")
 		return fmt.Errorf("Mac sign-in of @%s: %w", handle, err)
 	}
+	if was != nil && was.Handle != "" && was.AccountID != accountID && m.OnReplaced != nil {
+		m.OnReplaced(was.DeviceKey, was.Handle, accountID, handle)
+	}
+	answerJSON(w, http.StatusCreated, map[string]any{"login": handle, "tester": verified, "message": SignInLine(handle, verified)})
+	return nil
+}
+
+// ErrBlocked is a sign-in of a Blocked person: nothing was signed in.
+var ErrBlocked = errors.New("reports: " + BlockedSentence)
+
+// SignInMachine signs the Mac with that Machine key in as the person GitHub
+// named, as a sign-in from the Mac does once its token and signature are
+// checked: `omarchy-m-test --sign-in`, and `lab sign-in`, whose challenge
+// labd checked itself. It gives the Mac's handle before, nil for a key no
+// Mac held, and whether the Mac's runs are Verified runs now. A Blocked
+// person gets ErrBlocked, and nothing is signed in. It tells OnReplaced
+// nothing: its caller says what replaced what.
+func (m *MacSignIns) SignInMachine(machineID string, accountID int64, handle string) (was *MacHandle, verified bool, err error) {
 	blocked, err := m.people.Know(accountID, handle)
 	if err != nil {
-		return failed(err)
+		return nil, false, err
 	}
 	if blocked {
-		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+		return nil, false, ErrBlocked
 	}
-	signIn, was, err := m.store.signIn(m.rules.MachineID(key), accountID, handle, m.now())
+	signIn, was, err := m.store.signIn(machineID, accountID, handle, m.now())
 	if err != nil {
-		return failed(err)
+		return nil, false, err
 	}
 	// A Block ends the person's Mac sign-ins; one that landed while this
 	// sign-in was on its way must not leave this one behind.
 	if m.people.Blocked(accountID) {
 		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
-			return failed(err)
+			return nil, false, err
 		}
 		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
-			return failed(err)
+			return nil, false, err
 		}
-		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+		return nil, false, ErrBlocked
 	}
-	if was != nil && was.Handle != "" && was.AccountID != accountID && m.OnReplaced != nil {
-		m.OnReplaced(was.DeviceKey, was.Handle, accountID, handle)
+	return was, m.people.OnMTeam(accountID), nil
+}
+
+// NamespaceLabSignIn is the SSHSIG namespace of what lab-agent signs for
+// `lab sign-in`: labd's challenge, and nothing else.
+const NamespaceLabSignIn = api.SignInNamespace
+
+// SignedChallenge checks that signature, armored, is publicKey's over
+// labd's challenge under NamespaceLabSignIn, and gives the key's machine id.
+func (m *MacSignIns) SignedChallenge(publicKey, challenge, signature string) (machineID string, err error) {
+	if fields := strings.Fields(publicKey); len(fields) == 2 {
+		publicKey = fields[0] + " " + fields[1]
+	} else {
+		return "", errors.New("that is not a Machine public key")
 	}
-	verified := m.people.OnMTeam(accountID)
-	answerJSON(w, http.StatusCreated, map[string]any{"login": handle, "tester": verified, "message": SignInLine(handle, verified)})
-	return nil
+	if err := sshsigs.Verify(publicKey, NamespaceLabSignIn, strings.NewReader(challenge), []byte(signature)); err != nil {
+		return "", err
+	}
+	return m.rules.MachineIDOf(publicKey)
 }
 
 // HandleRequest answers POST /api/v1/tester_requests, what a Mac asks under

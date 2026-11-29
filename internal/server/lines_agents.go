@@ -37,6 +37,16 @@ func (a agentsLines) MacHandleAssigned(by, mac, handle, was string) {
 	a.l.post(lineAgents, line+".")
 }
 
+// MacSignedIn is a person signing a Mac in from the lab, `lab sign-in`;
+// was is the handle it replaced, "" for none.
+func (a agentsLines) MacSignedIn(handle, mac, was string) {
+	line := handle + " signed " + mac + " in from the lab"
+	if was != "" {
+		line += " (its handle was " + was + ")"
+	}
+	a.l.post(lineAgents, line+".")
+}
+
 func (a agentsLines) MaintainerAdded(by, handle string) {
 	a.l.post(lineAgents, by+" made "+handle+" a Maintainer.")
 }

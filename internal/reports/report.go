@@ -207,30 +207,34 @@ func heldIn(db queryer, digest string) (publicID string, held bool, err error) {
 // then its public id, "" once it was deleted. lab is how the report arrived
 // when the lab publishes it, nil for one that came by its Mac's own tool: it
 // changes nothing else.
-func (s *Store) add(judged *Judged, at time.Time, onMTeam func(accountID int64) bool, lab *Lab) (stored *Stored, heldAs string, repeat bool, err error) {
+//
+// A report its Mac sent makes the key that signed it the Mac's current key:
+// was and after are the Mac's handle before and after, nil both when the key
+// is no Mac's or the report came from the lab.
+func (s *Store) add(judged *Judged, at time.Time, onMTeam func(accountID int64) bool, lab *Lab) (stored *Stored, heldAs string, repeat bool, was, after *MacHandle, err error) {
 	digest := Digest(judged.MachineID, judged.Body)
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	}
 	defer tx.Rollback()
 	now := at.UnixMicro()
 	res, err := tx.Exec(`INSERT INTO report_digests (digest, created_at) VALUES (?, ?) ON CONFLICT (digest) DO NOTHING`, digest, now)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	}
 	if n, err := res.RowsAffected(); err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	} else if n == 0 {
 		heldAs, _, err := heldIn(tx, digest)
-		return nil, heldAs, true, err
+		return nil, heldAs, true, nil, nil, err
 	}
 	stored = &Stored{PublicID: newPublicID(), DeletionToken: newDeletionToken(), MachineID: judged.MachineID}
 	var handle sql.NullString
 	var accountID sql.NullInt64
 	err = tx.QueryRow(`SELECT handle, account_id FROM mac_sign_ins WHERE machine_id = ?`, judged.MachineID).Scan(&handle, &accountID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	}
 	stored.Handle, stored.AccountID = handle.String, accountID.Int64
 	stored.Verified = accountID.Valid && onMTeam != nil && onMTeam(accountID.Int64)
@@ -243,23 +247,23 @@ func (s *Store) add(judged *Judged, at time.Time, onMTeam func(accountID int64) 
 	res, err = tx.Exec(`INSERT INTO reports (public_id, deletion_token_digest, schema_version, body, created_at, updated_at, machine_id, handle, account_id, verified, lab_job, asked_handle, asked_account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.PublicID, tokenDigest(stored.DeletionToken), judged.SchemaVersion, string(judged.Body), now, now, judged.MachineID, handle, accountID, stored.Verified, labJob, asked, askedID)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	}
 	if _, err := tx.Exec(`UPDATE report_digests SET report_id = ? WHERE digest = ?`, id, digest); err != nil {
-		return nil, "", false, err
+		return nil, "", false, nil, nil, err
 	}
 	// The key that signed a report its Mac sent is the Mac's current key; a
 	// lab job's was made so when the lab collected it.
 	if lab == nil {
-		if err := s.used(tx, judged.MachineID, at); err != nil {
-			return nil, "", false, err
+		if was, after, err = s.used(tx, judged.MachineID, at); err != nil {
+			return nil, "", false, nil, nil, err
 		}
 	}
-	return stored, "", false, tx.Commit()
+	return stored, "", false, was, after, tx.Commit()
 }
 
 // Delete deletes the report with that public id for good: the row, and with

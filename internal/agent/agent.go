@@ -1159,6 +1159,9 @@ func (a *Agent) exec(ctx context.Context, c api.Command) (any, *afterAck, error)
 		return out, nil, err
 	case api.CmdAgentUpdate:
 		return a.updateSelf(ctx, c)
+	case api.CmdSignIn:
+		res, err := a.signIn(ctx, c)
+		return res, nil, err
 	}
 	return nil, nil, fmt.Errorf("unknown command %q", c.Kind)
 }

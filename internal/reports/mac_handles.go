@@ -278,7 +278,7 @@ func (s *Store) addMachineKey(deviceKey, machineID string, at time.Time, use boo
 			return true, nil
 		}
 		// A key the Mac had before, used again, is its current key again.
-		if err := s.used(tx, machineID, at); err != nil {
+		if _, _, err := s.used(tx, machineID, at); err != nil {
 			return false, err
 		}
 		return true, tx.Commit()
@@ -305,18 +305,29 @@ func (s *Store) addMachineKey(deviceKey, machineID string, at time.Time, use boo
 }
 
 // used makes the Machine key its Mac's current key, as of at, and sets the
-// Mac's state from it. A key no Mac holds changes nothing.
-func (s *Store) used(tx *sql.Tx, machineID string, at time.Time) error {
+// Mac's state from it. It gives the Mac as it was and is; a key no Mac
+// holds changes nothing, and gives nil both.
+func (s *Store) used(tx *sql.Tx, machineID string, at time.Time) (before, after *MacHandle, err error) {
 	var key string
-	err := tx.QueryRow(`UPDATE mac_handle_keys SET used_at = max(used_at, ?) WHERE machine_id = ? RETURNING device_key`, at.UnixMicro(), machineID).Scan(&key)
+	err = tx.QueryRow(`UPDATE mac_handle_keys SET used_at = max(used_at, ?) WHERE machine_id = ? RETURNING device_key`, at.UnixMicro(), machineID).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	_, err = s.settle(tx, key, at)
-	return err
+	if before, err = s.settle(tx, key, at); err != nil {
+		return nil, nil, err
+	}
+	after, err = handleIn(tx, key)
+	return before, after, err
+}
+
+// replaced reports whether a Mac's handle, before and after, went from one
+// account to another signed in from the Mac: what the People record is
+// told.
+func replaced(before, after *MacHandle) bool {
+	return before != nil && before.Handle != "" && after != nil && after.SignedIn && after.AccountID != before.AccountID
 }
 
 // settle sets a Mac's state from its current Machine key, the one tied to

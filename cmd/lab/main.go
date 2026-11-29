@@ -47,8 +47,13 @@ const usage = `lab: run kernels and tests on the Macs of Omarchy Mac Lab
                                       removes the lab from the Mac at its next check-in (a Volunteer is told)
   lab device <name> [--label ..] [--model ..] [--handle @x [--replace]] [--refresh]
                                       set a Mac's label and model; --handle gives it a GitHub handle (Maintainers),
-                                      not validated until that account signs in from the Mac, and --replace
+                                      not validated until that account signs the Mac in (lab sign-in), and --replace
                                       overwrites a sign-in from the Mac; --refresh reads the handle's name again
+  lab sign-in <mac> [--replace]       sign a Mac in for Verified runs, from your own computer: you sign in with
+                                      GitHub in your browser, and the Mac's lab-agent signs the lab's challenge
+                                      with its desktop user's Machine key. A Lab-owned Mac any Maintainer, a
+                                      Volunteer's Mac its Volunteer. --replace makes you its handle when it has
+                                      another's
   lab agent-update <mac>              update a Mac's lab-agent to the lab's now, while the Mac is idle
                                       (Maintainers); the Agent rollout does it by itself. The Mac checks the new
                                       agent's signature itself. A Volunteer's Mac takes only one that ran well on
@@ -152,6 +157,7 @@ var (
 		"builds", "build-log", "build-get", "exec", "run", "crashtest", "pack", "jobs", "job", "wait", "cancel",
 		"logs", "gate", "exclude", "retry", "publish", "lease", "release", "installed", "reset", "oob", "audit",
 		"upload", "agent-update", "macos", "controller", "mcp", "version", "set", "compare", "bench", "perf",
+		"sign-in",
 	}
 	atHome = []string{"boot-test", "login", "pack", "mcp", "version"}
 )
@@ -334,6 +340,14 @@ func dispatch(ctx context.Context, c *client.Client, cmd string, args []string) 
 		}
 		fmt.Printf("%s: lab-agent %s -> %s%s, its signature checked on the Mac\n", pos[0], res.From, res.To, from)
 		return nil
+
+	case "sign-in":
+		replace := fs.Bool("replace", false, "make the account you sign in as the Mac's handle when it has another's")
+		pos := parse(fs, args)
+		if err := need(pos, 1, "lab sign-in <mac> [--replace]"); err != nil {
+			return err
+		}
+		return signIn(ctx, c, pos[0], *replace, os.Stdout)
 
 	case "macos":
 		pos := parse(fs, args)
