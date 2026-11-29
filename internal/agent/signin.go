@@ -89,12 +89,13 @@ func (l *Linux) SignWithMachineKey(_ context.Context, namespace string, message 
 }
 
 // userStateDir is the desktop user's state directory, as a path under
-// their home: the one lab-agent runs omarchy-m-test with, whose key signs
+// their home: the one lab-agent runs lab test with, whose key signs
 // the Mac's lab reports. lab-agent sets no XDG_STATE_HOME for it.
 const userStateDir = ".local/state"
 
 // machineKeyFiles are where a Machine key is, under the state directory:
-// omarchy-m-test's first, which a Mac that has both still signs with.
+// omarchy-m-test's first, which a Mac that has both still signs with, as
+// lab test does (internal/labtest).
 var machineKeyFiles = []string{"omarchy-m-test/machine-key", "lab/machine-key"}
 
 // maxMachineKey is the largest Machine key file read: an OpenSSH ed25519
@@ -128,7 +129,7 @@ func readMachineKey(home string, uid int, state string) (ed25519.PrivateKey, err
 		}
 		return key, nil
 	}
-	return nil, fmt.Errorf("the desktop user has no Machine key yet (none at %s): a run of omarchy-m-test on the Mac makes one, such as lab baseline", strings.Join(tried, " or "))
+	return nil, fmt.Errorf("the desktop user has no Machine key yet (none at %s): a run of lab test on the Mac makes one, such as lab baseline", strings.Join(tried, " or "))
 }
 
 // readOwnedFile reads rel under the folder root as described at

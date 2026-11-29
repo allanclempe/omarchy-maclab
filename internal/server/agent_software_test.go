@@ -1,9 +1,7 @@
 package server
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -822,34 +820,29 @@ func TestTheJoinCommandChecksTheAgentsSignatureAgainstTheKeyInItsScript(t *testi
 	}
 }
 
-// omtRelease is a release of the test tool as the install line finds it: the
-// tarball and its signature by k, in a folder.
-func omtRelease(t *testing.T, k *sshsigtest.Key, version string) string {
+// labTestRelease is a Lab release's lab for this machine as the built-in
+// test finds it: a program that answers `version` as lab does and runs
+// `lab test` as the suite would, writing its report, and its signature.
+func labTestRelease(t *testing.T, k *sshsigtest.Key, tag string) string {
 	t.Helper()
-	tool := "#!/bin/sh\ncase \"$1\" in --version) echo \"omarchy-m-test " + version + "\"; exit 0 ;; --help) echo '--unattended --dry-run --output'; exit 0 ;; esac\n" +
-		"out=\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=$2; shift; done\necho '  PASS wifi'\necho '{\"tool_version\":\"" + version + "\"}' > \"$out\"\n"
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	for _, f := range []struct {
-		name, body string
-		mode       int64
-	}{{"omarchy-m-test/bin/omarchy-m-test", tool, 0o755}, {"omarchy-m-test/VERSION", version + "\n", 0o644}} {
-		tw.WriteHeader(&tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.body)), Typeflag: tar.TypeReg})
-		tw.Write([]byte(f.body))
-	}
-	tw.Close()
-	gz.Close()
+	arch := map[string]string{"arm64": "arm64", "amd64": "amd64"}[runtime.GOARCH]
+	body := []byte("#!/bin/sh\ncase \"$1\" in\nversion) echo 'lab " + tag + "'; echo 'Not logged in to Omarchy Mac Lab. Make a Lab token on your own page.'; exit 0 ;;\n" +
+		"test) shift; [ \"$1\" = --version ] && { echo 'lab test " + tag + "'; exit 0; }\n" +
+		"  echo \"lab test $*\" > \"$HOME/lab-test-args\"\n" +
+		"  out=; while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=$2; shift; done\n" +
+		"  echo '  PASS wifi'; echo '{\"tool\":{\"name\":\"lab\",\"version\":\"" + tag + "\"}}' > \"$out\"; exit 0 ;;\nesac\nexit 2\n")
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "omarchy-m-test.tar.gz"), buf.Bytes(), 0o644)
-	os.WriteFile(filepath.Join(dir, "omarchy-m-test.tar.gz.sig"), k.Sign(agent.ReleaseNamespace, buf.Bytes()), 0o644)
+	name := "lab-" + runtime.GOOS + "-" + arch
+	os.WriteFile(filepath.Join(dir, name), body, 0o644)
+	os.WriteFile(filepath.Join(dir, name+".sig"), k.Sign(agent.ReleaseNamespace, body), 0o644)
 	return dir
 }
 
-// Before each job the built-in test installs the test tool from the lab's
-// install line, whose script checks the release's signature.
-func TestBeforeEachJobTheBuiltInTestInstallsTheTestToolFromTheLabsInstallLine(t *testing.T) {
-	for _, tool := range []string{"bash", "curl", "ssh-keygen", "tar", "python3"} {
+// Before each job the built-in test installs lab, which carries the test
+// suite, from the release the lab's install line for lab names, checking its
+// signature against the key lab-agent pins, and runs lab test.
+func TestBeforeEachJobTheBuiltInTestInstallsLabFromTheLabsInstallLineAndRunsLabTest(t *testing.T) {
+	for _, tool := range []string{"bash", "curl", "ssh-keygen"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip("no " + tool)
 		}
@@ -858,60 +851,95 @@ func TestBeforeEachJobTheBuiltInTestInstallsTheTestToolFromTheLabsInstallLine(t 
 	l := newLabWith(t, labConfig{config: func(c *Config) { c.ReleaseKey = k.Public }})
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("XDG_DATA_HOME", "")
 	mac := &agent.Linux{WorkDir: t.TempDir(), Server: l.url, ReleaseKey: k.Public}
-	run := func(job, releases string) (api.TestResult, string) {
-		t.Setenv("OMARCHY_M_TEST_RELEASES", "file://"+releases)
+	run := func(job, releases string, skip bool) (api.TestResult, string) {
+		t.Setenv("OMARCHY_LAB_RELEASES", "file://"+releases)
 		out := filepath.Join(t.TempDir(), job)
 		os.MkdirAll(out, 0o755)
-		res := mac.RunTest(t.Context(), job, api.TestSpec{Name: "omarchy-m-test", Builtin: "omarchy-m-test", TimeoutSec: 120}, nil, nil, out)
+		res := mac.RunTest(t.Context(), job, api.TestSpec{Name: "omarchy-m-test", Builtin: "omarchy-m-test", TimeoutSec: 120, SkipOnScreen: skip}, nil, nil, out)
 		log, _ := os.ReadFile(filepath.Join(out, "log.txt"))
+		if res.Passed {
+			if b, err := os.ReadFile(filepath.Join(out, "omt-report.json")); err != nil || !strings.Contains(string(b), `"name":"lab"`) {
+				t.Errorf("%s: the report lab test wrote was not kept: %q %v", job, b, err)
+			}
+		}
 		return res, string(log)
 	}
+	bin := filepath.Join(home, ".local", "bin", "lab")
 	installed := func() string {
-		b, _ := os.ReadFile(filepath.Join(home, ".local", "share", "omarchy-m-test", "VERSION"))
+		out, _ := exec.Command(bin, "version").Output()
+		return strings.TrimPrefix(strings.SplitN(string(out), "\n", 2)[0], "lab ")
+	}
+	ran := func() string {
+		b, _ := os.ReadFile(filepath.Join(home, "lab-test-args"))
 		return strings.TrimSpace(string(b))
 	}
 
-	// A release signed by another key is not installed, and with no tool
+	// A release signed by another key is not installed, and with no lab
 	// there is nothing to run.
-	res, said := run("j1", omtRelease(t, other, "9.9.9"))
-	if res.Passed || !strings.Contains(said, "signature doesn't match") || !strings.Contains(said, "FAIL: could not install omarchy-m-test") || installed() != "" {
+	res, said := run("j1", labTestRelease(t, other, "v9.9.9"), false)
+	if res.Passed || !strings.Contains(said, "signature doesn't match") || !strings.Contains(said, "FAIL: could not install lab") || installed() != "" {
 		t.Fatalf("a release signed by another key: passed %v, installed %q\n%s", res.Passed, installed(), said)
 	}
 
 	// The lab's release: installed from the lab's own line, then run.
-	res, said = run("j2", omtRelease(t, k, "9.9.9"))
-	if !res.Passed || installed() != "9.9.9" || !strings.Contains(said, l.url+"/install") || !strings.Contains(said, "Signature verified") || !strings.Contains(said, "omarchy-m-test 9.9.9 on ") {
+	res, said = run("j2", labTestRelease(t, k, "v9.9.9"), false)
+	if !res.Passed || installed() != "v9.9.9" || !strings.Contains(said, l.url+"/install/lab") || !strings.Contains(said, "Signature verified") || !strings.Contains(said, "lab test v9.9.9 on ") {
 		t.Fatalf("the lab's release: passed %v, installed %q\n%s", res.Passed, installed(), said)
 	}
+	if !strings.HasPrefix(ran(), "lab test --dry-run --unattended --output ") {
+		t.Errorf("it ran %q", ran())
+	}
 
-	// The next job installs again: the latest before each run.
-	res, said = run("j3", omtRelease(t, k, "9.9.10"))
-	if !res.Passed || installed() != "9.9.10" || !strings.Contains(said, "Upgraded omarchy-m-test 9.9.9 -> 9.9.10") {
+	// The next job installs again: the latest before each run. A locked
+	// Volunteer's Mac leaves the on-screen checks out.
+	res, said = run("j3", labTestRelease(t, k, "v9.9.10"), true)
+	if !res.Passed || installed() != "v9.9.10" || !strings.Contains(said, "Updated lab v9.9.9 -> v9.9.10") {
 		t.Fatalf("the next job: passed %v, installed %q\n%s", res.Passed, installed(), said)
+	}
+	if !strings.HasPrefix(ran(), "lab test --dry-run --unattended --skip video --output ") {
+		t.Errorf("on a locked Mac it ran %q", ran())
 	}
 
 	// A later release with a bad signature leaves the checked one in place,
 	// and the job runs with it.
-	res, said = run("j4", omtRelease(t, other, "9.9.11"))
-	if !res.Passed || installed() != "9.9.10" || !strings.Contains(said, "install failed; running 9.9.10") {
+	res, said = run("j4", labTestRelease(t, other, "v9.9.11"), false)
+	if !res.Passed || installed() != "v9.9.10" || !strings.Contains(said, "install failed; running lab v9.9.10") {
 		t.Fatalf("a bad release over a good one: passed %v, installed %q\n%s", res.Passed, installed(), said)
 	}
 
 	// The key lab-agent pins is the one asked, not the one the line pins.
 	mac.ReleaseKey = other.Public
-	res, said = run("j5", omtRelease(t, k, "9.9.12"))
-	if installed() != "9.9.10" || !strings.Contains(said, "doesn't match the release key this lab-agent pins") {
+	res, said = run("j5", labTestRelease(t, k, "v9.9.12"), false)
+	if installed() != "v9.9.10" || !strings.Contains(said, "doesn't match the release key this lab-agent pins") {
 		t.Fatalf("a release signed by the line's key, not lab-agent's: installed %q\n%s", installed(), said)
 	}
+	mac.ReleaseKey = k.Public
 
-	// The script names the lab and nobody else's install line.
+	// A lab that is not Omarchy Mac Lab's is never replaced, and the job
+	// does not run it.
+	theirs := []byte("#!/bin/sh\necho 'lab 3.1'\n")
+	os.WriteFile(bin, theirs, 0o755)
+	res, said = run("j6", labTestRelease(t, k, "v9.9.13"), false)
+	if now, _ := os.ReadFile(bin); res.Passed || !bytes.Equal(now, theirs) || !strings.Contains(said, "is not Omarchy Mac Lab's lab") {
+		t.Fatalf("a lab that is not ours: passed %v\n%s", res.Passed, said)
+	}
+
+	// A lab of ours from before lab test, which the install could not
+	// update, has no suite to run: the job fails and says so.
+	os.WriteFile(bin, []byte("#!/bin/sh\n[ \"$1\" = version ] && { echo 'lab v0.2.0'; echo 'Omarchy Mac Lab'; exit 0; }\necho \"lab: unknown command \\\"$1\\\" (lab help)\" >&2; exit 1\n"), 0o755)
+	res, said = run("j7", labTestRelease(t, other, "v9.9.14"), false)
+	if res.Passed || !strings.Contains(said, "FAIL: this lab has no lab test") {
+		t.Fatalf("a lab before lab test: passed %v\n%s", res.Passed, said)
+	}
+
+	// The script names the lab and nobody else's install line, and never
+	// omarchy-m-test's own.
 	script, err := os.ReadFile(filepath.Join("..", "agent", "tests", "omarchy-m-test.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, never := range []string{"omarchy-m-testing.org/install", "releases/latest", "maralcbr/omarchy-m-testing/releases"} {
+	for _, never := range []string{"omarchy-m-testing.org/install", "releases/latest", "maralcbr/omarchy-m-testing/releases", "omarchy-m-test.tar.gz", "omarchy-m-test --"} {
 		if strings.Contains(string(script), never) {
 			t.Errorf("the built-in test still names %q", never)
 		}
@@ -919,21 +947,21 @@ func TestBeforeEachJobTheBuiltInTestInstallsTheTestToolFromTheLabsInstallLine(t 
 }
 
 // The lab's install line is read for where the release is and never run:
-// what the built-in test installs is a release whose signature it checked
+// what the built-in test installs is a lab whose signature it checked
 // itself, against the release key the running lab-agent pins. A line that
 // pins that key in a comment and runs a command runs nothing.
 func TestTheBuiltInTestRunsNothingOfTheLabsInstallLine(t *testing.T) {
-	for _, tool := range []string{"bash", "curl", "ssh-keygen", "tar", "gzip"} {
+	for _, tool := range []string{"bash", "curl", "ssh-keygen"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip("no " + tool)
 		}
 	}
 	k, other := sshsigtest.NewKey(t), sshsigtest.NewKey(t)
-	real := newReportsLab(t, func(c *Config) { c.ReleaseKey = k.Public }).do("GET", "/install", "").Body.String()
+	real := newReportsLab(t, func(c *Config) { c.ReleaseKey = k.Public }).do("GET", "/install/lab", "").Body.String()
 	const latest = "https://github.com/omacom/omarchy-maclab/releases/latest/download"
 	var line string
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/install" {
+		if r.URL.Path != "/install/lab" {
 			http.NotFound(w, r)
 			return
 		}
@@ -942,9 +970,8 @@ func TestTheBuiltInTestRunsNothingOfTheLabsInstallLine(t *testing.T) {
 	t.Cleanup(stub.Close)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("XDG_DATA_HOME", "")
-	t.Setenv("OMARCHY_M_TEST_RELEASES", "")
-	os.Unsetenv("OMARCHY_M_TEST_RELEASES")
+	t.Setenv("OMARCHY_LAB_RELEASES", "")
+	os.Unsetenv("OMARCHY_LAB_RELEASES")
 	ran := filepath.Join(home, "ran")
 	mac := &agent.Linux{WorkDir: t.TempDir(), Server: stub.URL, ReleaseKey: k.Public}
 	run := func(job string) (api.TestResult, string) {
@@ -955,8 +982,8 @@ func TestTheBuiltInTestRunsNothingOfTheLabsInstallLine(t *testing.T) {
 		return res, string(log)
 	}
 	installed := func() string {
-		b, _ := os.ReadFile(filepath.Join(home, ".local", "share", "omarchy-m-test", "VERSION"))
-		return strings.TrimSpace(string(b))
+		out, _ := exec.Command(filepath.Join(home, ".local", "bin", "lab"), "version").Output()
+		return strings.TrimPrefix(strings.SplitN(string(out), "\n", 2)[0], "lab ")
 	}
 
 	// A line that pins the key in a comment and runs a command.
@@ -968,23 +995,23 @@ func TestTheBuiltInTestRunsNothingOfTheLabsInstallLine(t *testing.T) {
 
 	// The line as labd serves it, naming a release here, with a command
 	// added: the release it names is installed, and the command never runs.
-	line = strings.Replace(real, latest, "file://"+omtRelease(t, k, "9.9.9"), 1) + "\ntouch \"$HOME/ran\"\n"
+	line = strings.Replace(real, latest, "file://"+labTestRelease(t, k, "v9.9.9"), 1) + "\ntouch \"$HOME/ran\"\n"
 	res, said = run("j2")
-	if _, err := os.Stat(ran); err == nil || !res.Passed || installed() != "9.9.9" || !strings.Contains(said, "Signature verified") {
+	if _, err := os.Stat(ran); err == nil || !res.Passed || installed() != "v9.9.9" || !strings.Contains(said, "Signature verified") {
 		t.Fatalf("the lab's line with a command: passed %v, installed %q\n%s", res.Passed, installed(), said)
 	}
 
 	// A release signed by a key the line pins and lab-agent does not.
-	line = strings.Replace(strings.Replace(real, k.Public, other.Public, 1), latest, "file://"+omtRelease(t, other, "9.9.10"), 1)
+	line = strings.Replace(strings.Replace(real, k.Public, other.Public, 1), latest, "file://"+labTestRelease(t, other, "v9.9.10"), 1)
 	res, said = run("j3")
-	if installed() != "9.9.9" || !strings.Contains(said, "signature doesn't match") || !strings.Contains(said, "install failed; running 9.9.9") {
+	if installed() != "v9.9.9" || !strings.Contains(said, "signature doesn't match") || !strings.Contains(said, "install failed; running lab v9.9.9") {
 		t.Fatalf("a release signed by the line's key: installed %q\n%s", installed(), said)
 	}
 
 	// A lab-agent that pins no release key installs nothing.
 	mac.ReleaseKey = ""
-	line = strings.Replace(real, latest, "file://"+omtRelease(t, k, "9.9.11"), 1)
-	if _, said = run("j4"); installed() != "9.9.9" || !strings.Contains(said, "pins no release key") {
+	line = strings.Replace(real, latest, "file://"+labTestRelease(t, k, "v9.9.11"), 1)
+	if _, said = run("j4"); installed() != "v9.9.9" || !strings.Contains(said, "pins no release key") {
 		t.Fatalf("a lab-agent with no key: installed %q\n%s", installed(), said)
 	}
 }

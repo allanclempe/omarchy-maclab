@@ -329,6 +329,23 @@ func NewMacSignIns(store *Store, rules *Rules, now func() time.Time, github GitH
 		signIns: newLimiter(SignInsPerHour), requests: newLimiter(SignInRequestsPerHour)}
 }
 
+// suiteOf is the command that sent a Mac's sign-in or request, by the name it
+// gives in User-Agent: lab test (lab-test/<version>), else omarchy-m-test,
+// which every Mac had before lab test; updatedOf is what updates it.
+func suiteOf(r *http.Request) string {
+	if strings.HasPrefix(r.UserAgent(), "lab-test/") {
+		return "lab test"
+	}
+	return "omarchy-m-test"
+}
+
+func updatedOf(r *http.Request) string {
+	if strings.HasPrefix(r.UserAgent(), "lab-test/") {
+		return "lab"
+	}
+	return "omarchy-m-test"
+}
+
 func turnedAway(w http.ResponseWriter, status int, format string, args ...any) error {
 	answerJSON(w, status, map[string]any{"error": fmt.Sprintf(format, args...)})
 	return nil
@@ -409,7 +426,7 @@ func (m *MacSignIns) HandleSignIn(w http.ResponseWriter, r *http.Request, addr s
 		token, _ = document.members["github_token"].(string)
 	}
 	if !reGitHubToken.MatchString(token) {
-		return turnedAway(w, http.StatusUnprocessableEntity, "The sign-in isn't what omarchy-m-test sends. Update omarchy-m-test and sign in again.")
+		return turnedAway(w, http.StatusUnprocessableEntity, "The sign-in isn't what %[1]s sends. Update %[2]s and sign in again.", suiteOf(r), updatedOf(r))
 	}
 	key, err := VerifySignature(document, NamespaceSignIn)
 	if err != nil {
@@ -419,7 +436,7 @@ func (m *MacSignIns) HandleSignIn(w http.ResponseWriter, r *http.Request, addr s
 	defer cancel()
 	accountID, handle, err := m.github.TokenUser(ctx, token)
 	if err != nil {
-		return turnedAway(w, http.StatusUnauthorized, "GitHub didn't confirm the sign-in (%s). Run omarchy-m-test --sign-in again.", err)
+		return turnedAway(w, http.StatusUnauthorized, "GitHub didn't confirm the sign-in (%s). Run %s --sign-in again.", err, suiteOf(r))
 	}
 	m.github.Revoke(ctx, token)
 
@@ -566,7 +583,7 @@ func (m *MacSignIns) HandleRequest(w http.ResponseWriter, r *http.Request, addr 
 		}
 	}
 	if request == "" || requestedAt == nil {
-		return turnedAway(w, http.StatusUnprocessableEntity, "The request isn't what omarchy-m-test sends. Update omarchy-m-test and try again.")
+		return turnedAway(w, http.StatusUnprocessableEntity, "The request isn't what %[1]s sends. Update %[2]s and try again.", suiteOf(r), updatedOf(r))
 	}
 	key, err := VerifySignature(document, NamespaceSignIn)
 	if err != nil {
@@ -596,7 +613,7 @@ func (m *MacSignIns) HandleRequest(w http.ResponseWriter, r *http.Request, addr 
 			}
 		}
 		if !ended {
-			return turnedAway(w, http.StatusConflict, "This Mac signed in again after this sign-out was made, so it was refused. Run omarchy-m-test --sign-out again.")
+			return turnedAway(w, http.StatusConflict, "This Mac signed in again after this sign-out was made, so it was refused. Run %s --sign-out again.", suiteOf(r))
 		}
 		answerJSON(w, http.StatusOK, map[string]any{"signed_in": false, "signed_out": signIn.Handle})
 	case signIn != nil:

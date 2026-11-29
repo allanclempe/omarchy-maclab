@@ -7,7 +7,8 @@
 # Silicon, Linux on arm64 or x86-64), verifies its signature against the
 # release key pinned below (ssh-keygen -Y verify) and installs it as
 # ~/.local/bin/lab. Running it again updates in place. Nothing else changes,
-# and nothing needs root.
+# and nothing needs root. lab for Linux on arm64 carries the test suite,
+# which `lab test` unpacks for itself the first time it runs.
 #
 # A lab already at ~/.local/bin/lab that is not Omarchy Mac Lab's (a build of
 # maclab's own, for another lab) is never replaced: the install stops.
@@ -111,10 +112,23 @@ main() {
     echo "Installed lab $version."
   fi
 
+  local run="lab"
   case ":$PATH:" in
-    *":$bin_dir:"*) echo "Log in with: lab login https://lab.omarchy-mac.org" ;;
-    *) echo "Log in with: $bin login https://lab.omarchy-mac.org (add $bin_dir to your PATH to type just lab)" ;;
+    *":$bin_dir:"*) ;;
+    *) run="$bin" ;;
   esac
+  # On an Apple Silicon Mac under Omarchy, lab carries the test suite.
+  if [[ "$os-$arch" == linux-arm64 ]]; then
+    echo "Test this Mac with: $run test (it needs no login)"
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "lab test needs python3, which isn't installed. Install it with: sudo pacman -S python"
+    fi
+  fi
+  if [[ "$run" == lab ]]; then
+    echo "Log in with: lab login https://lab.omarchy-mac.org"
+  else
+    echo "Log in with: $bin login https://lab.omarchy-mac.org (add $bin_dir to your PATH to type just lab)"
+  fi
 }
 
 main "$@"

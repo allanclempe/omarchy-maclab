@@ -35,13 +35,20 @@ test:
 # for its three machines, and the mini's bundle (labd, oobd, lab-builder and
 # the lab-agent handed to Macs). lab-loop, lab-esp, lab-workflow and
 # lab-recovery-default are not shipped: whoever needs one builds it from source.
+# lab for Linux on arm64 carries the test suite's engine, ENGINE, the test
+# tool's tarball release/build.sh made: lab test unpacks and runs it. The
+# tarball sits beside internal/labtest only while that one lab is built.
 RELEASE_OUT ?= dist/unsigned
 RELEASE_BUILD = CGO_ENABLED=0 $(GO) build -trimpath
 SERVER_BIN = $(RELEASE_OUT)/.stage/lab-server/bin
+ENGINE ?=
 release-binaries:
+	test -s "$(ENGINE)" || { echo "release-binaries needs ENGINE, the test tool's tarball" >&2; exit 1; }
 	mkdir -p "$(SERVER_BIN)"
 	GOOS=darwin GOARCH=arm64 $(RELEASE_BUILD) -ldflags "$(LDFLAGS) $(STAMP)" -o "$(RELEASE_OUT)/lab-darwin-arm64" ./cmd/lab
-	GOOS=linux GOARCH=arm64 $(RELEASE_BUILD) -ldflags "$(LDFLAGS) $(STAMP)" -o "$(RELEASE_OUT)/lab-linux-arm64" ./cmd/lab
+	cp "$(ENGINE)" internal/labtest/engine.tar.gz; \
+	GOOS=linux GOARCH=arm64 $(RELEASE_BUILD) -tags labengine -ldflags "$(LDFLAGS) $(STAMP)" -o "$(RELEASE_OUT)/lab-linux-arm64" ./cmd/lab; \
+	status=$$?; rm -f internal/labtest/engine.tar.gz; exit $$status
 	GOOS=linux GOARCH=amd64 $(RELEASE_BUILD) -ldflags "$(LDFLAGS) $(STAMP)" -o "$(RELEASE_OUT)/lab-linux-amd64" ./cmd/lab
 	GOOS=darwin GOARCH=arm64 $(RELEASE_BUILD) -ldflags "$(LDFLAGS) $(LABD_STAMP)" -o "$(SERVER_BIN)/labd" ./cmd/labd
 	GOOS=darwin GOARCH=arm64 $(RELEASE_BUILD) -ldflags "$(LDFLAGS)" -o "$(SERVER_BIN)/oobd" ./cmd/oobd

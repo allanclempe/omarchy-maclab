@@ -93,7 +93,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Protocol, Sequence
 
-from . import TOOL_NAME, TOOL_VERSION, bundled
+from . import COMMAND, TOOL_VERSION, bundled
 
 COMMAND_TIMEOUT_SECONDS = 60
 # IPC to a session server (PipeWire, PulseAudio, D-Bus, systemd): an answer takes well under a second, or never comes.
@@ -125,7 +125,8 @@ QUIET_ENV = {"PAGER": "cat", "SYSTEMD_PAGER": "cat", "GIT_PAGER": "cat", "SYSTEM
 PACKAGE_TIMEOUT_SECONDS = 1800
 HTTP_TIMEOUT_SECONDS = 30
 # Every request names the tool: the lab and its edge tell it from a browser and from other clients.
-USER_AGENT = f"{TOOL_NAME}/{TOOL_VERSION}"
+# lab test names itself lab-test: "lab/" is the lab command's own name (internal/server/labcli.go).
+USER_AGENT = f"{COMMAND.replace(' ', '-')}/{TOOL_VERSION}"
 # GETs only look up the latest release; a slow or absent network must not hold up a run.
 GET_TIMEOUT_SECONDS = 5
 # File reads (sysfs, debugfs, configuration): a driver that never answers or a FIFO a config names must not hold the run.

@@ -54,6 +54,11 @@ const usage = `lab: run kernels and tests on the Macs of Omarchy Mac Lab
                                       with its desktop user's Machine key. A Lab-owned Mac any Maintainer, a
                                       Volunteer's Mac its Volunteer. --replace makes you its handle when it has
                                       another's
+  lab test [--dry-run] [--unattended] [--upload REPORT] [--sign-in | --sign-out | --status] [...]
+                                      on an Apple Silicon Mac under Omarchy: test this Mac's hardware, show the
+                                      report and upload it if you say so. Needs no login; every option of the
+                                      suite's (lab test --help). --sign-in signs the Mac in at the Mac, with
+                                      GitHub's device flow, for a Mac no lab-agent runs on
   lab agent-update <mac>              update a Mac's lab-agent to the lab's now, while the Mac is idle
                                       (Maintainers); the Agent rollout does it by itself. The Mac checks the new
                                       agent's signature itself. A Volunteer's Mac takes only one that ran well on
@@ -157,9 +162,9 @@ var (
 		"builds", "build-log", "build-get", "exec", "run", "crashtest", "pack", "jobs", "job", "wait", "cancel",
 		"logs", "gate", "exclude", "retry", "publish", "lease", "release", "installed", "reset", "oob", "audit",
 		"upload", "agent-update", "macos", "controller", "mcp", "version", "set", "compare", "bench", "perf",
-		"sign-in",
+		"sign-in", "test",
 	}
-	atHome = []string{"boot-test", "login", "pack", "mcp", "version"}
+	atHome = []string{"boot-test", "login", "pack", "mcp", "version", "test"}
 )
 
 func known(cmd string) bool { return slices.Contains(commands, cmd) }
@@ -188,6 +193,8 @@ func main() {
 		err = serveMCP(ctx)
 	case "version":
 		err = showVersion(ctx, os.Stdout)
+	case "test":
+		err = labTest(args)
 	default:
 		// An unknown word is said to be one before any login is asked for.
 		if !known(cmd) {

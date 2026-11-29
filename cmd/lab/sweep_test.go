@@ -78,6 +78,7 @@ var specTable = map[string]string{
 	"boot-test":                 "unchanged",
 	"bench mirror":              "added",
 	"perf rerun":                "added",
+	"test":                      "added",
 }
 
 // The table's retired rows.
@@ -94,8 +95,9 @@ var siteOnly = []string{"people", "person", "request", "requests", "lend", "invi
 // `boot-test` work on files of the person's own machine and ask the lab
 // nothing. `bench mirror` downloads gigabytes to the person's machine.
 // `sign-in` is a GitHub sign-in in the person's own browser, which no agent
-// makes for them.
-var noTool = []string{"login", "mcp", "pack", "boot-test", "bench", "controller", "sign-in"}
+// makes for them. `test` runs the test suite on the Mac the person is at,
+// and asks the lab nothing.
+var noTool = []string{"login", "mcp", "pack", "boot-test", "bench", "controller", "sign-in", "test"}
 
 func tableCommands() (top []string, subs map[string][]string) {
 	subs = map[string][]string{}
