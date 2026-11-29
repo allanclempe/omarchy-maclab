@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -72,10 +73,50 @@ func (l *signInLab) answersSignIn(v *dev, key string) *macAgent {
 	return m
 }
 
+// signInLines are the lines "Agents" was told of Mac sign-ins.
+func signInLines(a *agentsTold) []string {
+	var out []string
+	for _, line := range a.lines() {
+		if strings.Contains(line, " in from the lab") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 func (m *macAgent) commands() []api.Command {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]api.Command(nil), m.got...)
+}
+
+// labTokens are the Lab tokens the tests' `lab` runs with, by person.
+var labTokens = map[*browser]string{}
+
+// labToken is the browser's person's Lab token, made the first time.
+func (b *browser) labToken() string {
+	b.l.t.Helper()
+	if labTokens[b] == "" {
+		labTokens[b] = b.makeToken("laptop", "90")
+		b.l.t.Cleanup(func() { delete(labTokens, b) })
+	}
+	return labTokens[b]
+}
+
+// asLab asks labd as `lab` does, with the browser's person's Lab token.
+func (b *browser) asLab(method, target, body string) *httptest.ResponseRecorder {
+	b.l.t.Helper()
+	r := httptest.NewRequest(method, "http://"+labHost+target, strings.NewReader(body))
+	r = r.WithContext(onTunnel(r.Context()))
+	r.RemoteAddr = "@"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("CF-Connecting-IP", "203.0.113.9")
+	r.Header.Set("Authorization", "Bearer "+b.labToken())
+	r.Header.Set("User-Agent", "lab/0.2.0")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	b.l.h.ServeHTTP(w, r)
+	return w
 }
 
 // startSignIn runs `lab sign-in <mac>` as the browser's person, up to the
@@ -83,7 +124,7 @@ func (m *macAgent) commands() []api.Command {
 func (b *browser) startSignIn(mac string, replace bool) (int, api.MacSignIn, string) {
 	b.l.t.Helper()
 	body, _ := json.Marshal(api.MacSignInRequest{Replace: replace})
-	w := b.write("POST", "/api/devices/"+mac+"/sign-in", string(body), "Content-Type", "application/json")
+	w := b.asLab("POST", "/api/devices/"+mac+"/sign-in", string(body))
 	var t api.MacSignIn
 	json.Unmarshal(w.Body.Bytes(), &t)
 	return w.Code, t, w.Body.String()
@@ -127,7 +168,7 @@ func (b *browser) gitHubAt(address string, id int64) *httptest.ResponseRecorder 
 // waitSignIn is what the waiting `lab sign-in` hears.
 func (b *browser) waitSignIn(mac string, t api.MacSignIn) api.MacSignIn {
 	b.l.t.Helper()
-	w := b.do("GET", "/api/devices/"+mac+"/sign-in/"+t.ID+"?wait=1", "")
+	w := b.asLab("GET", "/api/devices/"+mac+"/sign-in/"+t.ID+"?wait=1", "")
 	var got api.MacSignIn
 	if line := heldLast(b.l.t, w.Body.String()); w.Code != http.StatusOK || line.Error != "" || json.Unmarshal(line.Result, &got) != nil {
 		b.l.t.Fatalf("the wait for lab sign-in %s: %d %s", mac, w.Code, w.Body)
@@ -145,6 +186,7 @@ func TestAMaintainerSignsALabOwnedMacInFromTheLab(t *testing.T) {
 	l.signedIn(ownerID)
 	v := l.lrMac("m2-max", "j416c", nil)
 	mac := l.answersSignIn(v, "m2-max")
+	ravi.labToken()
 	agents := l.toldAgents()
 	l.s.seedMacHandles()
 	l.handleIs(v, "owner", reports.HandleNotValidated)
@@ -194,7 +236,7 @@ func TestAMaintainerSignsALabOwnedMacInFromTheLab(t *testing.T) {
 	if got := l.recordLines(1); len(got) != 1 || got[0] != "@ravi signed m2-max in from the lab, replacing its Mac handle @owner" {
 		t.Errorf("the People record: %q", got)
 	}
-	if got := strings.Join(agents.lines(), "\n"); got != "ravi signed m2-max in from the lab (its handle was owner)." {
+	if got := strings.Join(signInLines(agents), "\n"); got != "ravi signed m2-max in from the lab (its handle was owner)." {
 		t.Errorf(`"Agents" was told %q`, got)
 	}
 	// What the Mac reports from now on is a Verified run.
@@ -232,7 +274,7 @@ func TestALabSignInAddressSignsInOnlyItsOwnPerson(t *testing.T) {
 	l.handleIs(v, "owner", reports.HandleNotValidated)
 	// Nobody else reads how it stands.
 	grace := l.signedIn(graceID)
-	if w := grace.do("GET", "/api/devices/m2-max/sign-in/"+ticket.ID+"?wait=1", ""); w.Code == http.StatusOK {
+	if w := grace.asLab("GET", "/api/devices/m2-max/sign-in/"+ticket.ID+"?wait=1", ""); w.Code == http.StatusOK {
 		t.Errorf("another person read the sign-in: %d %s", w.Code, w.Body)
 	}
 }
@@ -296,6 +338,7 @@ func TestAMacThatDoesNotAnswerIsNotSignedIn(t *testing.T) {
 	mac.mu.Lock()
 	mac.quiet = true
 	mac.mu.Unlock()
+	ravi.labToken()
 	agents := l.toldAgents()
 	ticket := ravi.mustStartSignIn("m2-max", true)
 	w := l.browser().gitHubAt(ticket.URL, maintainerID)
@@ -303,7 +346,7 @@ func TestAMacThatDoesNotAnswerIsNotSignedIn(t *testing.T) {
 		t.Errorf("a Mac that does not answer: %d %s", w.Code, w.Body)
 	}
 	l.handleIs(v, "owner", reports.HandleNotValidated)
-	if len(l.macSignIns(maintainerID)) != 0 || len(agents.lines()) != 0 {
+	if len(l.macSignIns(maintainerID)) != 0 || len(signInLines(agents)) != 0 {
 		t.Error("a sign-in the Mac never answered changed something")
 	}
 }
@@ -337,5 +380,42 @@ func TestAnUploadUnderAnotherInstallsKeyRecordsTheHandleChange(t *testing.T) {
 	l.macUpload("m2-max", "m1-pro-mx-mac")
 	if got := l.recordLines(1); len(got) != 1 || got[0] != "@grace signed in from m2-max, replacing its Mac handle @edith" {
 		t.Errorf("the People record after a report of the same key: %q", got)
+	}
+}
+
+// A sign-in is started with a Lab token, never a browser session; revoking
+// the token before GitHub answers ends it, and a GitHub sign-in that fails
+// tells the waiting lab at once.
+func TestALabSignInLivesOnlyWithItsLabToken(t *testing.T) {
+	l := publishLab(t, nil)
+	ravi := l.lrMaintainer()
+	v := l.lrMac("m2-max", "j416c", nil)
+	mac := l.answersSignIn(v, "m2-max")
+	body, _ := json.Marshal(api.MacSignInRequest{Replace: true})
+	if w := ravi.write("POST", "/api/devices/m2-max/sign-in", string(body), "Content-Type", "application/json"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "Lab token") {
+		t.Errorf("a browser session started a sign-in: %d %s", w.Code, w.Body)
+	}
+
+	ticket := ravi.mustStartSignIn("m2-max", true)
+	if w := ravi.form(fmt.Sprintf("/me/tokens/%d/revoke", l.tokenID(maintainerID, "laptop")), "sure", "yes"); w.Code != http.StatusSeeOther {
+		t.Fatalf("revoke: %d %s", w.Code, w.Body)
+	}
+	if w := l.browser().gitHubAt(ticket.URL, maintainerID); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "revoked") {
+		t.Errorf("a sign-in after its token was revoked: %d %s", w.Code, w.Body)
+	}
+	if len(mac.commands()) != 0 || len(l.macSignIns(maintainerID)) != 0 {
+		t.Error("a sign-in whose token was revoked reached the Mac")
+	}
+
+	// GitHub sends the browser back with no code: the person said no.
+	delete(labTokens, ravi)
+	ticket = ravi.mustStartSignIn("m2-max", true)
+	b := l.browser()
+	u, _ := url.Parse(ticket.URL)
+	w := b.do("GET", u.RequestURI(), "")
+	auth, _ := url.Parse(w.Header().Get("Location"))
+	b.do("GET", "/auth/github/callback?state="+url.QueryEscape(auth.Query().Get("state"))+"&error=access_denied", "")
+	if got := ravi.waitSignIn("m2-max", ticket); got.State != api.MacSignInRefused || !strings.Contains(got.Message, "GitHub didn't sign you in") {
+		t.Errorf("lab sign-in heard %+v after GitHub said no", got)
 	}
 }

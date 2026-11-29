@@ -262,6 +262,9 @@ type Server struct {
 	auditWrite sync.RWMutex
 	// handlesMu makes a Mac's handle row once (macHandleKey).
 	handlesMu sync.Mutex
+	// handleChangeMu has an assignment of a Mac's handle and a sign-in from
+	// the lab (lab_signin.go) change it one at a time.
+	handleChangeMu sync.Mutex
 	// retiredAudit is where labd's copy of each Mac retired since it started
 	// keeps its Audit log, under mu (access.go).
 	retiredAudit map[*dev]string

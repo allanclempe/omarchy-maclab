@@ -46,6 +46,12 @@ type labSignIn struct {
 	handle    string
 	replace   bool
 	expires   time.Time
+	// token is the Lab token it was started with, by its hash and id, and
+	// person whom it was of then: a revoked token, or a changed role, ends
+	// the sign-in as it ends a request on its way.
+	tokenHash string
+	tokenID   int64
+	person    Person
 
 	// busy is a browser's GitHub sign-in being finished; view is how the
 	// sign-in ended, once done is closed.
@@ -92,6 +98,37 @@ func (p *labSignIns) get(id string, now time.Time) *labSignIn {
 		return nil
 	}
 	return t
+}
+
+// waiting reports whether the sign-in with that id waits for a browser's
+// GitHub sign-in: not taken by one, not ended and not past its time.
+func (p *labSignIns) waiting(id string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := p.m[hashSecret(id)]
+	return t != nil && !t.busy && !t.ended() && !now.After(t.expires)
+}
+
+// status is how t stands now.
+func (p *labSignIns) status(t *labSignIn, now time.Time) api.MacSignIn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case t.ended():
+		return t.view
+	case now.After(t.expires) && !t.busy:
+		return api.MacSignIn{ID: t.id, Expires: t.expires, State: api.MacSignInRefused,
+			Message: "Nobody signed in with GitHub at the address in time. Nothing was changed: run lab sign-in again."}
+	}
+	return api.MacSignIn{ID: t.id, Expires: t.expires, State: api.MacSignInWaiting}
+}
+
+// fail ends the sign-in with that id, still waiting, as refused: its
+// browser's GitHub sign-in failed.
+func (p *labSignIns) fail(id, why string, now time.Time) {
+	if t := p.begin(id, now); t != nil {
+		p.end(t, api.MacSignIn{ID: t.id, Expires: t.expires, State: api.MacSignInRefused, Message: why})
+	}
 }
 
 // begin takes the sign-in with that id for a browser's GitHub sign-in to
@@ -170,10 +207,14 @@ func (s *Server) hLabSignIn(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusNotFound, "no device %q", r.PathValue("name"))
 		return
 	}
-	p := credentialOf(r)
+	u := tokenUseOf(r)
 	var req api.MacSignInRequest
 	if r.ContentLength != 0 && !decodeBody(w, r, 1<<10, &req) {
 		return
+	}
+	var p *Person
+	if u != nil {
+		p = &u.Person
 	}
 	err := s.labSignsIn()
 	if err == nil {
@@ -193,7 +234,8 @@ func (s *Server) hLabSignIn(w http.ResponseWriter, r *http.Request) {
 	}
 	d := v.snapshot()
 	t := &labSignIn{id: randHex(24), mac: d.Name, device: d.ID, accountID: p.AccountID, handle: p.Handle, replace: req.Replace,
-		expires: s.now().Add(stateTTL), done: make(chan struct{})}
+		expires: s.now().Add(stateTTL), done: make(chan struct{}),
+		tokenHash: hashSecret(bearer(r)), tokenID: u.token.ID, person: u.Person}
 	s.labSignIns.add(t, s.now())
 	writeJSON(w, api.MacSignIn{ID: t.id, URL: s.publicBase(r) + "/sign-in/mac/" + t.id, Expires: t.expires, State: api.MacSignInWaiting})
 }
@@ -202,6 +244,7 @@ func (s *Server) hLabSignIn(w http.ResponseWriter, r *http.Request) {
 // the sign-in stands, once it ends or the wait is over. Only the person who
 // started it reads it.
 func (s *Server) hLabSignInWait(w http.ResponseWriter, r *http.Request) {
+	notePath(r, "/api/devices/"+r.PathValue("name")+"/sign-in/-") // its id is a secret
 	p := credentialOf(r)
 	t := s.labSignIns.get(r.PathValue("id"), s.now())
 	if t == nil || p == nil || t.accountID != p.AccountID || t.mac != r.PathValue("name") {
@@ -217,14 +260,7 @@ func (s *Server) hLabSignInWait(w http.ResponseWriter, r *http.Request) {
 			return nil, r.Context().Err()
 		case <-s.clock().After(wait):
 		}
-		if t.ended() {
-			return t.view, nil
-		}
-		if s.now().After(t.expires) && !t.busy {
-			return api.MacSignIn{ID: t.id, Expires: t.expires, State: api.MacSignInRefused,
-				Message: "Nobody signed in with GitHub at the address in time. Nothing was changed: run lab sign-in again."}, nil
-		}
-		return api.MacSignIn{ID: t.id, Expires: t.expires, State: api.MacSignInWaiting}, nil
+		return s.labSignIns.status(t, s.now()), nil
 	})
 }
 
@@ -237,8 +273,9 @@ func (s *Server) hLabSignInBrowser(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 404, "sign-in is not set up on this lab")
 		return
 	}
-	t := s.labSignIns.get(r.PathValue("id"), s.now())
-	if t == nil || t.busy || t.ended() || s.now().After(t.expires) {
+	notePath(r, "/sign-in/mac/-") // its id is a secret
+	id := r.PathValue("id")
+	if !s.labSignIns.waiting(id, s.now()) {
 		if !s.tooManyRefused(w, r) {
 			httpErr(w, 400, "That lab sign-in address is stale or used. Run lab sign-in again.")
 		}
@@ -247,7 +284,7 @@ func (s *Server) hLabSignInBrowser(w http.ResponseWriter, r *http.Request) {
 	origin, _ := s.externalOrigin(r)
 	secure := strings.HasPrefix(origin, "https://")
 	state := randHex(24)
-	s.signIns.put(hashSecret(state), pendingSignIn{labSignIn: t.id, expires: s.now().Add(stateTTL)}, s.now())
+	s.signIns.put(hashSecret(state), pendingSignIn{labSignIn: id, expires: s.now().Add(stateTTL)}, s.now())
 	setCookie(w, stateCookie(secure), state, secure, int(stateTTL.Seconds()))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", app.authorizeURL(s.publicBase(r)+"/auth/github/callback", state))
@@ -286,6 +323,9 @@ func (s *Server) labSignIn(ctx context.Context, t *labSignIn, who githubIdentity
 	}
 	if err := s.labSignsIn(); err != nil {
 		return refused("%v", err)
+	}
+	if cut := s.tokenCut(t.tokenHash, t.tokenID, t.person); cut != nil {
+		return refused("%s%s", strings.TrimPrefix(cut.why, "refused: "), unchanged)
 	}
 	v := s.dev(t.mac)
 	if v == nil || v.snapshot().ID != t.device {
@@ -356,6 +396,13 @@ func (s *Server) labSignIn(ctx context.Context, t *labSignIn, who githubIdentity
 	// meanwhile is asked again.
 	s.forgetting.RLock()
 	defer s.forgetting.RUnlock()
+	// An assignment and a sign-in from the lab change a Mac's handle one at
+	// a time: what --replace was asked about is what it replaces.
+	s.handleChangeMu.Lock()
+	defer s.handleChangeMu.Unlock()
+	if cut := s.tokenCut(t.tokenHash, t.tokenID, t.person); cut != nil {
+		return refused("%s%s", strings.TrimPrefix(cut.why, "refused: "), unchanged)
+	}
 	if p, err = s.person(who.ID); err != nil {
 		s.log.Printf("lab sign-in of %s as @%s: %v", t.mac, who.Login, err)
 		return refused("The lab could not read who you are. Try again.%s", unchanged)
@@ -391,6 +438,10 @@ func (s *Server) labSignIn(ctx context.Context, t *labSignIn, who githubIdentity
 	}
 	if !s.bindKey(v, d.ID, machineID, true) {
 		return failed(fmt.Sprintf("The Machine key %s signed with is another Mac's, so it was not signed in.", t.mac))
+	}
+	if held, err := s.reports.DeviceKeyOf(machineID); err != nil || held == "" || held != v.snapshot().DeviceKey {
+		s.log.Printf("lab sign-in of %s: its Machine key is not tied to it (%v)", t.mac, err)
+		return failed("The lab could not tie the Machine key to " + t.mac + ". Try again.")
 	}
 	_, verified, err := s.macSignIns.SignInMachine(machineID, who.ID, who.Login)
 	switch {

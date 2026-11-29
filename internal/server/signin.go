@@ -16,6 +16,7 @@ package server
 import (
 	"context"
 	"crypto/subtle"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -178,6 +179,8 @@ func (s *Server) hSignInCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	code := q.Get("code")
 	if code == "" {
+		// A `lab sign-in` waiting on this browser hears it went nowhere.
+		s.labSignIns.fail(pending.labSignIn, "GitHub didn't sign you in. Nothing was changed: run lab sign-in again.", s.now())
 		if !s.tooManyRefused(w, r) {
 			httpErr(w, 400, "GitHub didn't sign you in. %s", again)
 		}
@@ -191,6 +194,7 @@ func (s *Server) hSignInCallback(w http.ResponseWriter, r *http.Request) {
 		who, err = app.user(ctx, token)
 	}
 	if err != nil {
+		s.labSignIns.fail(pending.labSignIn, fmt.Sprintf("GitHub didn't sign you in (%v). Nothing was changed: run lab sign-in again.", err), s.now())
 		if !s.tooManyRefused(w, r) {
 			httpErr(w, 503, "GitHub didn't sign you in (%v). %s", err, again)
 		}

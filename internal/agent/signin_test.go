@@ -66,11 +66,6 @@ func TestTheMachineKeyIsReadAsItsUserCouldReadIt(t *testing.T) {
 	if k, err := readMachineKey(home, uid, ".local/state"); err != nil || publicOf(t, k) != omt {
 		t.Errorf("with both, omarchy-m-test's is not the one read: %v", err)
 	}
-	// The user's own XDG_STATE_HOME.
-	own := machineKeyAt(t, home, "state/omarchy-m-test/machine-key")
-	if k, err := readMachineKey(home, uid, "state"); err != nil || publicOf(t, k) != own {
-		t.Errorf("under XDG_STATE_HOME: %v", err)
-	}
 	if _, err := readMachineKey(home, uid+1, ".local/state"); err == nil || !strings.Contains(err.Error(), "not owned by the desktop user") {
 		t.Errorf("a key another account owns: %v", err)
 	}
@@ -144,22 +139,6 @@ func TestASignatureWithAnSSHKeygenKeyVerifies(t *testing.T) {
 	cmd.Stdin = strings.NewReader(challenge)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("ssh-keygen -Y verify: %v %s", err, out)
-	}
-}
-
-func TestAStateHomeCountsOnlyInsideTheHome(t *testing.T) {
-	for dir, want := range map[string]string{
-		"/home/grace/.local/state": ".local/state",
-		"/home/grace/state":        "state",
-		"/var/state":               "fallback",
-		"/home/grace/../root":      "fallback",
-		"relative":                 "fallback",
-		"/home/grace":              "fallback",
-		"/home/grace/a/../b":       "fallback",
-	} {
-		if got := stateUnderHome("/home/grace", dir, "fallback"); got != want {
-			t.Errorf("XDG_STATE_HOME=%s: %q, want %q", dir, got, want)
-		}
 	}
 }
 

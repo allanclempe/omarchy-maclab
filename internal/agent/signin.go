@@ -13,7 +13,6 @@ package agent
 // sign with themselves.
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -21,13 +20,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
@@ -72,7 +69,7 @@ func (a *Agent) signIn(ctx context.Context, c api.Command) (any, error) {
 }
 
 // SignWithMachineKey signs with the Machine key of the Mac's desktop user.
-func (l *Linux) SignWithMachineKey(ctx context.Context, namespace string, message []byte) (string, []byte, error) {
+func (l *Linux) SignWithMachineKey(_ context.Context, namespace string, message []byte) (string, []byte, error) {
 	if l.GUIUser == "" {
 		return "", nil, errors.New("this Mac has no desktop user set up (lab-agent setup --gui-user), so no Machine key to sign with")
 	}
@@ -84,46 +81,17 @@ func (l *Linux) SignWithMachineKey(ctx context.Context, namespace string, messag
 	if err != nil {
 		return "", nil, fmt.Errorf("the desktop user %s: uid %q", l.GUIUser, u.Uid)
 	}
-	key, err := readMachineKey(u.HomeDir, uid, userStateDir(ctx, u))
+	key, err := readMachineKey(u.HomeDir, uid, userStateDir)
 	if err != nil {
 		return "", nil, err
 	}
 	return sshsig.PublicKey(key.Public().(ed25519.PublicKey)), sshsig.Sign(key, namespace, message), nil
 }
 
-// userStateDir is the user's state directory as a path under their home:
-// XDG_STATE_HOME as their own session manager has it, when it is a folder
-// of their home, and ".local/state" otherwise, as omarchy-m-test reads it.
-func userStateDir(ctx context.Context, u *user.User) string {
-	const fallback = ".local/state"
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, "systemctl", "--user", "--machine="+u.Username+"@.host", "show-environment")
-	cmd.Stdout = &out
-	if runGroup(cmd) != nil {
-		return fallback
-	}
-	for _, line := range strings.Split(out.String(), "\n") {
-		if v, ok := strings.CutPrefix(line, "XDG_STATE_HOME="); ok {
-			return stateUnderHome(u.HomeDir, v, fallback)
-		}
-	}
-	return fallback
-}
-
-// stateUnderHome is dir, an XDG_STATE_HOME, as a path under home; fallback
-// when it is not absolute, not clean or not in home.
-func stateUnderHome(home, dir, fallback string) string {
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-		return fallback
-	}
-	rel, err := filepath.Rel(filepath.Clean(home), dir)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
-		return fallback
-	}
-	return rel
-}
+// userStateDir is the desktop user's state directory, as a path under
+// their home: the one lab-agent runs omarchy-m-test with, whose key signs
+// the Mac's lab reports. lab-agent sets no XDG_STATE_HOME for it.
+const userStateDir = ".local/state"
 
 // machineKeyFiles are where a Machine key is, under the state directory:
 // omarchy-m-test's first, which a Mac that has both still signs with.
