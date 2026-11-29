@@ -118,6 +118,10 @@ func (s *Store) signIn(machineID string, accountID int64, handle string, at time
 	if err := renameIn(tx, accountID, handle, at); err != nil {
 		return nil, nil, err
 	}
+	// A key signed in is its Mac's current key, and stays so when it signs out.
+	if _, err := tx.Exec(`UPDATE mac_handle_keys SET used_at = max(used_at, ?) WHERE machine_id = ?`, now, machineID); err != nil {
+		return nil, nil, err
+	}
 	if was, _, err = s.settleMachine(tx, machineID, at); err != nil {
 		return nil, nil, err
 	}

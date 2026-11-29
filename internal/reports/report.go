@@ -252,9 +252,12 @@ func (s *Store) add(judged *Judged, at time.Time, onMTeam func(accountID int64) 
 	if _, err := tx.Exec(`UPDATE report_digests SET report_id = ? WHERE digest = ?`, id, digest); err != nil {
 		return nil, "", false, err
 	}
-	// The key that signed it is its Mac's current key.
-	if err := s.used(tx, judged.MachineID, at); err != nil {
-		return nil, "", false, err
+	// The key that signed a report its Mac sent is the Mac's current key; a
+	// lab job's was made so when the lab collected it.
+	if lab == nil {
+		if err := s.used(tx, judged.MachineID, at); err != nil {
+			return nil, "", false, err
+		}
 	}
 	return stored, "", false, tx.Commit()
 }

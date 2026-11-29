@@ -250,7 +250,20 @@ func (s *Store) MachineKeyFree(deviceKey, machineID string) (bool, error) {
 // a key another Mac the lab enrolled holds. A key that came with a Retired
 // Mac, or with a Mac known only by its sign-in, proves it is this Mac: every
 // key of that one moves to this one, and that one goes.
+//
+// A key added is the Mac's current key, as when it signs a report it sent;
+// TieMachineKey ties a key and leaves which key is current alone.
 func (s *Store) AddMachineKey(deviceKey, machineID string, at time.Time) (bool, error) {
+	return s.addMachineKey(deviceKey, machineID, at, true)
+}
+
+// TieMachineKey is AddMachineKey for a key the Mac is known by, not one it
+// used now: a key it already holds stays as current as it was.
+func (s *Store) TieMachineKey(deviceKey, machineID string, at time.Time) (bool, error) {
+	return s.addMachineKey(deviceKey, machineID, at, false)
+}
+
+func (s *Store) addMachineKey(deviceKey, machineID string, at time.Time, use bool) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -261,6 +274,9 @@ func (s *Store) AddMachineKey(deviceKey, machineID string, at time.Time) (bool, 
 		return false, err
 	}
 	if held == deviceKey {
+		if !use {
+			return true, nil
+		}
 		// A key the Mac had before, used again, is its current key again.
 		if err := s.used(tx, machineID, at); err != nil {
 			return false, err

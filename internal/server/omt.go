@@ -269,19 +269,31 @@ func (r *jobRun) bindMachineKey(report []byte) bool {
 	if !ok {
 		return true
 	}
-	return r.s.bindKey(r.v, r.j.DeviceID, id)
+	return r.s.bindKey(r.v, r.j.DeviceID, id, true)
 }
 
 // bindKey ties the Machine key id to the Mac when enrollment is its own,
 // and makes it the Mac's machine id. It is false for a key another Mac
 // holds.
-func (s *Server) bindKey(v *dev, enrollment, id string) bool {
+//
+// used says the Mac signed with the key now, a report just collected; a
+// report published later ties its key and leaves the Mac's current key.
+func (s *Server) bindKey(v *dev, enrollment, id string, used bool) bool {
 	if v.snapshot().ID != enrollment {
 		return true
 	}
+	fresh := used
 	if key := s.macHandleKey(v); key != "" {
 		was, _ := s.reports.MacHandleOf(key)
-		ok, err := s.reports.AddMachineKey(key, id, s.now())
+		// A key the Mac did not hold is its newest, whenever it signed.
+		if held, err := s.reports.DeviceKeyOf(id); err == nil && held != key {
+			fresh = true
+		}
+		add := s.reports.TieMachineKey
+		if used {
+			add = s.reports.AddMachineKey
+		}
+		ok, err := add(key, id, s.now())
 		if err != nil {
 			s.log.Printf("the Machine key of %s: %v", v.snapshot().Name, err)
 		} else if !ok {
@@ -295,7 +307,7 @@ func (s *Server) bindKey(v *dev, enrollment, id string) bool {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.d.ID == enrollment && !v.forgotten && v.d.MachineID != id {
+	if v.d.ID == enrollment && !v.forgotten && v.d.MachineID != id && (fresh || v.d.MachineID == "") {
 		v.d.MachineID = id
 		v.saveLocked()
 	}
@@ -594,7 +606,7 @@ func (s *Server) publishOMT(j *api.Job, by Person) (string, error) {
 	}
 	// The report's key is the Mac's before it is published, or it is not
 	// published at all.
-	if id, signed := s.uploads.SignedBy(body); signed && !s.bindKey(v, d.ID, id) {
+	if id, signed := s.uploads.SignedBy(body); signed && !s.bindKey(v, d.ID, id, false) {
 		return "", errors.New(reports.AnotherMachineKey)
 	}
 	stored, refusal, err := s.uploads.ReceiveFromLab(body, site+"/install", reports.Lab{Job: j.ID, Handle: by.Handle, AccountID: by.AccountID, Device: key})

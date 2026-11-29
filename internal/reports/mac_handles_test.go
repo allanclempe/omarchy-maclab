@@ -329,3 +329,24 @@ func TestAnEarlierKeyUsedAgainIsTheCurrentKey(t *testing.T) {
 	h.key(mac, "key-b")
 	h.is(mac, "ada", HandleNotValidated)
 }
+
+// Signing out the current key leaves it current: the Mac is not validated,
+// whatever an older key is signed in as.
+func TestSigningOutTheCurrentKeyLeavesItCurrent(t *testing.T) {
+	h := newHandles(t)
+	h.team[1], h.team[2] = true, true
+	mac := h.mac(0, "", "key-a", "key-b")
+	h.signIn("key-b", 2, "bea")
+	h.signIn("key-a", 1, "ada")
+	h.is(mac, "ada", HandleValidated)
+	signIn, _ := h.store.SignInOf("key-a")
+	if ended, err := h.store.endSignIn(*signIn, h.tick()); err != nil || !ended {
+		t.Fatal(ended, err)
+	}
+	h.is(mac, "ada", HandleNotValidated)
+	// A key the Mac is known by, tied again, does not become current.
+	if ok, err := h.store.TieMachineKey(mac, "key-b", h.tick()); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	h.is(mac, "ada", HandleNotValidated)
+}

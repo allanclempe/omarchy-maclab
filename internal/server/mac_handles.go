@@ -70,7 +70,7 @@ func (s *Server) macHandleKey(v *dev) string {
 		return ""
 	}
 	if d.MachineID != "" {
-		if ok, err := s.reports.AddMachineKey(key, d.MachineID, s.now()); err != nil || !ok {
+		if ok, err := s.reports.TieMachineKey(key, d.MachineID, s.now()); err != nil || !ok {
 			s.log.Printf("the Machine key of %s is another Mac's (%v)", d.Name, err)
 		}
 	}
@@ -117,7 +117,7 @@ func (s *Server) seedMacHandles() {
 			s.log.Printf("the handle of Retired %s: %v", m.Name, err)
 			continue
 		}
-		s.reports.AddMachineKey(key, m.Device.MachineID, s.now())
+		s.reports.TieMachineKey(key, m.Device.MachineID, s.now())
 	}
 	if err := s.reports.SettleAll(s.now()); err != nil {
 		s.log.Printf("the Mac handles: %v", err)
@@ -209,7 +209,7 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 		return err
 	case before.SignedIn && before.AccountID != k.AccountID && !replace:
 		return signedInAs(name, before.Handle, k.Handle)
-	case before.AccountID == k.AccountID && before.Handle == k.Handle:
+	case before.AccountID == k.AccountID && before.Handle == k.Handle && !replace:
 		return nil
 	}
 	// The record comes first: a change of a Mac's handle is never made
@@ -222,7 +222,8 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 	if err := s.store.addRecord(line); err != nil {
 		return err
 	}
-	if _, err = s.reports.AssignHandle(key, k.AccountID, k.Handle, replace, s.now()); err != nil {
+	was, err := s.reports.AssignHandle(key, k.AccountID, k.Handle, replace, s.now())
+	if err != nil {
 		line.At, line.What = s.now(), "could not set the Mac handle of "+name+" to"
 		if err := s.store.addRecord(line); err != nil {
 			s.log.Printf("the People record: %v", err)
@@ -238,7 +239,7 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 		s.handlesBlocked(k.AccountID)
 		return refuse(http.StatusConflict, "@%s is Blocked: a Blocked account is no Mac's handle.", k.Handle)
 	}
-	s.agents.MacHandleAssigned(by.Handle, name, k.Handle, before.Handle)
+	s.agents.MacHandleAssigned(by.Handle, name, k.Handle, was.Handle)
 	s.macChanged(v)
 	return nil
 }
