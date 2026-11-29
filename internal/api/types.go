@@ -671,6 +671,57 @@ const (
 	// `sudo lab-agent update` does at the Mac: `lab agent-update`. A
 	// Volunteer's Mac refuses it: nothing pushes an agent to one.
 	CmdAgentUpdate = "agent_update"
+	// CmdSignIn has lab-agent sign labd's challenge with the Machine key of
+	// the Mac's desktop user, for `lab sign-in <mac>`: no job, no Lease, no
+	// token on the Mac. A Volunteer's Mac signs only when its Volunteer asked.
+	CmdSignIn = "sign_in"
+)
+
+// SignInNamespace is the SSHSIG namespace of what lab-agent signs for
+// `lab sign-in`: labd's challenge, and nothing else.
+const SignInNamespace = "omarchy-mac-lab-sign-in"
+
+// SignInChallenge is what CmdSignIn signs: labd's Challenge, 64 hex digits
+// made for this sign-in alone. Handle is the account the Mac is signed in as
+// once labd checks the signature, for the Mac's Audit log.
+type SignInChallenge struct {
+	Challenge string `json:"challenge"`
+	Handle    string `json:"handle"`
+}
+
+// SignInProof is lab-agent's answer to a SignInChallenge: the Machine
+// public key ("ssh-ed25519 <base64>") and its armored SSH signature over
+// the challenge, under the namespace "omarchy-mac-lab-sign-in".
+type SignInProof struct {
+	PublicKey string `json:"public_key"`
+	Signature string `json:"signature"`
+}
+
+// MacSignInRequest starts `lab sign-in <mac>`. Replace makes the account
+// that signs in the Mac's handle when the Mac has another's.
+type MacSignInRequest struct {
+	Replace bool `json:"replace,omitempty"`
+}
+
+// MacSignIn is a `lab sign-in` under way: the address the person opens in
+// their browser to sign in with GitHub, and, once it ends, how.
+type MacSignIn struct {
+	ID      string    `json:"id"`
+	URL     string    `json:"url,omitempty"`
+	Expires time.Time `json:"expires"`
+	// State is MacSignInWaiting until the person has signed in with GitHub
+	// and the Mac answered, then MacSignInDone or MacSignInRefused.
+	State   string `json:"state"`
+	Message string `json:"message,omitempty"`
+	Handle  string `json:"handle,omitempty"`
+	// Verified is whether the Mac's runs are Verified runs now.
+	Verified bool `json:"verified,omitempty"`
+}
+
+const (
+	MacSignInWaiting = "waiting"
+	MacSignInDone    = "done"
+	MacSignInRefused = "refused"
 )
 
 // AgentUpdate is what an update of lab-agent did on a Mac.

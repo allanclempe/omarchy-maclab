@@ -198,6 +198,8 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 	if key == "" {
 		return refuse(http.StatusInternalServerError, "The lab could not read this Mac's handle. Try again.")
 	}
+	s.handleChangeMu.Lock()
+	defer s.handleChangeMu.Unlock()
 	name := v.snapshot().Name
 	by := credentialOf(r)
 	if by == nil {
@@ -337,6 +339,11 @@ func (s *Server) handleRetired(d *api.Device) {
 // handleReplaced writes in the People record that a sign-in from a Mac
 // replaced its handle with the account that signed in.
 func (s *Server) handleReplaced(deviceKey, was string, accountID int64, handle string) {
+	// A person who asked to be forgotten, or who is, is written in no new
+	// line.
+	if _, err := s.store.knownPerson(accountID); err != nil || s.asksToBeForgotten(accountID) {
+		return
+	}
 	name := "a Mac"
 	for _, v := range s.allDevs() {
 		if d := v.snapshot(); d.DeviceKey == deviceKey {

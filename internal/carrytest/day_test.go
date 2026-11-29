@@ -567,8 +567,10 @@ func TestTheDressRunOfTheDay(t *testing.T) {
 	s := d.labdBehind(existingApp)
 	d.stops(3, "", []string{"--done", "23"}, "step 23 is done", "step 24 is yours", "mark each of the 14 M team members")
 	d.mark(13)
-	// Step 24a: the two texts and the footer.
-	d.stops(3, "", []string{"--done", "24"}, "step 24a is yours", "privacy@omarchy-mac.org")
+	// Step 24a: the terms and the footer; no mailbox is asked for.
+	if out := d.stops(3, "", []string{"--done", "24"}, "step 24a is yours", "/terms and see that it is the terms"); strings.Contains(out, "privacy@") || strings.Contains(out, "--forward-to") {
+		t.Errorf("step 24a still speaks of the privacy mailbox:\n%s", out)
+	}
 	// Step 25 waits for the owner's go.
 	d.stops(3, "", []string{"--done", "24a"}, "step 25 waits for you to say go", "ssh -t owner@mini.test 'sudo ~/lab-cutover/open --m-team 14'", "scripts/cloud/purge-cache.sh --apply")
 	d.stops(3, "", nil, "step 25 waits for you to say go")

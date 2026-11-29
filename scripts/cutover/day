@@ -99,7 +99,7 @@ title() {
     22) echo "The import fills an emptied reports.db; its three checks pass" ;;
     23) echo "The OAuth app moves to the Lab address and the lab switches to it" ;;
     24) echo "The owner signs in and marks the $M_TEAM M team members on People" ;;
-    24a) echo "/terms is live; privacy@omarchy-mac.org has had its test message" ;;
+    24a) echo "/terms is live and the footer links to it" ;;
     25) echo "The lab opens. Point of no return" ;;
     26) echo "$VERSION's three files become the old repository's last release" ;;
     27) echo "One line in the M team's Signal group" ;;
@@ -301,9 +301,7 @@ EOF
     24a)
       cat <<EOF
   the script checks: $ADDRESS/terms answers, and the home page's footer links to it.
-  Yours: privacy@omarchy-mac.org exists and one test message has arrived. Type, with your mailbox:
-       scripts/cloud/zone-settings.sh --check --forward-to <MAILBOX>$t
-  Send one message to privacy@omarchy-mac.org from another account and see it arrive.
+  Yours: open $ADDRESS/terms and see that it is the terms of the spec's section 14.
   Then: $0 --run --done 24a
 EOF
       ;;

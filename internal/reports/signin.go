@@ -10,7 +10,11 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/omacom/omarchy-maclab/internal/api"
+	sshsigs "github.com/omacom/omarchy-maclab/internal/sshsig"
 )
 
 // Mac sign-in: `omarchy-m-test --sign-in` ties a Mac's Machine key to a
@@ -106,6 +110,14 @@ func (s *Store) signIn(machineID string, accountID int64, handle string, at time
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	if signIn, was, err = s.signInIn(tx, machineID, accountID, handle, at); err != nil {
+		return nil, nil, err
+	}
+	return signIn, was, tx.Commit()
+}
+
+// signInIn is signIn in tx.
+func (s *Store) signInIn(tx *sql.Tx, machineID string, accountID int64, handle string, at time.Time) (signIn *SignIn, was *MacHandle, err error) {
 	now := at.UnixMicro()
 	signIn, err = scanSignIn(tx.QueryRow(`INSERT INTO mac_sign_ins (machine_id, account_id, handle, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (machine_id) DO UPDATE SET account_id = excluded.account_id, handle = excluded.handle,
@@ -125,7 +137,58 @@ func (s *Store) signIn(machineID string, accountID int64, handle string, at time
 	if was, _, err = s.settleMachine(tx, machineID, at); err != nil {
 		return nil, nil, err
 	}
-	return signIn, was, tx.Commit()
+	return signIn, was, nil
+}
+
+// ErrHandleChanged is a sign-in from the lab refused because the Mac's
+// handle is no longer the one it was asked about.
+var ErrHandleChanged = errors.New("reports: the Mac's handle changed")
+
+// ErrAnotherMacsKey is a sign-in from the lab refused because the Machine
+// key that signed is another enrolled Mac's.
+var ErrAnotherMacsKey = errors.New("reports: " + AnotherMachineKey)
+
+// signInFromLab ties the Machine key to the Mac with that device key, as
+// its current key, and signs it in as the person, in one transaction, only
+// while the Mac's handle is still wasAccount and wasHandle (0 and "" for
+// none): what the person was asked about is what is replaced. A key whose
+// own sign-in tells another account is not announced: the one change is
+// this sign-in's.
+func (s *Store) signInFromLab(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, at time.Time) (*SignIn, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	before, err := handleIn(tx, deviceKey)
+	if err != nil {
+		return nil, err
+	}
+	if before.AccountID != wasAccount || before.Handle != wasHandle {
+		return nil, ErrHandleChanged
+	}
+	ok, err := s.addMachineKeyIn(tx, deviceKey, machineID, at, true)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrAnotherMacsKey
+	}
+	signIn, _, err := s.signInIn(tx, machineID, accountID, handle, at)
+	if err != nil {
+		return nil, err
+	}
+	// The key just signed in is the Mac's current key, later than any other
+	// of its keys even within one tick of the clock.
+	if _, err := tx.Exec(`UPDATE mac_handle_keys SET used_at = 1 + (SELECT max(max(k.used_at, coalesce(s.updated_at, 0)))
+		FROM mac_handle_keys k LEFT JOIN mac_sign_ins s ON s.machine_id = k.machine_id WHERE k.device_key = ?)
+		WHERE machine_id = ?`, deviceKey, machineID); err != nil {
+		return nil, err
+	}
+	if _, err := s.settle(tx, deviceKey, at); err != nil {
+		return nil, err
+	}
+	return signIn, tx.Commit()
 }
 
 // SignInOf is the sign-in of the Mac with that machine id, nil for none.
@@ -360,38 +423,107 @@ func (m *MacSignIns) HandleSignIn(w http.ResponseWriter, r *http.Request, addr s
 	}
 	m.github.Revoke(ctx, token)
 
-	failed := func(err error) error {
+	was, verified, err := m.SignInMachine(m.rules.MachineID(key), accountID, handle)
+	switch {
+	case errors.Is(err, ErrBlocked):
+		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+	case err != nil:
 		turnedAway(w, http.StatusInternalServerError, "The lab could not sign this Mac in. Try again later.")
 		return fmt.Errorf("Mac sign-in of @%s: %w", handle, err)
 	}
+	if was != nil && was.Handle != "" && was.AccountID != accountID && m.OnReplaced != nil {
+		m.OnReplaced(was.DeviceKey, was.Handle, accountID, handle)
+	}
+	answerJSON(w, http.StatusCreated, map[string]any{"login": handle, "tester": verified, "message": SignInLine(handle, verified)})
+	return nil
+}
+
+// ErrBlocked is a sign-in of a Blocked person: nothing was signed in.
+var ErrBlocked = errors.New("reports: " + BlockedSentence)
+
+// SignInMachine signs the Mac with that Machine key in as the person GitHub
+// named, as a sign-in from the Mac does once its token and signature are
+// checked: `omarchy-m-test --sign-in`, and `lab sign-in`, whose challenge
+// labd checked itself. It gives the Mac's handle before, nil for a key no
+// Mac held, and whether the Mac's runs are Verified runs now. A Blocked
+// person gets ErrBlocked, and nothing is signed in. It tells OnReplaced
+// nothing: its caller says what replaced what.
+func (m *MacSignIns) SignInMachine(machineID string, accountID int64, handle string) (was *MacHandle, verified bool, err error) {
 	blocked, err := m.people.Know(accountID, handle)
 	if err != nil {
-		return failed(err)
+		return nil, false, err
 	}
 	if blocked {
-		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+		return nil, false, ErrBlocked
 	}
-	signIn, was, err := m.store.signIn(m.rules.MachineID(key), accountID, handle, m.now())
+	signIn, was, err := m.store.signIn(machineID, accountID, handle, m.now())
 	if err != nil {
-		return failed(err)
+		return nil, false, err
 	}
 	// A Block ends the person's Mac sign-ins; one that landed while this
 	// sign-in was on its way must not leave this one behind.
 	if m.people.Blocked(accountID) {
 		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
-			return failed(err)
+			return nil, false, err
 		}
 		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
-			return failed(err)
+			return nil, false, err
 		}
-		return turnedAway(w, http.StatusForbidden, BlockedSentence)
+		return nil, false, ErrBlocked
 	}
-	if was != nil && was.Handle != "" && was.AccountID != accountID && m.OnReplaced != nil {
-		m.OnReplaced(was.DeviceKey, was.Handle, accountID, handle)
+	return was, m.people.OnMTeam(accountID), nil
+}
+
+// SignInFromLab is SignInMachine for `lab sign-in`: the key is tied to
+// the Mac with that device key and signed in, in one transaction, and only
+// while the Mac's handle is still was's (nil for none); otherwise
+// ErrHandleChanged, or ErrAnotherMacsKey for a key another Mac holds, and
+// nothing changed.
+func (m *MacSignIns) SignInFromLab(deviceKey, machineID string, accountID int64, handle string, was *MacHandle) (verified bool, err error) {
+	blocked, err := m.people.Know(accountID, handle)
+	if err != nil {
+		return false, err
 	}
-	verified := m.people.OnMTeam(accountID)
-	answerJSON(w, http.StatusCreated, map[string]any{"login": handle, "tester": verified, "message": SignInLine(handle, verified)})
-	return nil
+	if blocked {
+		return false, ErrBlocked
+	}
+	var wasAccount int64
+	var wasHandle string
+	if was != nil {
+		wasAccount, wasHandle = was.AccountID, was.Handle
+	}
+	signIn, err := m.store.signInFromLab(deviceKey, machineID, accountID, handle, wasAccount, wasHandle, m.now())
+	if err != nil {
+		return false, err
+	}
+	if m.people.Blocked(accountID) {
+		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
+			return false, err
+		}
+		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
+			return false, err
+		}
+		return false, ErrBlocked
+	}
+	return m.people.OnMTeam(accountID), nil
+}
+
+// NamespaceLabSignIn is the SSHSIG namespace of what lab-agent signs for
+// `lab sign-in`: labd's challenge, and nothing else.
+const NamespaceLabSignIn = api.SignInNamespace
+
+// SignedChallenge checks that signature, armored, is publicKey's over
+// labd's challenge under NamespaceLabSignIn, and gives the key's machine id.
+func (m *MacSignIns) SignedChallenge(publicKey, challenge, signature string) (machineID string, err error) {
+	if fields := strings.Fields(publicKey); len(fields) == 2 {
+		publicKey = fields[0] + " " + fields[1]
+	} else {
+		return "", errors.New("that is not a Machine public key")
+	}
+	if err := sshsigs.Verify(publicKey, NamespaceLabSignIn, strings.NewReader(challenge), []byte(signature)); err != nil {
+		return "", err
+	}
+	return m.rules.MachineIDOf(publicKey)
 }
 
 // HandleRequest answers POST /api/v1/tester_requests, what a Mac asks under

@@ -263,7 +263,7 @@ The key a Mac's test tool signs its reports with. A Mac that is reinstalled has 
 _Avoid_: Device key (a Mac's opaque key in reports.db, whatever its Machine keys), machine id (the name the lab derives from the key)
 
 **Mac sign-in**:
-A Mac's Machine key tied to one person, so that the reports it signs are uploaded as theirs. It is separate from the Mac's enrollment in the lab, and the person need not be the Mac's Volunteer.
+A Mac's Machine key tied to one person, so that the reports it signs are uploaded as theirs. It is separate from the Mac's enrollment in the lab, and the person need not be the Mac's Volunteer. A lab Mac is signed in with `lab sign-in` from the person's own computer, where its lab-agent signs labd's challenge with the key; any Mac with `omarchy-m-test --sign-in` at the Mac.
 _Avoid_: Tester binding, tester sign-in, linking
 
 **Mac handle**:
