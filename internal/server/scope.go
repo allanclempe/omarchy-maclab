@@ -230,7 +230,7 @@ func (s *Server) macInScope(h http.HandlerFunc) http.HandlerFunc {
 		c, name := callerOf(r), r.PathValue("name")
 		if !s.sees(c, name) {
 			if s.dev(name) != nil {
-				s.log.Printf("%s asked for %s %s, a Mac they don't see", c.login, r.Method, r.URL.Path)
+				s.log.Printf("%s asked for %s %s, a Mac they don't see", c.login, r.Method, secretFreePath(r.URL.Path))
 			}
 			httpErr(w, 404, "no device %q", name)
 			return

@@ -67,26 +67,26 @@ type labSignIns struct {
 	m  map[string]*labSignIn
 }
 
-func (p *labSignIns) add(t *labSignIn, now time.Time) {
+// add keeps t, and reports false when labd holds maxLabSignIns already:
+// none is put out of the way for it.
+func (p *labSignIns) add(t *labSignIn, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.m == nil {
 		p.m = map[string]*labSignIn{}
 	}
+	// One past its time goes once nothing can end it any more, and its
+	// answer has been there to read for as long again.
 	for h, old := range p.m {
-		if now.After(old.expires) {
+		if !old.busy && now.After(old.expires.Add(stateTTL)) {
 			delete(p.m, h)
 		}
 	}
-	for h, old := range p.m {
-		if len(p.m) < maxLabSignIns {
-			break
-		}
-		if !old.busy {
-			delete(p.m, h)
-		}
+	if len(p.m) >= maxLabSignIns {
+		return false
 	}
 	p.m[hashSecret(t.id)] = t
+	return true
 }
 
 // get is the sign-in with that id, nil for none or one past its time.
@@ -159,6 +159,20 @@ func (t *labSignIn) ended() bool {
 	default:
 		return false
 	}
+}
+
+// secretFreePath is path with the id of a `lab sign-in` in it made "-",
+// for a log: the id is a secret.
+func secretFreePath(path string) string {
+	if rest, ok := strings.CutPrefix(path, "/sign-in/mac/"); ok && rest != "" {
+		return "/sign-in/mac/-"
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) == 6 && parts[1] == "api" && parts[2] == "devices" && parts[4] == "sign-in" {
+		parts[5] = "-"
+		return strings.Join(parts, "/")
+	}
+	return path
 }
 
 // maySignIn is nil when the person may sign the Mac in from the lab.
@@ -236,7 +250,10 @@ func (s *Server) hLabSignIn(w http.ResponseWriter, r *http.Request) {
 	t := &labSignIn{id: randHex(24), mac: d.Name, device: d.ID, accountID: p.AccountID, handle: p.Handle, replace: req.Replace,
 		expires: s.now().Add(stateTTL), done: make(chan struct{}),
 		tokenHash: hashSecret(bearer(r)), tokenID: u.token.ID, person: u.Person}
-	s.labSignIns.add(t, s.now())
+	if !s.labSignIns.add(t, s.now()) {
+		httpErr(w, http.StatusServiceUnavailable, "labd has %d lab sign-ins under way already. Try again in a few minutes.", maxLabSignIns)
+		return
+	}
 	writeJSON(w, api.MacSignIn{ID: t.id, URL: s.publicBase(r) + "/sign-in/mac/" + t.id, Expires: t.expires, State: api.MacSignInWaiting})
 }
 
@@ -244,7 +261,6 @@ func (s *Server) hLabSignIn(w http.ResponseWriter, r *http.Request) {
 // the sign-in stands, once it ends or the wait is over. Only the person who
 // started it reads it.
 func (s *Server) hLabSignInWait(w http.ResponseWriter, r *http.Request) {
-	notePath(r, "/api/devices/"+r.PathValue("name")+"/sign-in/-") // its id is a secret
 	p := credentialOf(r)
 	t := s.labSignIns.get(r.PathValue("id"), s.now())
 	if t == nil || p == nil || t.accountID != p.AccountID || t.mac != r.PathValue("name") {
@@ -273,7 +289,6 @@ func (s *Server) hLabSignInBrowser(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 404, "sign-in is not set up on this lab")
 		return
 	}
-	notePath(r, "/sign-in/mac/-") // its id is a secret
 	id := r.PathValue("id")
 	if !s.labSignIns.waiting(id, s.now()) {
 		if !s.tooManyRefused(w, r) {

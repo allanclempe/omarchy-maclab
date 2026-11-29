@@ -339,8 +339,9 @@ func (s *Server) handleRetired(d *api.Device) {
 // handleReplaced writes in the People record that a sign-in from a Mac
 // replaced its handle with the account that signed in.
 func (s *Server) handleReplaced(deviceKey, was string, accountID int64, handle string) {
-	// A person who asked to be forgotten is written in no new line.
-	if s.asksToBeForgotten(accountID) {
+	// A person who asked to be forgotten, or who is, is written in no new
+	// line.
+	if _, err := s.store.knownPerson(accountID); err != nil || s.asksToBeForgotten(accountID) {
 		return
 	}
 	name := "a Mac"

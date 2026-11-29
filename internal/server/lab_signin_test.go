@@ -419,3 +419,18 @@ func TestALabSignInLivesOnlyWithItsLabToken(t *testing.T) {
 		t.Errorf("lab sign-in heard %+v after GitHub said no", got)
 	}
 }
+
+// A sign-in's id is a secret: no log line carries it, refused or not.
+func TestALabSignInsIDStaysOutOfTheLogs(t *testing.T) {
+	for path, want := range map[string]string{
+		"/sign-in/mac/abc123":                "/sign-in/mac/-",
+		"/api/devices/m2-max/sign-in/abc123": "/api/devices/m2-max/sign-in/-",
+		"/api/devices/m2-max/sign-in":        "/api/devices/m2-max/sign-in",
+		"/api/devices/m2-max/screens/1.jpg":  "/api/devices/m2-max/screens/1.jpg",
+		"/sign-in":                           "/sign-in",
+	} {
+		if got := secretFreePath(path); got != want {
+			t.Errorf("%s is logged as %s, want %s", path, got, want)
+		}
+	}
+}
