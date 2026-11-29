@@ -151,19 +151,34 @@ func (s *Server) cell(cell *reports.Cell, feature string, source *reports.Run, p
 }
 
 // handlesOf names the handles of the runs' Macs with their states, each Mac
-// once, "" when none has a handle.
+// once, then how many have no handle; "" when none has one.
 func handlesOf(runs []*reports.Run) string {
 	seen := map[string]bool{}
 	var names []string
+	none := 0
 	for _, run := range runs {
-		if run.Mac == nil || run.Mac.Handle == "" || seen[run.Mac.DeviceKey] {
+		key := run.MachineID
+		if run.Mac != nil {
+			key = run.Mac.DeviceKey
+		}
+		if seen[key] {
 			continue
 		}
-		seen[run.Mac.DeviceKey] = true
+		seen[key] = true
+		if run.Mac.Name() == "" {
+			none++
+			continue
+		}
 		names = append(names, "@"+run.Mac.Handle+" ("+reports.HandleStateWords(run.Mac.State())+")")
+	}
+	if len(names) == 0 {
+		return ""
 	}
 	if len(names) > 4 {
 		names = append(names[:4], fmt.Sprintf("%d more", len(names)-4))
+	}
+	if none > 0 {
+		names = append(names, reports.Plural(none, "Mac")+" with no handle")
 	}
 	return strings.Join(names, ", ")
 }

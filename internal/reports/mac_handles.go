@@ -205,15 +205,15 @@ func handleArgs(accountID int64, handle string) (any, any) {
 
 // EnsureMac makes the row of a Mac labd enrolled, under that device key,
 // when it has none: with that handle (0 and "" for none), Retired or not. A
-// row a Mac sign-in made is the lab's Mac from then on, and takes the handle
-// when it has none.
+// row with no handle takes that one, and a row a Mac sign-in made is the
+// lab's Mac from then on.
 func (s *Store) EnsureMac(deviceKey string, accountID int64, handle string, retired bool, at time.Time) error {
 	account, name := handleArgs(accountID, handle)
 	_, err := s.db.Exec(`INSERT INTO mac_handles (device_key, account_id, handle, retired, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (device_key) DO UPDATE SET standalone = 0,
 			account_id = coalesce(mac_handles.account_id, excluded.account_id), handle = coalesce(mac_handles.handle, excluded.handle),
 			updated_at = excluded.updated_at
-		WHERE mac_handles.standalone = 1`, deviceKey, account, name, retired, at.UnixMicro())
+		WHERE mac_handles.standalone = 1 OR mac_handles.account_id IS NULL`, deviceKey, account, name, retired, at.UnixMicro())
 	return err
 }
 
@@ -246,8 +246,9 @@ func (s *Store) MachineKeyFree(deviceKey, machineID string) (bool, error) {
 
 // AddMachineKey ties a Machine key to the Mac, which keeps the keys it had:
 // a reinstalled Mac is the same Mac. It is false, and changes nothing, for
-// a key another Mac the lab enrolled holds. A key that came with a
-// Retired Mac, or with a Mac known only by its sign-in, moves to this one.
+// a key another Mac the lab enrolled holds. A key that came with a Retired
+// Mac, or with a Mac known only by its sign-in, proves it is this Mac: every
+// key of that one moves to this one, and that one goes.
 func (s *Store) AddMachineKey(deviceKey, machineID string, at time.Time) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -269,8 +270,10 @@ func (s *Store) AddMachineKey(deviceKey, machineID string, at time.Time) (bool, 
 		return false, err
 	}
 	if held != "" {
-		// A Mac known only by its sign-in has nothing left once its key went.
-		if _, err := tx.Exec(`DELETE FROM mac_handles WHERE device_key = ? AND standalone = 1 AND NOT EXISTS (SELECT 1 FROM mac_handle_keys WHERE device_key = ?)`, held, held); err != nil {
+		if _, err := tx.Exec(`UPDATE mac_handle_keys SET device_key = ? WHERE device_key = ?`, deviceKey, held); err != nil {
+			return false, err
+		}
+		if _, err := tx.Exec(`DELETE FROM mac_handles WHERE device_key = ?`, held); err != nil {
 			return false, err
 		}
 	}
@@ -367,11 +370,11 @@ func (s *Store) AssignHandle(deviceKey string, accountID int64, handle string, r
 	if err != nil {
 		return nil, err
 	}
-	if before.SignedIn && before.AccountID != accountID {
-		if !replace {
-			return before, ErrSignedInAs{before.Handle}
-		}
-		if _, err := tx.Exec(`DELETE FROM mac_sign_ins WHERE machine_id IN (SELECT machine_id FROM mac_handle_keys WHERE device_key = ?)`, deviceKey); err != nil {
+	if before.SignedIn && before.AccountID != accountID && !replace {
+		return before, ErrSignedInAs{before.Handle}
+	}
+	if replace {
+		if _, err := tx.Exec(`DELETE FROM mac_sign_ins WHERE account_id != ? AND machine_id IN (SELECT machine_id FROM mac_handle_keys WHERE device_key = ?)`, accountID, deviceKey); err != nil {
 			return nil, err
 		}
 	}
@@ -386,9 +389,25 @@ func (s *Store) AssignHandle(deviceKey string, accountID int64, handle string, r
 }
 
 // RenameHandle shows the account's handle as it is now on every Mac it is
-// the handle of.
+// the handle of, and on its Mac sign-ins. What reports were stamped with
+// stays.
 func (s *Store) RenameHandle(accountID int64, handle string, at time.Time) error {
-	_, err := s.db.Exec(`UPDATE mac_handles SET handle = ?, updated_at = ? WHERE account_id = ? AND handle IS NOT ?`, handle, at.UnixMicro(), accountID, handle)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := renameIn(tx, accountID, handle, at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func renameIn(tx *sql.Tx, accountID int64, handle string, at time.Time) error {
+	if _, err := tx.Exec(`UPDATE mac_handles SET handle = ?, updated_at = ? WHERE account_id = ? AND handle IS NOT ?`, handle, at.UnixMicro(), accountID, handle); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE mac_sign_ins SET handle = ? WHERE account_id = ? AND handle != ?`, handle, accountID, handle)
 	return err
 }
 
@@ -399,16 +418,32 @@ func (s *Store) SetOnTeam(accountID int64, on bool, at time.Time) error {
 	return err
 }
 
-// ClearHandlesOf takes the account's handle off every Mac, for a Block: the
-// Macs show no handle.
-func (s *Store) ClearHandlesOf(accountID int64, at time.Time) error {
-	_, err := s.db.Exec(`UPDATE mac_handles SET account_id = NULL, handle = NULL, signed_in = 0, on_team = 0, updated_at = ? WHERE account_id = ?`, at.UnixMicro(), accountID)
-	return err
+// ClearHandlesOf signs out every Mac signed in as the account and takes
+// its handle off every Mac, in one transaction, for a Block: those Macs
+// show no handle. It says how many Macs were signed out.
+func (s *Store) ClearHandlesOf(accountID int64, at time.Time) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM mac_sign_ins WHERE account_id = ?`, accountID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE mac_handles SET account_id = NULL, handle = NULL, signed_in = 0, on_team = 0, updated_at = ? WHERE account_id = ?`, at.UnixMicro(), accountID); err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
 }
 
 // RetireMac marks the Mac Retired: its handle stays, greyed.
 func (s *Store) RetireMac(deviceKey string, at time.Time) error {
-	_, err := s.db.Exec(`UPDATE mac_handles SET retired = 1, updated_at = ? WHERE device_key = ?`, at.UnixMicro(), deviceKey)
+	_, err := s.db.Exec(`UPDATE mac_handles SET retired = 1, updated_at = ? WHERE device_key = ? AND retired = 0`, at.UnixMicro(), deviceKey)
 	return err
 }
 

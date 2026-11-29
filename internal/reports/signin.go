@@ -114,6 +114,10 @@ func (s *Store) signIn(machineID string, accountID int64, handle string, at time
 	if err != nil {
 		return nil, nil, err
 	}
+	// The handle the account has now, as GitHub just said it.
+	if err := renameIn(tx, accountID, handle, at); err != nil {
+		return nil, nil, err
+	}
 	if was, _, err = s.settleMachine(tx, machineID, at); err != nil {
 		return nil, nil, err
 	}
@@ -373,7 +377,7 @@ func (m *MacSignIns) HandleSignIn(w http.ResponseWriter, r *http.Request, addr s
 		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
 			return failed(err)
 		}
-		if err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
+		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
 			return failed(err)
 		}
 		return turnedAway(w, http.StatusForbidden, BlockedSentence)

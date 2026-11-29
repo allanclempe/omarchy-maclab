@@ -280,11 +280,17 @@ func (s *Server) bindKey(v *dev, enrollment, id string) bool {
 		return true
 	}
 	if key := s.macHandleKey(v); key != "" {
+		was, _ := s.reports.MacHandleOf(key)
 		ok, err := s.reports.AddMachineKey(key, id, s.now())
 		if err != nil {
 			s.log.Printf("the Machine key of %s: %v", v.snapshot().Name, err)
 		} else if !ok {
 			return false
+		}
+		// A key signed in from the Mac before the lab knew it was the Mac's
+		// takes the place of its handle, as a sign-in does.
+		if now, err := s.reports.MacHandleOf(key); err == nil && was != nil && was.Handle != "" && now.SignedIn && now.AccountID != was.AccountID {
+			s.handleReplaced(key, was.Handle, now.AccountID, now.Handle)
 		}
 	}
 	v.mu.Lock()
@@ -582,7 +588,16 @@ func (s *Server) publishOMT(j *api.Job, by Person) (string, error) {
 		return "", fmt.Errorf("report remains private: %w", err)
 	}
 	site := s.labAddress()
-	stored, refusal, err := s.uploads.ReceiveFromLab(body, site+"/install", reports.Lab{Job: j.ID, Handle: by.Handle, AccountID: by.AccountID, Device: s.macHandleKey(v)})
+	key := s.macHandleKey(v)
+	if key == "" {
+		return "", errors.New("the lab could not read this Mac's handle: the report stays private until it can")
+	}
+	// The report's key is the Mac's before it is published, or it is not
+	// published at all.
+	if id, signed := s.uploads.SignedBy(body); signed && !s.bindKey(v, j.DeviceID, id) {
+		return "", errors.New(reports.AnotherMachineKey)
+	}
+	stored, refusal, err := s.uploads.ReceiveFromLab(body, site+"/install", reports.Lab{Job: j.ID, Handle: by.Handle, AccountID: by.AccountID, Device: key})
 	switch {
 	case refusal != nil && refusal.Held != "":
 		return "", fmt.Errorf("%s: %s/reports/%s", refusal.Error, site, refusal.Held)
@@ -596,9 +611,6 @@ func (s *Server) publishOMT(j *api.Job, by Person) (string, error) {
 		}
 		return "", errors.New(msg)
 	}
-	// A collected report tied its key to the Mac (bindMachineKey); a job
-	// collected before then ties it here.
-	s.bindKey(v, j.DeviceID, stored.MachineID)
 	if d.IsVolunteer() {
 		// The deletion link takes the report down again: `lab-agent publish
 		// on` lists it at the Mac. It is kept beside the jobs, not in one.

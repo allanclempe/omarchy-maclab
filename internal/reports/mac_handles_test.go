@@ -138,14 +138,23 @@ func TestAMacHoldsEveryMachineKeyItHad(t *testing.T) {
 	h.signIn("key-new", 1, "ada")
 	h.is(mac, "ada", HandleValidated)
 
-	other := h.mac(0, "", "key-other")
+	other := h.mac(0, "", "key-other", "key-other-old")
 	if ok, err := h.store.AddMachineKey(mac, "key-other", h.tick()); err != nil || ok {
 		t.Errorf("took another Mac's key: %v %v", ok, err)
 	}
 	if err := h.store.RetireMac(other, h.tick()); err != nil {
 		t.Fatal(err)
 	}
+	// The Retired Mac joins again: one of its keys proves it, and all come.
 	h.key(mac, "key-other")
+	for _, machine := range []string{"key-other", "key-other-old"} {
+		if held, _ := h.store.DeviceKeyOf(machine); held != mac {
+			t.Errorf("%s is %q's, want the Mac's", machine, held)
+		}
+	}
+	if _, err := h.store.MacHandleOf(other); !errors.Is(err, ErrNoMac) {
+		t.Errorf("the Retired Mac stayed once its keys moved: %v", err)
+	}
 
 	h.signIn("key-alone", 1, "ada")
 	alone, _ := h.store.DeviceKeyOf("key-alone")
@@ -165,7 +174,7 @@ func TestBlockedForgottenAndRetiredHandles(t *testing.T) {
 	h.team[1] = true
 	blocked, forgotten, retired := h.mac(1, "ada", "key-a"), h.mac(2, "bea", "key-b"), h.mac(3, "cy", "key-c")
 	h.signIn("key-a", 1, "ada")
-	if err := h.store.ClearHandlesOf(1, h.tick()); err != nil {
+	if _, err := h.store.ClearHandlesOf(1, h.tick()); err != nil {
 		t.Fatal(err)
 	}
 	h.is(blocked, "", HandleNone)
@@ -266,5 +275,30 @@ func TestTheExportsNameTheMacHandle(t *testing.T) {
 	json := string(p.ReportsJSON(p.Filter(nil, ListKeys), urlFor, s.at))
 	if !strings.Contains(json, `"mac_handle":"ada","mac_handle_state":"validated"`) || !strings.Contains(json, `"mac_handle":null,"mac_handle_state":"none"`) {
 		t.Errorf("reports.json: %s", json)
+	}
+}
+
+// A refreshed handle stays when labd starts again, and a replace signs out
+// every key of the Mac signed in as another account.
+func TestARenameStaysAndAReplaceSignsEveryKeyOut(t *testing.T) {
+	h := newHandles(t)
+	mac := h.mac(1, "ada", "key-a", "key-b")
+	h.signIn("key-a", 1, "ada")
+	h.signIn("key-b", 2, "bea")
+	if err := h.store.RenameHandle(2, "bea-renamed", h.tick()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SettleAll(h.tick()); err != nil {
+		t.Fatal(err)
+	}
+	h.is(mac, "bea-renamed", HandleNotOnTeam)
+	if _, err := h.store.AssignHandle(mac, 3, "cy", true, h.tick()); err != nil {
+		t.Fatal(err)
+	}
+	h.is(mac, "cy", HandleNotValidated)
+	for _, machine := range []string{"key-a", "key-b"} {
+		if s, _ := h.store.SignInOf(machine); s != nil {
+			t.Errorf("%s is still signed in as @%s", machine, s.Handle)
+		}
 	}
 }

@@ -1436,6 +1436,22 @@ func (s *Server) hPatchDevice(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "%v", err)
 		return
 	}
+	if p.OOB != nil {
+		httpErr(w, 400, "a Mac's record names no controller and no port: the lab learns which cable a Lab-owned Mac is on by a Sighting, or by a Proving reset (`lab reset <mac> --prove left|middle|right`)")
+		return
+	}
+	link := ""
+	if p.VolunteerLogin != nil && *p.VolunteerLogin != "" {
+		var err error
+		if link, err = volunteerLogin(*p.VolunteerLogin); err != nil {
+			httpErr(w, 400, "%v", err)
+			return
+		}
+	}
+	if p.VolunteerLogin != nil && (p.Handle != nil || p.Refresh) {
+		httpErr(w, 400, "a Mac's handle is set on its own, not with a linked login")
+		return
+	}
 	if p.Handle != nil || p.Refresh {
 		var err error
 		if p.Handle != nil {
@@ -1446,18 +1462,6 @@ func (s *Server) hPatchDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			httpErr(w, statusOr500(err), "%v", err)
-			return
-		}
-	}
-	if p.OOB != nil {
-		httpErr(w, 400, "a Mac's record names no controller and no port: the lab learns which cable a Lab-owned Mac is on by a Sighting, or by a Proving reset (`lab reset <mac> --prove left|middle|right`)")
-		return
-	}
-	link := ""
-	if p.VolunteerLogin != nil && *p.VolunteerLogin != "" {
-		var err error
-		if link, err = volunteerLogin(*p.VolunteerLogin); err != nil {
-			httpErr(w, 400, "%v", err)
 			return
 		}
 	}

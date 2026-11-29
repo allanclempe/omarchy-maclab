@@ -488,7 +488,6 @@ func (s *Server) block(r *http.Request, k knownPerson, reason string) error {
 	s.changed(k.AccountID)
 	s.endLendingOf(k.Person, *by)
 	s.endLeasesOf(k.Person, wasBlocked(*by))
-	s.endMacSignInsOf(k.AccountID)
 	s.handlesBlocked(k.AccountID)
 	ended := s.endEnrollmentsOf(k.AccountID, leaving{how: leftBlocked, by: *by})
 	s.agents.Blocked(by.Handle, k.Handle)

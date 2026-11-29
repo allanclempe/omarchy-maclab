@@ -406,8 +406,10 @@ func dispatch(ctx context.Context, c *client.Client, cmd string, args []string) 
 			return errors.New("--replace goes with --handle")
 		}
 		p.Replace, p.Refresh = *o.replace, *o.refresh
-		if _, err := c.PatchDevice(ctx, pos[0], p); err != nil {
-			return err
+		if p.Label != nil || p.Model != nil || p.Handle != nil || p.Refresh {
+			if _, err := c.PatchDevice(ctx, pos[0], p); err != nil {
+				return err
+			}
 		}
 		return showDevice(ctx, c, pos[0])
 

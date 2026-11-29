@@ -101,6 +101,10 @@ func (s *Server) seedMacHandles() {
 		s.log.Printf("the handles of the Retired Macs: %v", err)
 	}
 	for _, m := range retired {
+		// A retirement labd stopped in the middle of is greyed now.
+		if m.Device.DeviceKey != "" {
+			s.handleRetired(&m.Device)
+		}
 		if m.Device.MachineID == "" {
 			continue
 		}
@@ -117,6 +121,16 @@ func (s *Server) seedMacHandles() {
 	}
 	if err := s.reports.SettleAll(s.now()); err != nil {
 		s.log.Printf("the Mac handles: %v", err)
+	}
+	// A Block whose Mac handles were not cleared is cleared now.
+	people, err := s.store.knownPeople()
+	if err != nil {
+		s.log.Printf("the Mac handles of the Blocked: %v", err)
+	}
+	for _, k := range people {
+		if k.Blocked {
+			s.handlesBlocked(k.AccountID)
+		}
 	}
 }
 
@@ -167,6 +181,9 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 	if s.reports == nil {
 		return refuse(http.StatusServiceUnavailable, "This lab keeps no reports, so no Mac handles.")
 	}
+	// A forgetting waits for an assignment under way, and the other way round.
+	s.forgetting.RLock()
+	defer s.forgetting.RUnlock()
 	k, err := s.pin(r.Context(), raw)
 	if err != nil {
 		return err
@@ -192,6 +209,11 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 	case before.AccountID == k.AccountID && before.Handle == k.Handle:
 		return nil
 	}
+	// A Block that landed while this was on its way takes the handle off.
+	if now, err := s.store.knownPerson(k.AccountID); err == nil && now.Blocked {
+		s.handlesBlocked(k.AccountID)
+		return refuse(http.StatusConflict, "@%s is Blocked: a Blocked account is no Mac's handle.", k.Handle)
+	}
 	what := "set the Mac handle of " + name + " to"
 	if before.Handle != "" {
 		what = fmt.Sprintf("set the Mac handle of %s (was @%s) to", name, before.Handle)
@@ -200,9 +222,12 @@ func (s *Server) assignHandle(r *http.Request, v *dev, raw string, replace bool)
 	if by == nil {
 		return refuse(http.StatusForbidden, "Only a Maintainer assigns a Mac handle.")
 	}
+	if err := s.store.addRecord(recordLine{At: s.now(), ActorID: by.AccountID, Actor: by.Handle, What: what, AboutID: k.AccountID, About: k.Handle}); err != nil {
+		return err
+	}
 	s.agents.MacHandleAssigned(by.Handle, name, k.Handle, before.Handle)
 	s.macChanged(v)
-	return s.store.addRecord(recordLine{At: s.now(), ActorID: by.AccountID, Actor: by.Handle, What: what, AboutID: k.AccountID, About: k.Handle})
+	return nil
 }
 
 // asksToBeForgotten reports whether the person has asked to be forgotten.
@@ -256,6 +281,10 @@ func (s *Server) teamChanged(accountID int64) {
 	if s.reports == nil {
 		return
 	}
+	// Read and written under one lock: of two changes at once, the last
+	// written is the one read last.
+	s.handlesMu.Lock()
+	defer s.handlesMu.Unlock()
 	if err := s.reports.SetOnTeam(accountID, s.onMTeam(accountID), s.now()); err != nil {
 		s.log.Printf("the Mac handles of account %d: %v", accountID, err)
 	}
@@ -266,7 +295,7 @@ func (s *Server) handlesBlocked(accountID int64) {
 	if s.reports == nil {
 		return
 	}
-	if err := s.reports.ClearHandlesOf(accountID, s.now()); err != nil {
+	if _, err := s.reports.ClearHandlesOf(accountID, s.now()); err != nil {
 		s.log.Printf("the Mac handles of account %d: %v", accountID, err)
 	}
 }
