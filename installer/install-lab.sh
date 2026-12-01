@@ -61,23 +61,33 @@ main() {
 
   # Global, not local: the EXIT trap runs after main has returned.
   OMARCHY_LAB_WORK="$(mktemp -d)"
-  trap 'rm -rf "$OMARCHY_LAB_WORK"' EXIT
+  OMARCHY_LAB_STAGED=""
+  trap 'rm -rf "$OMARCHY_LAB_WORK" "${OMARCHY_LAB_STAGED:-}"' EXIT
   local work="$OMARCHY_LAB_WORK"
+  mkdir -p "$work/home"
 
-  # What is there now. Ours answers `lab version` by naming Omarchy Mac Lab;
-  # it is asked in an empty home with no login, so it reaches no lab.
+  # What is there now. Ours answers `lab version` by naming Omarchy Mac Lab
+  # (early builds before `lab version` existed answered `--help` with
+  # "lab: run kernels and tests on Omarchy Macs"); it is asked in an empty
+  # home with no login, so it reaches no lab.
   local previous=""
   if [[ -e "$bin" || -L "$bin" ]]; then
-    mkdir -p "$work/home"
     local said=""
-    said="$(env -i HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" PATH="$PATH" "$bin" version 2>/dev/null || true)"
-    if [[ "$said" != "lab "* || "$said" != *"Omarchy Mac Lab"* ]]; then
-      echo "$bin is not Omarchy Mac Lab's lab (it may be a lab built for another lab), so it was left alone. Nothing was installed." >&2
-      echo "Move it to a name of your choosing, then run this again." >&2
-      exit 1
+    said="$(env -i HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" PATH="$PATH" "$bin" version </dev/null 2>/dev/null || true)"
+    if [[ "$said" == "lab "* && "$said" == *"Omarchy Mac Lab"* ]]; then
+      previous="${said%%$'\n'*}"
+      previous="${previous#lab }"
+    else
+      local help=""
+      if help="$(env -i HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" PATH="$PATH" "$bin" --help </dev/null 2>/dev/null)" \
+          && [[ "${help%%$'\n'*}" == "lab: run kernels and tests on Omarchy Macs" ]]; then
+        previous="pre-version"
+      else
+        echo "$bin is not Omarchy Mac Lab's lab (it may be a lab built for another lab), so it was left alone. Nothing was installed." >&2
+        echo "Move it to a name of your choosing, then run this again." >&2
+        exit 1
+      fi
     fi
-    previous="${said%%$'\n'*}"
-    previous="${previous#lab }"
   fi
 
   echo "Downloading lab for $os on $arch..."
@@ -95,19 +105,22 @@ main() {
 
   chmod 755 "$work/$file"
   local version=""
-  version="$(env -i HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" PATH="$PATH" "$work/$file" version 2>/dev/null || true)"
-  if [[ "$version" != "lab "* ]]; then
+  version="$(env -i HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" PATH="$PATH" "$work/$file" version </dev/null 2>/dev/null || true)"
+  if [[ "$version" != "lab "* || "$version" != *"Omarchy Mac Lab"* ]]; then
     echo "The release doesn't look like lab. Nothing was installed." >&2
     exit 1
   fi
   version="${version%%$'\n'*}"
   version="${version#lab }"
 
-  # One rename, so a lab is never half written.
+  # One rename from a fresh staging file, so a lab is never half written
+  # and a pre-existing symlink in $bin_dir cannot clobber $bin.
   mkdir -p "$bin_dir"
-  cp "$work/$file" "$bin_dir/.lab.new"
-  chmod 755 "$bin_dir/.lab.new"
-  mv -f "$bin_dir/.lab.new" "$bin"
+  OMARCHY_LAB_STAGED="$(mktemp "$bin_dir/.lab.new.XXXXXX")"
+  cp "$work/$file" "$OMARCHY_LAB_STAGED"
+  chmod 755 "$OMARCHY_LAB_STAGED"
+  mv -f "$OMARCHY_LAB_STAGED" "$bin"
+  OMARCHY_LAB_STAGED=""
 
   if [[ -n "$previous" && "$previous" != "$version" ]]; then
     echo "Updated lab $previous -> $version."

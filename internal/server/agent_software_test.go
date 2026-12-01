@@ -933,6 +933,55 @@ func TestBeforeEachJobTheBuiltInTestInstallsLabFromTheLabsInstallLineAndRunsLabT
 		t.Fatalf("a lab before lab test: passed %v\n%s", res.Passed, said)
 	}
 
+	// An early pre-version Omarchy Mac Lab binary (before `lab version`
+	// named Omarchy Mac Lab) answered `--help` with "lab: run kernels and
+	// tests on Omarchy Macs" and errored on `version` (or printed a bare
+	// version tag without "Omarchy Mac Lab"). A bad release leaves it alone
+	// without ever invoking `lab test` on it, while a verified release
+	// upgrades it in place and runs the suite.
+	legacySentinel := filepath.Join(home, "legacy-test-ran")
+	legacy := []byte("#!/bin/sh\nif [ \"$1\" = --help ]; then\n  printf 'lab: run kernels and tests on Omarchy Macs\\n'\n  exit 0\nfi\nif [ \"$1\" = test ]; then\n  touch \"$HOME/legacy-test-ran\"\nfi\necho 'lab: not configured: run `lab login <labd-url> <your-maintainer-token>` or set MACLAB_URL and MACLAB_TOKEN' >&2\nexit 1\n")
+	os.WriteFile(bin, legacy, 0o755)
+	res, said = run("j8", labTestRelease(t, other, "v9.9.15"), false)
+	if _, err := os.Stat(legacySentinel); err == nil {
+		t.Fatalf("a failed upgrade invoked `lab test` on the legacy binary:\n%s", said)
+	}
+	if now, _ := os.ReadFile(bin); res.Passed || !bytes.Equal(now, legacy) || !strings.Contains(said, "FAIL: could not install lab") {
+		t.Fatalf("a bad release over a pre-version lab: passed %v\n%s", res.Passed, said)
+	}
+	res, said = run("j9", labTestRelease(t, k, "v9.9.15"), false)
+	if !res.Passed || installed() != "v9.9.15" || !strings.Contains(said, "had pre-version") || !strings.Contains(said, "Updated lab pre-version -> v9.9.15") {
+		t.Fatalf("upgrading a pre-version lab: passed %v, installed %q\n%s", res.Passed, installed(), said)
+	}
+
+	// A signed download that only prints the legacy `--help` banner (not
+	// modern `lab version`) is rejected and leaves the installed lab alone.
+	legacyReleaseDir := t.TempDir()
+	arch := map[string]string{"arm64": "arm64", "amd64": "amd64"}[runtime.GOARCH]
+	relName := "lab-" + runtime.GOOS + "-" + arch
+	os.WriteFile(filepath.Join(legacyReleaseDir, relName), legacy, 0o644)
+	os.WriteFile(filepath.Join(legacyReleaseDir, relName+".sig"), k.Sign(agent.ReleaseNamespace, legacy), 0o644)
+	res, said = run("j10", legacyReleaseDir, false)
+	if !res.Passed || installed() != "v9.9.15" || !strings.Contains(said, "the release doesn't look like lab") {
+		t.Fatalf("a signed legacy-only release: passed %v, installed %q\n%s", res.Passed, installed(), said)
+	}
+
+	// A non-executable file or dangling symlink at ~/.local/bin/lab is
+	// refused and left untouched.
+	nonExec := []byte("#!/bin/sh\necho 'lab: run kernels and tests on Omarchy Macs'\n")
+	os.WriteFile(bin, nonExec, 0o644)
+	os.Chmod(bin, 0o644)
+	res, said = run("j11", labTestRelease(t, k, "v9.9.16"), false)
+	if now, _ := os.ReadFile(bin); res.Passed || !bytes.Equal(now, nonExec) || !strings.Contains(said, "is not Omarchy Mac Lab's lab") {
+		t.Fatalf("a non-executable lab: passed %v\n%s", res.Passed, said)
+	}
+	os.Remove(bin)
+	os.Symlink(filepath.Join(t.TempDir(), "missing"), bin)
+	res, said = run("j12", labTestRelease(t, k, "v9.9.16"), false)
+	if target, err := os.Readlink(bin); err != nil || !strings.HasSuffix(target, "missing") || res.Passed || !strings.Contains(said, "is not Omarchy Mac Lab's lab") {
+		t.Fatalf("a dangling lab symlink: passed %v, link %q (%v)\n%s", res.Passed, target, err, said)
+	}
+
 	// The script names the lab and nobody else's install line, and never
 	// omarchy-m-test's own.
 	script, err := os.ReadFile(filepath.Join("..", "agent", "tests", "omarchy-m-test.sh"))
@@ -1106,6 +1155,64 @@ func TestInstallLabInstallsChecksUpdatesAndStopsAtALabThatIsNotOurs(t *testing.T
 	}
 	if now, _ := os.ReadFile(bin); !bytes.Equal(now, theirs) {
 		t.Fatal("a lab that is not ours was replaced")
+	}
+
+	// A program that prints the legacy banner on --help but exits non-zero
+	// is still treated as not ours and left alone.
+	badExit := []byte("#!/bin/sh\necho 'lab: run kernels and tests on Omarchy Macs'\nexit 2\n")
+	os.WriteFile(bin, badExit, 0o755)
+	if out, err = run(labRelease(t, k, "v0.2.3")); err == nil || !strings.Contains(out, "is not Omarchy Mac Lab's") {
+		t.Fatalf("a non-zero --help lab: %v\n%s", err, out)
+	}
+	if now, _ := os.ReadFile(bin); !bytes.Equal(now, badExit) {
+		t.Fatal("a non-zero --help lab was replaced")
+	}
+
+	// Early pre-version Omarchy Mac Lab binaries (both pre-version and
+	// bare-version builds before `lab version` named Omarchy Mac Lab) are
+	// recognized by their zero-exit `--help` banner and upgraded in place.
+	legacy := []byte("#!/bin/sh\nif [ \"$1\" = --help ]; then\n  printf 'lab: run kernels and tests on Omarchy Macs\\n'\n  exit 0\nfi\necho 'lab: not configured: run `lab login <labd-url> <your-maintainer-token>` or set MACLAB_URL and MACLAB_TOKEN' >&2\nexit 1\n")
+	os.WriteFile(bin, legacy, 0o755)
+	out, err = run(labRelease(t, k, "v0.2.4"))
+	if err != nil || version() != "lab v0.2.4" || !strings.Contains(out, "Updated lab pre-version -> v0.2.4") {
+		t.Fatalf("upgrading a pre-version lab: %v\n%s", err, out)
+	}
+
+	bareVersion := []byte("#!/bin/sh\nif [ \"$1\" = --help ]; then\n  printf 'lab: run kernels and tests on Omarchy Macs\\n'\n  exit 0\nfi\nif [ \"$1\" = version ]; then\n  echo 'dev'\n  exit 0\nfi\nexit 1\n")
+	os.WriteFile(bin, bareVersion, 0o755)
+	out, err = run(labRelease(t, k, "v0.2.5"))
+	if err != nil || version() != "lab v0.2.5" || !strings.Contains(out, "Updated lab pre-version -> v0.2.5") {
+		t.Fatalf("upgrading a bare-version legacy lab: %v\n%s", err, out)
+	}
+
+	// A signed download that only prints the legacy `--help` banner is
+	// rejected and leaves the installed lab untouched.
+	legacyReleaseDir := t.TempDir()
+	arch := map[string]string{"arm64": "arm64", "amd64": "amd64"}[runtime.GOARCH]
+	relName := "lab-" + runtime.GOOS + "-" + arch
+	os.WriteFile(filepath.Join(legacyReleaseDir, relName), legacy, 0o644)
+	os.WriteFile(filepath.Join(legacyReleaseDir, relName+".sig"), k.Sign(agent.ReleaseNamespace, legacy), 0o644)
+	if out, err = run(legacyReleaseDir); err == nil || version() != "lab v0.2.5" || !strings.Contains(out, "doesn't look like lab") {
+		t.Fatalf("a signed legacy-only release: %v\n%s", err, out)
+	}
+
+	// A non-executable file or dangling symlink at ~/.local/bin/lab is left alone.
+	nonExec := []byte("#!/bin/sh\necho 'lab: run kernels and tests on Omarchy Macs'\n")
+	os.WriteFile(bin, nonExec, 0o644)
+	os.Chmod(bin, 0o644)
+	if out, err = run(labRelease(t, k, "v0.2.6")); err == nil || !strings.Contains(out, "is not Omarchy Mac Lab's") {
+		t.Fatalf("a non-executable lab: %v\n%s", err, out)
+	}
+	if now, _ := os.ReadFile(bin); !bytes.Equal(now, nonExec) {
+		t.Fatal("a non-executable lab was replaced")
+	}
+	os.Remove(bin)
+	os.Symlink(filepath.Join(t.TempDir(), "missing"), bin)
+	if out, err = run(labRelease(t, k, "v0.2.6")); err == nil || !strings.Contains(out, "is not Omarchy Mac Lab's") {
+		t.Fatalf("a dangling lab symlink: %v\n%s", err, out)
+	}
+	if target, err := os.Readlink(bin); err != nil || !strings.HasSuffix(target, "missing") {
+		t.Fatalf("a dangling lab symlink was modified: %q (%v)", target, err)
 	}
 }
 

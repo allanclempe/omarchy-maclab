@@ -37,10 +37,22 @@ releases_of() {
 version_of() (
     home=$(mktemp -d) || exit 0
     trap 'rm -rf "$home"' EXIT
-    said=$(env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" PATH="$PATH" "$1" version 2>/dev/null)
+    said=$(env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" PATH="$PATH" "$1" version </dev/null 2>/dev/null)
     first=${said%%$'\n'*}
     case "$first" in "lab "*) ;; *) exit 0 ;; esac
     case "$said" in *"Omarchy Mac Lab"*) echo "${first#lab }" ;; esac
+)
+
+# is_legacy_omarchy_lab PROGRAM: true when PROGRAM is an early Omarchy Mac Lab
+# binary from before `lab version` printed "Omarchy Mac Lab"; those builds
+# answered `--help` with "lab: run kernels and tests on Omarchy Macs" and
+# exited 0. Never used to validate a newly downloaded release.
+is_legacy_omarchy_lab() (
+    home=$(mktemp -d) || exit 1
+    trap 'rm -rf "$home"' EXIT
+    help=$(env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" PATH="$PATH" "$1" --help </dev/null 2>/dev/null) || exit 1
+    first=${help%%$'\n'*}
+    [ "$first" = "lab: run kernels and tests on Omarchy Macs" ]
 )
 
 # A subshell, so that its trap cleans up whatever way it ends.
@@ -65,8 +77,12 @@ install_from_lab() (
     if [ -e "$bin" ] || [ -L "$bin" ]; then
         previous=$(version_of "$bin")
         if [ -z "$previous" ]; then
-            echo "$bin is not Omarchy Mac Lab's lab, so it was left alone: nothing was installed"
-            exit 1
+            if is_legacy_omarchy_lab "$bin"; then
+                previous="pre-version"
+            else
+                echo "$bin is not Omarchy Mac Lab's lab, so it was left alone: nothing was installed"
+                exit 1
+            fi
         fi
     fi
     work=$(mktemp -d) || exit 1
@@ -99,9 +115,13 @@ install_from_lab() (
         echo "the release doesn't look like lab: nothing was installed"
         exit 1
     fi
-    # One rename, so a lab is never half written.
+    # One rename from a fresh staging file, so a lab is never half written
+    # and a pre-existing symlink in $bin_dir cannot clobber $bin.
     mkdir -p "$bin_dir" || exit 1
-    cp "$work/$file" "$bin_dir/.lab.new" && chmod 755 "$bin_dir/.lab.new" && mv -f "$bin_dir/.lab.new" "$bin" || exit 1
+    staged=$(mktemp "$bin_dir/.lab.new.XXXXXX") || exit 1
+    trap 'rm -rf "$work" "$staged"' EXIT
+    cp "$work/$file" "$staged" && chmod 755 "$staged" && mv -f "$staged" "$bin" || exit 1
+    staged=""
     if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
         echo "Updated lab $previous -> $version."
     elif [ -n "$previous" ]; then
@@ -112,8 +132,15 @@ install_from_lab() (
 )
 
 have=""
-[ -x "$bin" ] && have=$(version_of "$bin")
-echo "installing lab from the release $lab/install/lab names (had ${have:-none})"
+had=""
+if [ -x "$bin" ]; then
+    have=$(version_of "$bin")
+    had="$have"
+    if [ -z "$had" ] && is_legacy_omarchy_lab "$bin"; then
+        had="pre-version"
+    fi
+fi
+echo "installing lab from the release $lab/install/lab names (had ${had:-none})"
 if ! install_from_lab; then
     [ -n "$have" ] || { echo "FAIL: could not install lab"; exit 1; }
     echo "install failed; running lab $have"
