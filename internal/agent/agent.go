@@ -283,6 +283,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		})
 	}
 	if l, ok := a.sys.(*Linux); ok {
+		// Honor any wait-for-test gate BEFORE backfilling the server marker or
+		// polling labd so `lab test` completes before first check-in.
+		waitForTestPID(ctx, waitPIDFile, a.cfg.DeviceID, a.clock(), a.log.Printf)
 		// Backfill the non-secret server marker for existing Macs that upgraded
 		// from an older lab-agent before `lab lend` introduced it.
 		if a.cfg.Server != "" && !HasLeft(l.WorkDir) {
@@ -292,7 +295,6 @@ func (a *Agent) Run(ctx context.Context) error {
 				_ = writeAtomic(marker, []byte(want))
 			}
 		}
-		waitForTestPID(ctx, waitPIDFile, a.cfg.DeviceID, a.clock(), a.log.Printf)
 	}
 	for ctx.Err() == nil {
 		if a.hasLeft.Load() {

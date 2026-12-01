@@ -270,6 +270,10 @@ type Server struct {
 	// cleanup) per Mac name so a replacement Mac cannot publish under a name
 	// while the previous Mac's screenshots, logs, or runner are still on disk.
 	nameLocks map[string]*nameLockEntry
+	// lendApproveMu orders Volunteer lend token replacement, superseded
+	// Approved session removal, and session result publication so overlapping
+	// approvals for the same account never drop the newer result.
+	lendApproveMu sync.Mutex
 	// retiredAudit is where labd's copy of each Mac retired since it started
 	// keeps its Audit log, under mu (access.go).
 	retiredAudit map[*dev]string
@@ -371,6 +375,37 @@ func (s *Server) reconcileBlockedDevices() error {
 		}
 		s.dropNamedState(d.Name)
 		s.log.Printf("startup: retired %s belonging to Blocked account %d", d.Name, d.VolunteerID)
+	}
+	return nil
+}
+
+// reconcileRetiredNamedState purges any name-keyed state (screenshots, serial
+// log, baselines, macOS runner) left behind on disk for Retired Macs whose
+// names are not currently enrolled, covering a crash between retire() and
+// afterRetiring().
+func (s *Server) reconcileRetiredNamedState() error {
+	rows, err := s.store.devices()
+	if err != nil {
+		return err
+	}
+	active := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		active[row.d.Name] = true
+	}
+	retired, err := s.store.retiredMacs(10000)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, m := range retired {
+		if active[m.Name] || seen[m.Name] {
+			continue
+		}
+		seen[m.Name] = true
+		if _, err := s.macOS().revoke(m.Name); err != nil {
+			s.log.Printf("startup retired cleanup %s: macOS runner: %v", m.Name, err)
+		}
+		s.dropNamedState(m.Name)
 	}
 	return nil
 }
@@ -558,6 +593,9 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		return nil, err
 	}
 	if err := s.reconcileBlockedDevices(); err != nil {
+		return nil, err
+	}
+	if err := s.reconcileRetiredNamedState(); err != nil {
 		return nil, err
 	}
 	rows, err := st.devices()

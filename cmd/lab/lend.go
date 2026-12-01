@@ -98,7 +98,7 @@ func defaultLendEnv() lendEnv {
 		},
 		stateDir:   defaultLendStateDir,
 		runSetup:   runSudoSetup,
-		runLabTest: labTestWithKey,
+		runLabTest: labTestForLend,
 		releaseKey: agent.ReleaseKey,
 		pid:        os.Getpid(),
 		now:        time.Now,
@@ -318,10 +318,12 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	}
 	pendingFile := pendingLendPath(env, server)
 	if len(pre.Stops) > 0 {
-		// If setup for this exact lab already finished (same-lab marker present),
-		// drop only this lab's stale pending receipt.
+		// Drop this lab's stale pending receipt only once enrollment is
+		// genuinely complete (same-lab marker present AND lab-agent active).
 		if pendingFile != "" && slices.ContainsFunc(pre.Stops, func(s string) bool { return strings.Contains(s, "already in this lab") }) {
-			_ = os.Remove(pendingFile)
+			if exec.Command("systemctl", "is-active", "--quiet", "lab-agent.service").Run() == nil {
+				_ = os.Remove(pendingFile)
+			}
 		}
 		fmt.Fprintf(env.errw, "This Mac cannot be lent to the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.\n", strings.Join(pre.Stops, "\n  - "))
 		if *andTest {
@@ -508,16 +510,24 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	if err != nil {
 		return err
 	}
-	hasher := sha256.New()
-	verr := sshsig.Verify(env.releaseKey, agent.ReleaseNamespace, io.TeeReader(f, hasher), sigBytes)
+	agentBytes, err := io.ReadAll(io.LimitReader(f, 128<<20+1))
 	f.Close()
-	if verr != nil {
+	if err != nil {
+		return err
+	}
+	if len(agentBytes) > 128<<20 {
+		return errors.New("downloaded lab-agent exceeds maximum size")
+	}
+	// Verify the release signature, ELF AArch64 lab-agent lend-v1 capability,
+	// and SHA-256 digest all against the exact same byte snapshot.
+	if verr := sshsig.Verify(env.releaseKey, agent.ReleaseNamespace, bytes.NewReader(agentBytes), sigBytes); verr != nil {
 		return fmt.Errorf("the lab-agent downloaded from %s is not signed by the release key of Omarchy Mac Lab (%v); nothing was run", server, verr)
 	}
-	if err := verifyDownloadedArm64Agent(agentPath); err != nil {
+	if err := verifyDownloadedArm64AgentBytes(agentBytes); err != nil {
 		return fmt.Errorf("the lab-agent downloaded from %s failed artifact verification (%v); nothing was run", server, err)
 	}
-	expectedSHA := hex.EncodeToString(hasher.Sum(nil))
+	agentSum := sha256.Sum256(agentBytes)
+	expectedSHA := hex.EncodeToString(agentSum[:])
 	if err := os.Chmod(agentPath, 0o500); err != nil {
 		return err
 	}
@@ -568,20 +578,11 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	})
 }
 
-// verifyDownloadedArm64Agent ensures the signed file downloaded from
-// /api/join/lab-agent is actually a Linux AArch64 lab-agent binary carrying
+// verifyDownloadedArm64AgentBytes ensures the signed bytes downloaded from
+// /api/join/lab-agent are actually a Linux AArch64 lab-agent binary carrying
 // the lend-v1 capability marker (refusing older agents, wrong architectures,
 // or a signed lab CLI binary).
-func verifyDownloadedArm64Agent(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 128<<20))
-	if err != nil {
-		return err
-	}
+func verifyDownloadedArm64AgentBytes(b []byte) error {
 	ef, err := elf.NewFile(bytes.NewReader(b))
 	if err != nil {
 		return fmt.Errorf("not an ELF binary: %w", err)

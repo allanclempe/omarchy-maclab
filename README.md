@@ -1098,7 +1098,7 @@ the mini: one line a port, no root, no tool.
 around them, in the same three ways. `--local` starts a labd on loopback
 with a stand-in for GitHub that signs in an Admin, two M team members, a
 Volunteer and a person with no role, and simulated Macs, one of them lent
-through the Join command. `--lab` runs through the Lab address under the
+with `lab lend`. `--lab` runs through the Lab address under the
 saved login; where a test acts as the owner's browser, the session cookie
 is typed at a prompt that shows nothing. Each writes
 `docs/acceptance/YYYY-MM-DD-hardening-NN.md` and its line in

@@ -81,6 +81,31 @@ func recordWaitPID(path, deviceID string, pid, uid int, now time.Time) error {
 	})
 }
 
+// clearOtherDeviceWaitPID removes path under the wait-pid lock ONLY when it is
+// corrupt or belongs to a different DeviceID, preserving any live gate for the
+// current enrollment during maintenance setup.
+func clearOtherDeviceWaitPID(path, deviceID string) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return
+	}
+	_ = withWaitPIDLock(path, func() error {
+		cur, valid, err := readWaitPIDFile(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				_ = os.Remove(path)
+			}
+			return nil
+		}
+		if !valid || (deviceID != "" && cur.DeviceID != deviceID) {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+}
+
 func readWaitPIDFile(path string) (waitPIDRecord, bool, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {

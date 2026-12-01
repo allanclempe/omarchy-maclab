@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 
 	"github.com/omacom/omarchy-maclab/internal/labtest"
 )
@@ -61,19 +62,34 @@ func labTest(args []string) error {
 }
 
 // labTestWithKey runs the suite using keyPath as LAB_MACHINE_KEY (when non-empty),
-// preserving the exact enrolled Machine key across custom XDG_STATE_HOME settings.
-// If stdin is not a terminal (e.g. `lab lend --and-test` started with redirected
-// stdin), it attaches /dev/tty to stdin so interactive prompts still work.
+// preserving standalone `lab test`'s stdin untouched.
 func labTestWithKey(args []string, keyPath string) error {
 	argv, env, err := labTestCommandWithKey(runtime.GOOS, labtest.Engine, os.Getenv, os.Environ(), exec.LookPath, keyPath, args)
 	if err != nil {
 		return err
 	}
-	if st, err := os.Stdin.Stat(); err != nil || st.Mode()&os.ModeCharDevice == 0 {
-		if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
-			_ = unix.Dup2(int(tty.Fd()), int(os.Stdin.Fd()))
-			_ = tty.Close()
+	return syscall.Exec(argv[0], argv, env)
+}
+
+// labTestForLend runs `lab test` at the end of `lab lend --and-test`. If stdin
+// is not an actual terminal (e.g. /dev/null or a pipe when invoked from an
+// installer wrapper), it attaches /dev/tty to stdin so interactive prompts
+// still work instead of immediately reading EOF.
+func labTestForLend(args []string, keyPath string) error {
+	argv, env, err := labTestCommandWithKey(runtime.GOOS, labtest.Engine, os.Getenv, os.Environ(), exec.LookPath, keyPath, args)
+	if err != nil {
+		return err
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return errors.New("lab test needs an interactive terminal (over SSH, connect with ssh -t)")
 		}
+		if err := unix.Dup2(int(tty.Fd()), int(os.Stdin.Fd())); err != nil {
+			tty.Close()
+			return err
+		}
+		tty.Close()
 	}
 	return syscall.Exec(argv[0], argv, env)
 }

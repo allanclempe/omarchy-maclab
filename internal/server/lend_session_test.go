@@ -1,15 +1,18 @@
 package server
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -391,18 +394,18 @@ func TestLabLendCrashReconciliationAndWithdrawnRequest(t *testing.T) {
 }
 
 func TestLabLendMigration19To20Upgrade(t *testing.T) {
-	// Verify BOTH the original 11-column v19 lend_grants schema (1551c0a4) AND
-	// the intermediate 14-column v19 variant (026e88cc) upgrade cleanly to v20
-	// without duplicate-column errors.
+	// Verify v19 (original 11-col), v19 (14-col), AND v20 (a2147ddc without
+	// lend_enrolled) all upgrade cleanly to v21 without duplicate-column or
+	// missing-table errors.
 	schemas := map[string]string{
-		"orig-11col": `CREATE TABLE lend_grants (
+		"v19-orig-11col": `CREATE TABLE lend_grants (
 			token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
 			machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
 			replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
 			was_handle TEXT NOT NULL DEFAULT '', was_signed_at INTEGER NOT NULL DEFAULT 0,
 			expires INTEGER NOT NULL
 		); PRAGMA user_version = 19;`,
-		"extended-14col": `CREATE TABLE lend_grants (
+		"v19-extended-14col": `CREATE TABLE lend_grants (
 			token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
 			machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
 			replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
@@ -410,6 +413,17 @@ func TestLabLendMigration19To20Upgrade(t *testing.T) {
 			expires INTEGER NOT NULL, device_id TEXT NOT NULL DEFAULT '',
 			device_key TEXT NOT NULL DEFAULT '', committed INTEGER NOT NULL DEFAULT 0
 		); PRAGMA user_version = 19;`,
+		"v20-without-lend-enrolled": `CREATE TABLE lend_grants (
+			token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
+			machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
+			replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
+			was_handle TEXT NOT NULL DEFAULT '', was_signed_at INTEGER NOT NULL DEFAULT 0,
+			expires INTEGER NOT NULL, device_id TEXT NOT NULL DEFAULT '',
+			device_key TEXT NOT NULL DEFAULT '', committed INTEGER NOT NULL DEFAULT 0
+		); CREATE TABLE lend_pending (
+			device_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, device_key TEXT NOT NULL,
+			machine_id TEXT NOT NULL, account_id INTEGER NOT NULL
+		); PRAGMA user_version = 20;`,
 	}
 	for name, ddl := range schemas {
 		t.Run(name, func(t *testing.T) {
@@ -427,14 +441,20 @@ func TestLabLendMigration19To20Upgrade(t *testing.T) {
 			}
 			st, err := openStore(dbPath)
 			if err != nil {
-				t.Fatalf("openStore upgrading v19 (%s) -> v20: %v", name, err)
+				t.Fatalf("openStore upgrading (%s) -> latest: %v", name, err)
 			}
 			defer st.db.Close()
 			if pending, err := st.pendingLendGrants(); err != nil || len(pending) != 0 {
-				t.Fatalf("pendingLendGrants after v19->v20 upgrade: %v %v", pending, err)
+				t.Fatalf("pendingLendGrants after upgrade: %v %v", pending, err)
+			}
+			if err := st.markLendGrantCommitted("tok", "d-1"); err != nil {
+				t.Fatalf("markLendGrantCommitted after upgrade: %v", err)
+			}
+			if got := st.enrolledTokenFor("d-1", ""); got != "tok" {
+				t.Fatalf("enrolledTokenFor = %q, want tok", got)
 			}
 			if g, err := st.lendGrant("none", time.Now()); err != nil || g != nil {
-				t.Fatalf("lendGrant after v19->v20 upgrade: %v %v", g, err)
+				t.Fatalf("lendGrant after upgrade: %v %v", g, err)
 			}
 		})
 	}
@@ -603,5 +623,54 @@ func TestLabLendApprovedSessionAdmissionBoundAndSupersede(t *testing.T) {
 	l.s.lendSessions.mu.Unlock()
 	if approved != 1 {
 		t.Fatalf("approvedActive = %d, want 1", approved)
+	}
+
+	// Concurrent approvals for the same account must leave strictly one
+	// surviving Approved session matching the sole remaining DB token.
+	s3, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	s4, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		edith.post("/lend/confirm/approve", "code", s3.Code, "name", "edith-c3", "accept_terms", termsSum())
+	}()
+	go func() {
+		defer wg.Done()
+		edith.post("/lend/confirm/approve", "code", s4.Code, "name", "edith-c4", "accept_terms", termsSum())
+	}()
+	wg.Wait()
+	l.s.lendSessions.mu.Lock()
+	_, _, approvedAfter := l.s.lendSessions.gcLocked(l.clock.Now())
+	l.s.lendSessions.mu.Unlock()
+	if approvedAfter != 1 {
+		t.Fatalf("approvedActive after concurrent approvals = %d, want 1", approvedAfter)
+	}
+	if n := l.count(`SELECT count(*) FROM join_commands WHERE volunteer_id = ?`, edithID); n != 1 {
+		t.Fatalf("join_commands count after concurrent approvals = %d, want 1", n)
+	}
+}
+
+func TestLabLendRetiredMacLateScreenUploadRejected(t *testing.T) {
+	l, _ := lendLab(t)
+	l.signedIn(maintainerID).did("/people/mark", "handle", "edith", "as", "invite")
+	v, _ := l.signedIn(edithID).lent("edith-screen")
+	if v == nil {
+		t.Fatal("failed to lend edith-screen")
+	}
+	if err := l.s.endEnrollment(v, leaving{how: leftByVolunteer}); err != nil {
+		t.Fatalf("endEnrollment: %v", err)
+	}
+	// Simulate an in-flight hAgentScreen whose auth middleware passed before
+	// retirement completed: hAgentScreen must reject it and leave screenDir gone.
+	req := httptest.NewRequest("POST", "/api/agent/screen", strings.NewReader("late-jpeg-bytes"))
+	req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, v))
+	rec := httptest.NewRecorder()
+	l.s.hAgentScreen(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("late hAgentScreen status = %d, want 401", rec.Code)
+	}
+	if _, err := os.Stat(l.s.screenDir("edith-screen")); !os.IsNotExist(err) {
+		t.Fatalf("late hAgentScreen recreated retired screen directory")
 	}
 }

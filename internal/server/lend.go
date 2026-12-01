@@ -216,8 +216,9 @@ func (st *store) setLendCap(accountID int64, macs int) error {
 	return err
 }
 
-// joinCommand is a Join command as the lab keeps it: never its token.
+// joinCommand is a Join command as the lab keeps it: never its raw token.
 type joinCommand struct {
+	TokenHash   string
 	Name        string
 	MadeBy      int64
 	VolunteerID int64
@@ -231,7 +232,7 @@ func (st *store) unusedJoinCommand(accountID int64, now time.Time) (*joinCommand
 }
 
 const (
-	joinCommandColumns = `t.name, j.made_by, j.volunteer_id, t.expires`
+	joinCommandColumns = `t.token_hash, t.name, j.made_by, j.volunteer_id, t.expires`
 	unusedOf           = `SELECT ` + joinCommandColumns + ` FROM tokens t JOIN join_commands j ON j.token_hash = t.token_hash
 		WHERE j.volunteer_id = ? AND t.activated_by = '' AND t.expires >= ? ORDER BY t.expires DESC LIMIT 1`
 	// dropUnusedOf drops a person's unused Join commands, and dropOrphans
@@ -249,7 +250,7 @@ const (
 func scanJoinCommand(scan func(...any) error) (*joinCommand, error) {
 	var c joinCommand
 	var exp int64
-	switch err := scan(&c.Name, &c.MadeBy, &c.VolunteerID, &exp); {
+	switch err := scan(&c.TokenHash, &c.Name, &c.MadeBy, &c.VolunteerID, &exp); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, nil
 	case err != nil:
@@ -668,35 +669,37 @@ func (s *Server) nameFree(name string) bool {
 // makeLendToken mints the short-lived one-time enrollment token and persists
 // its lendGrant in SQLite in the same transaction, in place of any unused one
 // the person had. If deadline is non-zero and has passed when the token is
-// persisted, it refuses without creating a token.
-func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string, grant *lendGrant, deadline time.Time) (token, name string, exp time.Time, err error) {
+// persisted, it refuses without creating a token. Returns the exact superseded
+// token hash (if any) so callers holding lendApproveMu can drop only that
+// superseded session.
+func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string, grant *lendGrant, deadline time.Time) (token, name, cancelledHash string, exp time.Time, err error) {
 	p := PersonOf(r)
 	if !p.MayLend() {
-		return "", "", time.Time{}, refuse(http.StatusForbidden, "You need leave to lend first: send a Request to lend.")
+		return "", "", "", time.Time{}, refuse(http.StatusForbidden, "You need leave to lend first: send a Request to lend.")
 	}
 	s.expireJoinCommands()
 	name = strings.TrimSpace(rawName)
 	if name == "" {
 		if name = s.suggestedNameFor(model); name == "" {
-			return "", "", time.Time{}, refuse(http.StatusConflict, "Every name the lab would suggest is taken: type one.")
+			return "", "", "", time.Time{}, refuse(http.StatusConflict, "Every name the lab would suggest is taken: type one.")
 		}
 	} else {
 		if name, err = macName(name); err != nil {
-			return "", "", time.Time{}, err
+			return "", "", "", time.Time{}, err
 		}
 	}
 	l, err := s.lendsOf(*p)
 	if err != nil {
-		return "", "", time.Time{}, err
+		return "", "", "", time.Time{}, err
 	}
 	if l.Cap != 0 && len(l.Macs) >= l.Cap {
-		return "", "", time.Time{}, refuse(http.StatusConflict, "You lend %d Macs, which is your cap. One has to Leave first, or a Maintainer raises your cap.", len(l.Macs))
+		return "", "", "", time.Time{}, refuse(http.StatusConflict, "You lend %d Macs, which is your cap. One has to Leave first, or a Maintainer raises your cap.", len(l.Macs))
 	}
 	if s.dev(name) != nil {
-		return "", "", time.Time{}, refuse(http.StatusConflict, "A Mac called %s is in the lab already: names are unique.", name)
+		return "", "", "", time.Time{}, refuse(http.StatusConflict, "A Mac called %s is in the lab already: names are unique.", name)
 	}
 	if s.joinScript(r) == nil {
-		return "", "", time.Time{}, refuse(http.StatusServiceUnavailable, "This lab has no lab-agent to hand out yet.")
+		return "", "", "", time.Time{}, refuse(http.StatusServiceUnavailable, "This lab has no lab-agent to hand out yet.")
 	}
 	req := api.EnrollTokenRequest{Name: name, Label: model.Name, Model: api.ModelDesktop, Volunteer: true, VolunteerID: p.AccountID}
 	if model.Portable {
@@ -706,18 +709,18 @@ func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string,
 	tokHash := hashSecret(token)
 	cancelled, exp, err := s.store.addJoinCommandAndGrant(tokHash, req, p.AccountID, askerOf(r), s.now, deadline, time.Time{}, grant)
 	if errors.Is(err, errNameHeld) {
-		return "", "", time.Time{}, refuse(http.StatusConflict, "A Join command for a Mac called %s is waiting already: names are unique.", name)
+		return "", "", "", time.Time{}, refuse(http.StatusConflict, "A Join command for a Mac called %s is waiting already: names are unique.", name)
 	} else if err != nil {
-		return "", "", time.Time{}, err
+		return "", "", "", time.Time{}, err
 	}
-	s.lendSessions.dropApprovedForAccount(p.AccountID, tokHash)
 	if cancelled != nil {
+		cancelledHash = cancelled.TokenHash
 		s.saidOfJoinCommand(r, "cancelled the Join command for "+cancelled.Name)
 		s.labGroup.JoinCommandCancelled(cancelled.Name, "")
 	}
 	s.saidOfJoinCommand(r, "made a Join command for "+name)
 	s.labGroup.JoinCommandMade(name, "")
-	return token, name, exp, nil
+	return token, name, cancelledHash, exp, nil
 }
 
 // saidOfJoinCommand writes a Join command's line of the People record for
@@ -737,15 +740,15 @@ func (s *Server) saidOfJoinCommand(r *http.Request, what string) {
 // labOwned those for Lab-owned Macs, which only a Maintainer makes. by made
 // the cut. Each has its line in the People record and for the Lab group.
 func (s *Server) endJoinCommandsOf(p, by Person, labOwned bool) {
-	if !labOwned {
-		s.lendSessions.dropApprovedForAccount(p.AccountID, "")
-	}
 	gone, err := s.store.cancelJoinCommandsMadeBy(p.AccountID, labOwned, s.now())
 	if err != nil {
 		s.log.Printf("the Join commands @%s made: %v", p.Handle, err)
 		return
 	}
 	for _, c := range gone {
+		if c.TokenHash != "" {
+			s.lendSessions.dropByTokenHash(c.TokenHash)
+		}
 		l := recordLine{At: s.now(), ActorID: by.AccountID, Actor: by.Handle, What: "cancelled the Join command for " + c.Name}
 		if by.AccountID != p.AccountID {
 			l.What += " made by"

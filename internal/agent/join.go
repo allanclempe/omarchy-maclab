@@ -470,6 +470,9 @@ func join(ctx context.Context, o SetupOptions, m SetupMac, f JoinFacts, policy l
 	}
 	resp, err := EnrollWith(ctx, o.Server, o.Token, facts, policy, Activation{Key: key, TermsSHA256: terms.SHA256, SignIn: o.SignIn})
 	if err != nil {
+		if pre.Other != nil {
+			return nil, fmt.Errorf("enroll at %s failed after leaving %s: %w (run `lab lend` again to resume joining %s)", o.Server, pre.Other.Server, err, o.Server)
+		}
 		return nil, fmt.Errorf("enroll: %w", err)
 	}
 	cfg := &Config{Server: o.Server, DeviceID: resp.DeviceID, Name: resp.Name, Secret: resp.Secret, Enrollment: resp.AgentEnrollment}

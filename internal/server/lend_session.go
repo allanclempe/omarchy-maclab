@@ -81,15 +81,14 @@ type lendSession struct {
 	proofDeadline time.Time
 	expires       time.Time
 
-	mu         sync.Mutex
-	proved     bool
-	busy       bool
-	ended      bool
-	endedAt    time.Time
-	approvedBy int64
-	tokenHash  string
-	status     api.LendStatus
-	done       chan struct{}
+	mu        sync.Mutex
+	proved    bool
+	busy      bool
+	ended     bool
+	endedAt   time.Time
+	tokenHash string
+	status    api.LendStatus
+	done      chan struct{}
 }
 
 func (ls *lendSession) markProved(now time.Time) bool {
@@ -215,9 +214,9 @@ func (p *lendSessions) allowStart(addr string, now time.Time) bool {
 		}
 		return live
 	}
-	// Amortize full-map cleanup so each start stays O(1) unless the table is
-	// at capacity or a sweep interval has elapsed.
-	if len(p.starts) >= maxTrackedStartAddrs || p.lastStartSweep.IsZero() || now.Sub(p.lastStartSweep) >= time.Minute {
+	// Throttle full-map sweeps to at most once per minute even when at
+	// capacity so start handling stays O(1) under burst traffic.
+	if p.lastStartSweep.IsZero() || now.Sub(p.lastStartSweep) >= time.Minute {
 		for k, ts := range p.starts {
 			if live := prune(ts); len(live) == 0 {
 				delete(p.starts, k)
@@ -388,27 +387,8 @@ func (p *lendSessions) promoteProved(ls *lendSession, now time.Time) (ok, full b
 	return ls.markProved(now), false
 }
 
-// dropApprovedForAccount releases any Approved lend session belonging to
-// accountID whose token was superseded or revoked (excluding exceptTokenHash).
-func (p *lendSessions) dropApprovedForAccount(accountID int64, exceptTokenHash string) {
-	if accountID == 0 {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for h, ls := range p.byID {
-		ls.mu.Lock()
-		match := ls.ended && ls.status.State == api.LendStateApproved && ls.approvedBy == accountID && (exceptTokenHash == "" || ls.tokenHash != exceptTokenHash)
-		ls.mu.Unlock()
-		if match {
-			delete(p.byID, h)
-			delete(p.byCode, hashSecret(ls.code))
-		}
-	}
-}
-
 // dropByTokenHash releases an Approved lend session once its enrollment token
-// has been activated/spent.
+// has been superseded, revoked, or activated/spent.
 func (p *lendSessions) dropByTokenHash(tokenHash string) {
 	if tokenHash == "" {
 		return
@@ -958,23 +938,28 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		WasHandle:    wasHandle,
 		WasSignedAt:  wasSignedAt,
 	}
-	token, name, exp, err := s.makeLendToken(r, ls.model, rawName, grant, ls.expires)
-	s.forgetting.RUnlock()
-	if errors.Is(err, errLendExpired) {
-		msg := "Nobody confirmed lending in time. Nothing was changed: run lab lend again."
-		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
-			claimed = false
-		}
-		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusUnprocessableEntity,
-			Data: lendConfirmPage{Terms: terms, Refused: "That code expired before lending was confirmed. Run lab lend again."}})
-		return
-	}
-	if errors.Is(err, errAskerCut) {
-		w.Header().Set("Location", "/sign-in")
-		w.WriteHeader(http.StatusSeeOther)
-		return
-	}
+	// Serialize token replacement, exact superseded-session removal, and
+	// Approved result publication so concurrent approvals for the same account
+	// cannot leave a superseded result visible or drop the newer valid result.
+	s.lendApproveMu.Lock()
+	token, name, cancelledHash, exp, err := s.makeLendToken(r, ls.model, rawName, grant, ls.expires)
 	if err != nil {
+		s.lendApproveMu.Unlock()
+		s.forgetting.RUnlock()
+		if errors.Is(err, errLendExpired) {
+			msg := "Nobody confirmed lending in time. Nothing was changed: run lab lend again."
+			if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
+				claimed = false
+			}
+			s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusUnprocessableEntity,
+				Data: lendConfirmPage{Terms: terms, Refused: "That code expired before lending was confirmed. Run lab lend again."}})
+			return
+		}
+		if errors.Is(err, errAskerCut) {
+			w.Header().Set("Location", "/sign-in")
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
 		var no *refusal
 		if errors.As(err, &no) {
 			if s.renderConfirmForSession(w, r, ls, rawName, no.code, no.msg, true) {
@@ -985,8 +970,10 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		s.pageFailed(w, err)
 		return
 	}
+	if cancelledHash != "" {
+		s.lendSessions.dropByTokenHash(cancelledHash)
+	}
 	ls.mu.Lock()
-	ls.approvedBy = p.AccountID
 	ls.tokenHash = hashSecret(token)
 	ls.mu.Unlock()
 	st := api.LendStatus{
@@ -1000,7 +987,10 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		Verified:    s.onMTeam(p.AccountID),
 		Message:     fmt.Sprintf("Confirmed for %s as @%s.", name, p.Handle),
 	}
-	if !s.resolveSession(ls, st, true) {
+	okResolved := s.resolveSession(ls, st, true)
+	s.lendApproveMu.Unlock()
+	s.forgetting.RUnlock()
+	if !okResolved {
 		_, _ = s.store.revokeTokens(name)
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusConflict,
 			Data: lendConfirmPage{Terms: terms, Refused: "That lend session has already ended. Run lab lend again."}})

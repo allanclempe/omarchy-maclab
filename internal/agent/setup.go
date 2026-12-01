@@ -517,7 +517,7 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 			return err
 		}
 	} else {
-		_ = os.Remove(waitPIDFile)
+		clearOtherDeviceWaitPID(waitPIDFile, cfg.DeviceID)
 	}
 	if err := cfg.Save(ConfigPath); err != nil {
 		return err
