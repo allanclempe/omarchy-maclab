@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/agent"
+	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
 )
 
@@ -92,6 +94,10 @@ func main() {
 		auto := fs.Bool("autologin", false, "log the GUI user into the desktop on boot and turn idle lock off")
 		stay := fs.Bool("stay-awake", false, "turn the GUI user's idle lock and screensaver off")
 		volatile := fs.Bool("volatile-journal", false, "leave journald alone: a failed lab boot's journal is lost")
+		noQR := fs.Bool("no-qr", false, "omit the ntfy topic QR code after setup")
+		promptTTY := fs.Bool("prompt-tty", false, "open /dev/tty for prompts even when --accept-terms is given")
+		signInFile := fs.String("sign-in-file", "", "JSON file holding the Machine key's SignInProof for atomic Mac sign-in")
+		waitPID := fs.Int("wait-pid", 0, "hold off lab-agent's first check-in until this local PID exits")
 		fs.Parse(os.Args[2:])
 		if *tokenStdin {
 			if *token != "" {
@@ -102,8 +108,21 @@ func main() {
 				break
 			}
 		}
+		var signIn *api.SignInProof
+		if *signInFile != "" {
+			var b []byte
+			if b, err = os.ReadFile(*signInFile); err != nil {
+				err = fmt.Errorf("--sign-in-file: %w", err)
+				break
+			}
+			signIn = new(api.SignInProof)
+			if err = json.Unmarshal(b, signIn); err != nil {
+				err = fmt.Errorf("--sign-in-file: %w", err)
+				break
+			}
+		}
 		err = agent.Setup(ctx, agent.SetupOptions{Server: *server, Token: *token, GUIUser: *gui, Autologin: *auto, StayAwake: *stay, VolatileJournal: *volatile,
-			CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: *acceptTerms,
+			CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: *acceptTerms, PromptTTY: *promptTTY, NoQR: *noQR, SignIn: signIn, WaitPID: *waitPID,
 			Log: func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) }})
 	case "move":
 		server := fs.String("server", "", "the new Lab address")
@@ -184,11 +203,23 @@ func main() {
 		model := fs.String("model", "Simulated Mac", "device-tree model string to report")
 		caFile := fs.String("ca-file", "", "PEM file of CA certificates for labd's https certificate")
 		plain := fs.Bool("allow-plain-http", false, "allow an http:// labd on another machine")
+		signInFile := fs.String("sign-in-file", "", "JSON file holding the Machine key's SignInProof for atomic Mac sign-in")
 		fs.Parse(os.Args[2:])
 		var caPEM []byte
 		if *caFile != "" {
 			if caPEM, err = labhttp.ReadCAFile(*caFile); err != nil {
 				log.Fatal(err)
+			}
+		}
+		var signIn *api.SignInProof
+		if *signInFile != "" {
+			b, e := os.ReadFile(*signInFile)
+			if e != nil {
+				log.Fatal(e)
+			}
+			signIn = new(api.SignInProof)
+			if e := json.Unmarshal(b, signIn); e != nil {
+				log.Fatal(e)
 			}
 		}
 		dir, e := os.MkdirTemp("", "lab-agent-sim-")
@@ -205,7 +236,7 @@ func main() {
 		}
 		// A simulated Mac joins as a real one does, pre-checks and all, but
 		// has no owner to read the terms: it accepts them.
-		if e := agent.Setup(ctx, agent.SetupOptions{Server: *server, Token: *token, CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: terms.SHA256, Mac: sim,
+		if e := agent.Setup(ctx, agent.SetupOptions{Server: *server, Token: *token, CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: terms.SHA256, SignIn: signIn, Mac: sim,
 			Log: func(f string, a ...any) { log.Printf(f, a...) }}); e != nil {
 			log.Fatal(e)
 		}

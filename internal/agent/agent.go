@@ -213,7 +213,7 @@ func EnrollWith(ctx context.Context, server, token string, facts api.Facts, p la
 	}
 	var resp api.EnrollResponse
 	err = postJSON(ctx, c, strings.TrimRight(server, "/")+"/api/agent/enroll", "",
-		api.EnrollRequest{Token: token, Facts: facts, ActivationKey: act.Key, TermsSHA256: act.TermsSHA256}, &resp)
+		api.EnrollRequest{Token: token, Facts: facts, ActivationKey: act.Key, TermsSHA256: act.TermsSHA256, SignIn: act.SignIn}, &resp)
 	return &resp, err
 }
 
@@ -281,6 +281,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.log.Printf("Lab boot deadlines: %v", err)
 			}
 		})
+	}
+	if _, ok := a.sys.(*Linux); ok {
+		waitForTestPID(ctx, waitPIDFile, a.clock(), a.log.Printf)
 	}
 	for ctx.Err() == nil {
 		if a.hasLeft.Load() {

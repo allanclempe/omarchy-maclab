@@ -10,6 +10,10 @@
 # and nothing needs root. lab for Linux on arm64 carries the test suite,
 # which `lab test` unpacks for itself the first time it runs.
 #
+# On an Apple Silicon Mac under Omarchy that is not already in this lab, an
+# interactive install asks whether to lend this Mac (Test machines only), run
+# `lab test`, both, or exit. Set LAB_NO_PROMPT=1 to skip the menu.
+#
 # A lab already at ~/.local/bin/lab that is not Omarchy Mac Lab's (a build of
 # maclab's own, for another lab) is never replaced: the install stops.
 #
@@ -21,6 +25,7 @@ main() {
   set -euo pipefail
 
   local releases="${OMARCHY_LAB_RELEASES:-https://github.com/omacom/omarchy-maclab/releases/latest/download}"
+  local lab_url="${OMARCHY_LAB_URL:-https://lab.omarchy-mac.org}"
   local signer="release@omarchy-m-testing.org"
   local namespace="omarchy-m-test-release"
   # The release signing public key, the same one every file of a Lab release is checked against.
@@ -112,6 +117,87 @@ main() {
     echo "Installed lab $version."
   fi
 
+  # Remove our temp dir before handing off to an interactive command.
+  rm -rf "$OMARCHY_LAB_WORK"
+
+  # On an Apple Silicon Mac under Omarchy that is not already in this lab,
+  # offer to lend, test, or both when a terminal is attached.
+  local tty_dev="${OMARCHY_LAB_TTY:-/dev/tty}"
+  local compat_file="${OMARCHY_LAB_DT_COMPAT:-/proc/device-tree/compatible}"
+  local pacman_dir="${OMARCHY_LAB_PACMAN_DIR:-/var/lib/pacman/local}"
+  local server_file="${OMARCHY_LAB_SERVER_FILE:-/var/lib/maclab/server}"
+  local is_omarchy=0
+  if [[ "$os-$arch" == linux-arm64 && -r "$compat_file" ]]; then
+    local compat=""
+    compat="$(tr '\0' '\n' < "$compat_file" 2>/dev/null || true)"
+    if [[ $'\n'"$compat"$'\n' == *$'\n'apple,* ]]; then
+      if [[ -d "$pacman_dir" ]]; then
+        local d base pkg
+        for d in "$pacman_dir"/*; do
+          [[ -d "$d" ]] || continue
+          base="${d##*/}"
+          pkg="${base%-*-*}"
+          case "$pkg" in
+            omarchy | omarchy-mac | omarchy-dev | omarchy-mac-keyring)
+              is_omarchy=1
+              break
+              ;;
+          esac
+        done
+      fi
+      if (( ! is_omarchy )) && [[ -f /usr/share/omarchy/bin/omarchy-version || -f "$HOME/.local/share/omarchy/bin/omarchy-version" ]]; then
+        is_omarchy=1
+      fi
+    fi
+  fi
+  local in_this_lab=0
+  if [[ -r "$server_file" ]]; then
+    local current_lab=""
+    current_lab="$(tr -d '[:space:]' < "$server_file" 2>/dev/null || true)"
+    if [[ "${current_lab%/}" == "${lab_url%/}" ]]; then
+      in_this_lab=1
+    fi
+  fi
+
+  if [[ -z "${LAB_NO_PROMPT:-}" && "$is_omarchy" -eq 1 && "$in_this_lab" -eq 0 ]] && ( : < "$tty_dev" && : >> "$tty_dev" ) 2>/dev/null; then
+    local choice=""
+    while true; do
+      {
+        echo ""
+        echo "What would you like to do on this Mac?"
+        echo "  1) Lend this Mac (Test machines only) [default]"
+        echo "  2) Test this Mac (lab test)"
+        echo "  3) Lend and test this Mac (Test machines only)"
+        echo "  4) Exit"
+        printf "Choice [1]: "
+      } >> "$tty_dev"
+      if ! IFS= read -r choice < "$tty_dev"; then
+        choice="4"
+      fi
+      choice="${choice//[[:space:]]/}"
+      case "$choice" in
+        "" | 1)
+          "$bin" lend --server "$lab_url" < "$tty_dev"
+          return $?
+          ;;
+        2)
+          "$bin" test < "$tty_dev"
+          return $?
+          ;;
+        3)
+          "$bin" lend --server "$lab_url" --and-test < "$tty_dev"
+          return $?
+          ;;
+        4 | q | Q)
+          break
+          ;;
+        *)
+          echo "Choose 1, 2, 3, or 4." >> "$tty_dev"
+          ;;
+      esac
+    done
+  fi
+
   local run="lab"
   case ":$PATH:" in
     *":$bin_dir:"*) ;;
@@ -120,6 +206,7 @@ main() {
   # On an Apple Silicon Mac under Omarchy, lab carries the test suite.
   if [[ "$os-$arch" == linux-arm64 ]]; then
     echo "Test this Mac with: $run test (it needs no login)"
+    echo "Lend this Test machine with: $run lend (it needs no login)"
     if ! command -v python3 >/dev/null 2>&1; then
       echo "lab test needs python3, which isn't installed. Install it with: sudo pacman -S python"
     fi

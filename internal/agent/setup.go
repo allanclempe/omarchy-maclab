@@ -11,8 +11,10 @@ import (
 	osuser "os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
@@ -26,6 +28,7 @@ const (
 	watchdogCfg = "/etc/systemd/system.conf.d/90-maclab-watchdog.conf"
 	journalCfg  = "/etc/systemd/journald.conf.d/90-maclab.conf"
 	workDir     = "/var/lib/maclab"
+	serverFile  = "server" // non-secret Lab address marker under workDir, readable without root
 	gettyDropIn = "/etc/systemd/system/serial-getty@ttySAC0.service.d/maclab.conf"
 	sddmConf    = "/etc/sddm.conf.d/zz-maclab-autologin.conf"
 	stayAwake   = ".local/state/omarchy/indicators/stay-awake" // in the GUI user's home
@@ -72,7 +75,19 @@ type SetupOptions struct {
 	// setup shows the terms on TTY (nil: the controlling terminal) and the
 	// owner types yes, before setup changes anything.
 	AcceptTerms string
-	TTY         io.ReadWriter
+	// PromptTTY opens /dev/tty even when AcceptTerms is set (used by `lab lend`
+	// so moving from another lab can still ask once on the terminal).
+	PromptTTY bool
+	// NoQR omits the ntfy topic QR code at the end of a Volunteer setup.
+	NoQR bool
+	// SignIn is the desktop user's Machine key signature over labd's lend
+	// challenge, sent atomically on enrollment.
+	SignIn *api.SignInProof
+	// WaitPID holds off lab-agent's first check-in until the caller's process
+	// exits (used by `lab lend --and-test` so baseline reboots cannot interrupt
+	// `lab test`).
+	WaitPID int
+	TTY     io.ReadWriter
 	// Mac is the Mac to set up; nil is this one.
 	Mac SetupMac
 	Log func(format string, args ...any)
@@ -126,9 +141,10 @@ func Setup(ctx context.Context, o SetupOptions) error {
 		}
 	}
 	// The owner answers on the terminal, never on stdin, which may carry the
-	// token. Acceptance given beforehand is a run without one.
+	// token. Acceptance given beforehand is a run without one, unless
+	// PromptTTY requests /dev/tty (for asking before leaving another lab).
 	tty := newTerminal(o.TTY)
-	if o.TTY == nil && o.AcceptTerms == "" && o.Token != "" {
+	if o.TTY == nil && o.Token != "" && (o.AcceptTerms == "" || o.PromptTTY) {
 		if t := openTTY(); t != nil {
 			defer t.Close()
 			tty = newTerminal(t)
@@ -154,12 +170,14 @@ func Setup(ctx context.Context, o SetupOptions) error {
 		return err
 	}
 	if o.Token != "" && cfg.Enrollment.IsVolunteer() {
-		var code strings.Builder
-		if err := printTopicQR(&code, cfg.Enrollment.Subscribe()); err != nil {
-			return err
+		if !o.NoQR {
+			var code strings.Builder
+			if err := printTopicQR(&code, cfg.Enrollment.Subscribe()); err != nil {
+				return err
+			}
+			say("%s", code.String())
 		}
-		say("%s", code.String())
-		sayWindow(cfg, say)
+		sayWindow(work, cfg, say)
 	}
 	// Only now is the activation key no longer needed: a setup that stopped
 	// anywhere before here can run again with the same token and enroll with
@@ -360,8 +378,22 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 	if err := cfg.Save(ConfigPath); err != nil {
 		return err
 	}
+	if err := os.WriteFile(filepath.Join(l.WorkDir, serverFile), []byte(strings.TrimRight(cfg.Server, "/")+"\n"), 0o644); err != nil {
+		return err
+	}
 	if err := os.Remove(filepath.Join(l.WorkDir, leftFile)); err != nil && !os.IsNotExist(err) { // enrolling again after leaving
 		return err
+	}
+	if o.WaitPID > 0 {
+		uid := -1
+		if s := os.Getenv("SUDO_UID"); s != "" {
+			if n, err := strconv.Atoi(s); err == nil {
+				uid = n
+			}
+		}
+		if err := recordWaitPID(waitPIDFile, o.WaitPID, uid, time.Now()); err != nil {
+			return err
+		}
 	}
 
 	if err := installBinary(); err != nil {

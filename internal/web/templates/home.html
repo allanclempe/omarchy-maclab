@@ -11,9 +11,9 @@
 {{with .Data}}
 <section class="card" id="install-card">
 <h2 class="card-title">install</h2>
-<p>Run it on Omarchy on your Apple Silicon Mac. It tests the hardware, shows you the exact report, and uploads it only if you say so.</p>
+<p>Run it on Omarchy on your Apple Silicon Mac to lend a Test machine or test the hardware. Lending is for <b>Test machines only</b> — nothing on the Mac you cannot afford to lose or have read (<a href="{{href "/lend"}}">what the lab may do</a>).</p>
 {{template "copy-block" (copy "the install command" (print "curl -fsSL " .InstallURL " | bash") "install")}}
-<p class="dim">The installer downloads the latest release of <code>lab</code>, Omarchy Mac Lab's command, verifies its signature and installs it for your user. Then run {{template "copy" (copy "lab test" "lab test")}}. <a href="https://github.com/omacom/omarchy-maclab">Source, releases and the release signing key</a>.</p>
+<p class="dim">The installer downloads the latest release of <code>lab</code>, Omarchy Mac Lab's command, verifies its signature, installs it for your user, and asks whether to lend this Mac, run {{template "copy" (copy "lab test" "lab test")}}, or both. <a href="https://github.com/omacom/omarchy-maclab">Source, releases and the release signing key</a>.</p>
 </section>
 </div>
 

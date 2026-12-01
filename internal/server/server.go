@@ -228,10 +228,12 @@ type Server struct {
 	conns       maintainerConns
 	bconns      maintainerConns // named builders' open requests, by generation
 	serialMu    sync.Mutex
-	callers     *callerLog
-	signIns     signInStates
-	labSignIns  labSignIns
-	site        *web.Site
+	callers      *callerLog
+	signIns      signInStates
+	labSignIns   labSignIns
+	lendSessions lendSessions
+	lendGrants   lendGrants
+	site         *web.Site
 	// lines is the record of what the two Signal groups are told; labGroup
 	// and agents hold a function for each event (lines_lab.go, lines_agents.go).
 	lines    *groupLines
@@ -784,6 +786,10 @@ func (s *Server) routes() []route {
 		// `lab sign-in <mac>` (lab_signin.go): the person's browser signs
 		// in with GitHub at the address the first gives.
 		{"GET /sign-in/mac/{id}", anyone, s.hLabSignInBrowser},
+		// `lab lend` (lend_session.go): starts a short-lived lend session and
+		// waits for browser confirmation at /lend/confirm.
+		{"POST /api/lend/start", anyone, s.hLendStart},
+		{"GET /api/lend/sessions/{id}", anyone, s.hLendSessionWait},
 		{"POST /sign-out", anyone, s.hSignOut},
 		// Reports from omarchy-m-test, and the two links each is answered
 		// with (reports.go): the deletion link's secret is its credential.
@@ -1191,9 +1197,24 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 		s.refusedEnrollment(w, t.Name, err)
 		return
 	}
+	grant, machineID, err := s.verifyLendEnrollment(tokHash, req)
+	if err != nil {
+		s.refusedEnrollment(w, t.Name, err)
+		return
+	}
+	if grant != nil {
+		s.forgetting.RLock()
+		defer s.forgetting.RUnlock()
+		s.handleChangeMu.Lock()
+		defer s.handleChangeMu.Unlock()
+		if err := s.precheckLendSignIn(grant, machineID); err != nil {
+			s.refusedEnrollment(w, t.Name, err)
+			return
+		}
+	}
 	d := api.Device{ID: "d-" + randHex(6), Name: t.Name, Label: t.Label, Model: t.Model, VolunteeredBy: t.VolunteeredBy, LinkedLogin: t.VolunteerLogin,
 		State: api.StateNew, StateReason: "enrolled; run a baseline job", Facts: req.Facts, Enrollment: enrollment(&t.EnrollTokenRequest, api.Enrollment{}),
-		TermsSHA256: req.TermsSHA256, TermsAccepted: s.now()}
+		MachineID: machineID, TermsSHA256: req.TermsSHA256, TermsAccepted: s.now()}
 	d.Volunteer = d.IsVolunteer()
 	d.FirstBaseline = &api.FirstBaseline{}
 	if d.IsVolunteer() {
@@ -1220,7 +1241,13 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	go s.deviceLoop(v)
 	s.log.Printf("enrolled %s (%s, %s); terms %s accepted", d.Name, d.Kind, req.Facts.DTModel, short(req.TermsSHA256))
 	s.joined(v)
-	writeJSON(w, api.EnrollResponse{DeviceID: d.ID, Name: d.Name, Secret: secret, AgentEnrollment: s.agentEnrollment(d.Enrollment)})
+	resp := api.EnrollResponse{DeviceID: d.ID, Name: d.Name, Secret: secret, AgentEnrollment: s.agentEnrollment(d.Enrollment)}
+	if grant != nil {
+		if h := s.completeLendSignIn(v, grant, machineID); h != nil {
+			resp.Handle, resp.HandleState = h.Handle, h.State
+		}
+	}
+	writeJSON(w, resp)
 }
 
 // refusedEnrollment answers an enrollment the lab refuses with the reason,
@@ -1259,7 +1286,13 @@ func (s *Server) enrollAgain(w http.ResponseWriter, r *http.Request, t *api.Enro
 		return
 	}
 	s.log.Printf("enrolled %s again with its own activation, before its first check-in", t.Name)
-	writeJSON(w, api.EnrollResponse{DeviceID: d.ID, Name: d.Name, Secret: secret, AgentEnrollment: s.agentEnrollment(d.Enrollment)})
+	resp := api.EnrollResponse{DeviceID: d.ID, Name: d.Name, Secret: secret, AgentEnrollment: s.agentEnrollment(d.Enrollment)}
+	if d.DeviceKey != "" {
+		if h := s.macHandleOf(d.DeviceKey); h != nil && h.Handle != "" {
+			resp.Handle, resp.HandleState = h.Handle, h.State
+		}
+	}
+	writeJSON(w, resp)
 }
 
 // enrollment is what token t makes a Mac. A Volunteer's Mac enrolled again

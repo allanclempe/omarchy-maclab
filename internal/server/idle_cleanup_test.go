@@ -21,6 +21,7 @@ func TestAMacWaitingForTheTermsGetsNoIdleCleanUp(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.AgentBinary = bin
+		c.MachineIDKey = testMachineIDKey()
 		c.AliveWindow, c.OfflineAfter = time.Hour, time.Hour
 	})
 	l.signedIn(maintainerID).did("/people/mark", "handle", "grace", "as", "invite")
@@ -74,6 +75,7 @@ func TestAnIdleCleanUpQueuedBeforeATermsHoldIsNotDelivered(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.AgentBinary = bin
+		c.MachineIDKey = testMachineIDKey()
 		c.AliveWindow, c.OfflineAfter = time.Hour, time.Hour
 	})
 	l.signedIn(maintainerID).did("/people/mark", "handle", "grace", "as", "invite")

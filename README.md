@@ -1693,28 +1693,33 @@ simulated Mac (`internal/agent/sim.go`):
 
 ## Volunteer a Mac
 
-Lending starts on the site. `./volunteer` is retired, and nothing looks for
-the lab: every line a person is told to run names the Lab address and nothing
-else.
+Lending starts on the Mac with the single install command from the home page or
+"Lend a Mac" (`/lend`): `curl -fsSL https://lab.omarchy-mac.org/install/lab | bash`.
+`./volunteer` is retired, and nothing looks for the lab: every line a person is
+told to run names the Lab address and nothing else.
 
-1. Sign in with GitHub and open "Lend a Mac". The page opens with the Test
-   machine rule, then what the lab may and may not do, then the terms.
-2. Leave to lend is needed once per person. The M team and Maintainers have
+1. Run `curl -fsSL https://lab.omarchy-mac.org/install/lab | bash` on the Apple
+   Silicon Test machine under Omarchy and choose **Lend this Mac** (default),
+   **Lend and test this Mac**, or run `lab lend` later.
+2. `lab lend` runs unprivileged pre-checks first, prints `/lend/confirm`, an
+   8-character code and a QR code, and waits. Open `/lend/confirm` in any
+   browser and sign in with GitHub (no GitHub token or Lab token touches the Mac).
+3. Leave to lend is needed once per person. The M team and Maintainers have
    it; a person a Maintainer gave an Invite has it from their first sign-in;
-   anyone else sends a Request to lend from the page and a Maintainer answers
-   it on People. The page shows waiting, approved or declined; the lab sends
-   nothing.
-3. Name the Mac on the page and copy the Join command: one line, good for one
-   Mac, once, for 1 hour. A person holds one unused Join command; a new one
-   cancels the old. Run the line on the Mac, as yourself.
+   anyone else gets the Request to lend form inline on `/lend/confirm` (or on
+   `/lend`) and a Maintainer answers it on People.
+4. Confirm the detected model, Mac name and terms on `/lend/confirm`. The
+   waiting terminal downloads `lab-agent`, checks its signature, runs
+   `sudo lab-agent setup`, and completes Mac sign-in atomically. The Mac arrives
+   at Qualification with publishing off and its Availability window open
+   (`always`); you can narrow the window on My Macs.
 
-A person lends up to 5 Macs, an unused Join command counting as one and Macs
-that left not counting. A Maintainer raises one person's cap on People;
-Maintainers have none. A Mac's name is lowercase letters, digits and dashes,
-up to 31, unique in the lab, and is never changed.
+A person lends up to 5 Macs, Macs that left not counting. A Maintainer raises
+one person's cap on People; Maintainers have none. A Mac's name is lowercase
+letters, digits and dashes, up to 31, unique in the lab, and is never changed.
 
-Nobody enrolls a Mac in another person's name. `lab enroll <name>` makes the
-same kind of Join command for a Lab-owned Mac only.
+Nobody enrolls a Mac in another person's name. `lab enroll <name>` makes a Join
+command for a Lab-owned Mac only.
 
 An unused Join command stops with the access of whoever made it: "End all
 access" and a Block cancel every one the person made, and the loss of the

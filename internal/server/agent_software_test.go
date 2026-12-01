@@ -1109,6 +1109,106 @@ func TestInstallLabInstallsChecksUpdatesAndStopsAtALabThatIsNotOurs(t *testing.T
 	}
 }
 
+func TestInstallLabPostInstallMenu(t *testing.T) {
+	for _, tool := range []string{"bash", "curl", "ssh-keygen"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("no " + tool)
+		}
+	}
+	k := sshsigtest.NewKey(t)
+	l := newReportsLab(t, func(c *Config) { c.ReleaseKey = k.Public })
+	w := l.do("GET", "/install/lab", "")
+	if w.Code != 200 {
+		t.Fatalf("/install/lab: %d", w.Code)
+	}
+	script := filepath.Join(t.TempDir(), "install-lab")
+	os.WriteFile(script, w.Body.Bytes(), 0o644)
+
+	// Fake uname so the linux-arm64 Omarchy menu path runs on macOS and Linux alike.
+	shimDir := t.TempDir()
+	unameShim := "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo aarch64 ;; *) /usr/bin/uname \"$@\" ;; esac\n"
+	os.WriteFile(filepath.Join(shimDir, "uname"), []byte(unameShim), 0o755)
+
+	// Signed fake lab-linux-arm64 that records every non-version invocation.
+	invLog := filepath.Join(t.TempDir(), "invoked.log")
+	relDir := t.TempDir()
+	fakeLab := []byte("#!/bin/sh\nif [ \"$1\" = version ]; then echo 'lab v0.2.0'; echo 'Not logged in to Omarchy Mac Lab.'; exit 0; fi\nprintf '%s\\n' \"$*\" >> '" + invLog + "'\n")
+	os.WriteFile(filepath.Join(relDir, "lab-linux-arm64"), fakeLab, 0o644)
+	os.WriteFile(filepath.Join(relDir, "lab-linux-arm64.sig"), k.Sign(agent.ReleaseNamespace, fakeLab), 0o644)
+
+	compatFile := filepath.Join(t.TempDir(), "compatible")
+	os.WriteFile(compatFile, []byte("apple,j314s\x00apple,t6000\x00"), 0o644)
+	pacmanDir := filepath.Join(t.TempDir(), "pacman")
+	os.MkdirAll(filepath.Join(pacmanDir, "omarchy-mac-1.0-1"), 0o755)
+
+	runCase := func(name, choice, serverMarker, noPrompt string, extraEnv ...string) (invoked string, ttyOut string, stdout string) {
+		t.Helper()
+		os.Remove(invLog)
+		ttyFile := filepath.Join(t.TempDir(), "tty")
+		os.WriteFile(ttyFile, []byte(choice), 0o600)
+		serverFile := filepath.Join(t.TempDir(), "server")
+		if serverMarker != "" {
+			os.WriteFile(serverFile, []byte(serverMarker+"\n"), 0o644)
+		}
+		home := t.TempDir()
+		cmd := exec.Command("bash", script)
+		env := []string{
+			"PATH=" + shimDir + ":" + os.Getenv("PATH"),
+			"HOME=" + home,
+			"TMPDIR=" + t.TempDir(),
+			"OMARCHY_LAB_RELEASES=file://" + relDir,
+			"OMARCHY_LAB_TTY=" + ttyFile,
+			"OMARCHY_LAB_DT_COMPAT=" + compatFile,
+			"OMARCHY_LAB_PACMAN_DIR=" + pacmanDir,
+			"OMARCHY_LAB_SERVER_FILE=" + serverFile,
+		}
+		if noPrompt != "" {
+			env = append(env, "LAB_NO_PROMPT="+noPrompt)
+		}
+		env = append(env, extraEnv...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: install-lab failed: %v\n%s", name, err, out)
+		}
+		b, _ := os.ReadFile(invLog)
+		tb, _ := os.ReadFile(ttyFile)
+		return strings.TrimSpace(string(b)), string(tb), string(out)
+	}
+
+	// Default (blank Enter) and 1 both run `lab lend`.
+	if got, tty, _ := runCase("default-enter", "\n", "", ""); got != "lend --server https://lab.omarchy-mac.org" || !strings.Contains(tty, "Lend this Mac") {
+		t.Errorf("default Enter: got %q (tty=%q)", got, tty)
+	}
+	if got, _, _ := runCase("choice-1", "1\n", "", ""); got != "lend --server https://lab.omarchy-mac.org" {
+		t.Errorf("choice 1: got %q", got)
+	}
+	// Choice 2 runs `lab test`.
+	if got, _, _ := runCase("choice-2", "2\n", "", ""); got != "test" {
+		t.Errorf("choice 2: got %q", got)
+	}
+	// Choice 3 runs `lab lend --and-test`.
+	if got, _, _ := runCase("choice-3", "3\n", "", ""); got != "lend --server https://lab.omarchy-mac.org --and-test" {
+		t.Errorf("choice 3: got %q", got)
+	}
+	// Choice 4 exits without launching lend or test.
+	if got, _, out := runCase("choice-4", "4\n", "", ""); got != "" || !strings.Contains(out, "Test this Mac with:") {
+		t.Errorf("choice 4: got %q out=%q", got, out)
+	}
+	// Already enrolled in this lab skips the menu silently.
+	if got, tty, _ := runCase("already-this-lab", "1\n", "https://lab.omarchy-mac.org", ""); got != "" || strings.Contains(tty, "What would you like") {
+		t.Errorf("already in this lab should skip menu: got %q tty=%q", got, tty)
+	}
+	// Enrolled in another lab still shows the menu.
+	if got, _, _ := runCase("other-lab", "1\n", "https://other.example", ""); got != "lend --server https://lab.omarchy-mac.org" {
+		t.Errorf("other lab should still offer menu: got %q", got)
+	}
+	// LAB_NO_PROMPT=1 skips the menu.
+	if got, tty, _ := runCase("no-prompt", "1\n", "", "1"); got != "" || strings.Contains(tty, "What would you like") {
+		t.Errorf("LAB_NO_PROMPT=1 should skip menu: got %q tty=%q", got, tty)
+	}
+}
+
 // Decision S4, for both install lines: in Preview each serves the Release
 // candidate the mini runs; off, the latest Lab release. Each pins the release
 // key its labd was built with, is public for five minutes and the same for

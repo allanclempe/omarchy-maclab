@@ -46,7 +46,7 @@ type lendModel struct {
 	Portable bool
 }
 
-var lendModelList = sync.OnceValue(func() []lendModel {
+var lendBoardAll = sync.OnceValue(func() map[string]lendModel {
 	var c struct {
 		Boards map[string]struct {
 			Name     string `json:"name"`
@@ -58,9 +58,20 @@ var lendModelList = sync.OnceValue(func() []lendModel {
 	if err := json.Unmarshal(catalogue.JSON, &c); err != nil {
 		panic("the catalogue's boards: " + err.Error())
 	}
-	all := make([]lendModel, 0, len(c.Boards))
+	out := make(map[string]lendModel, len(c.Boards))
 	for id, b := range c.Boards {
-		all = append(all, lendModel{ID: id, Name: b.Name, Portable: b.Hardware.Battery})
+		out[strings.ToLower(id)] = lendModel{ID: id, Name: b.Name, Portable: b.Hardware.Battery}
+	}
+	return out
+})
+
+func lendBoardMap() map[string]lendModel { return lendBoardAll() }
+
+var lendModelList = sync.OnceValue(func() []lendModel {
+	boards := lendBoardAll()
+	all := make([]lendModel, 0, len(boards))
+	for _, b := range boards {
+		all = append(all, b)
 	}
 	sort.Slice(all, func(i, k int) bool {
 		if all[i].Name != all[k].Name {
@@ -82,10 +93,12 @@ var lendModelList = sync.OnceValue(func() []lendModel {
 func lendModels() []lendModel { return lendModelList() }
 
 func lendModelByID(id string) (lendModel, bool) {
-	for _, m := range lendModels() {
-		if m.ID == id {
-			return m, true
-		}
+	if m, ok := lendBoardAll()[strings.ToLower(id)]; ok {
+		return m, true
+	}
+	if isFallbackBoardModel(id) {
+		raw := strings.TrimPrefix(id, "apple-")
+		return lendModel{ID: id, Name: "Apple Silicon Mac (apple," + raw + ")"}, true
 	}
 	return lendModel{}, false
 }
@@ -334,27 +347,6 @@ func (st *store) addJoinCommandAsked(hash string, req api.EnrollTokenRequest, ma
 	return cancelled, tx.Commit()
 }
 
-// cancelJoinCommand drops the person's unused Join command and returns it,
-// nil when they had none.
-func (st *store) cancelJoinCommand(accountID int64, now time.Time) (*joinCommand, error) {
-	tx, err := st.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	c, err := scanJoinCommand(tx.QueryRow(unusedOf, accountID, now.Unix()).Scan)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(dropUnusedOf, accountID); err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(dropOrphans); err != nil {
-		return nil, err
-	}
-	return c, tx.Commit()
-}
-
 // cancelJoinCommandsMadeBy drops the unused Join commands the account made,
 // for Lab-owned Macs only when labOwned is set, and returns those that had
 // not run out.
@@ -599,11 +591,14 @@ func macName(raw string) (string, error) {
 	return name, nil
 }
 
-// suggestedName is the name the lab suggests for a Mac of this model: the
-// model alone, numbered on a clash with a Mac or with an unused Join
-// command.
-func (s *Server) suggestedName(model lendModel) string {
+// suggestedNameFor is the name the lab suggests for a Mac of this model: for
+// an uncatalogued Apple board fallback, the board id itself; otherwise the
+// model name, numbered on a clash.
+func (s *Server) suggestedNameFor(model lendModel) string {
 	base := strings.Trim(reNameRun.ReplaceAllString(strings.ReplaceAll(strings.ToLower(model.Name), "-inch", ""), "-"), "-")
+	if isFallbackBoardModel(model.ID) {
+		base = model.ID
+	}
 	if base == "" {
 		base = "mac"
 	}
@@ -630,62 +625,50 @@ func (s *Server) nameFree(name string) bool {
 	return err == nil && n == 0
 }
 
-// madeJoinCommand is a Join command just made: the one time its line is
-// shown.
-type madeJoinCommand struct {
-	Name    string
-	Line    string
-	Expires time.Time
-}
-
-// makeJoinCommand makes the Join command of the person signed in on r for a
-// Mac of their own, in place of any unused one they had.
-func (s *Server) makeJoinCommand(r *http.Request, modelID, rawName string) (*madeJoinCommand, error) {
+// makeLendToken mints the short-lived one-time enrollment token for a
+// browser-confirmed `lab lend` session, in place of any unused one the person
+// had.
+func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string) (token, name string, exp time.Time, err error) {
 	p := PersonOf(r)
 	if !p.MayLend() {
-		return nil, refuse(http.StatusForbidden, "You need leave to lend first: send a Request to lend.")
-	}
-	model, ok := lendModelByID(modelID)
-	if !ok {
-		return nil, refuse(http.StatusUnprocessableEntity, "Choose the Mac's model from the list.")
+		return "", "", time.Time{}, refuse(http.StatusForbidden, "You need leave to lend first: send a Request to lend.")
 	}
 	s.expireJoinCommands()
-	name := strings.TrimSpace(rawName)
+	name = strings.TrimSpace(rawName)
 	if name == "" {
-		if name = s.suggestedName(model); name == "" {
-			return nil, refuse(http.StatusConflict, "Every name the lab would suggest is taken: type one.")
+		if name = s.suggestedNameFor(model); name == "" {
+			return "", "", time.Time{}, refuse(http.StatusConflict, "Every name the lab would suggest is taken: type one.")
 		}
 	} else {
-		var err error
 		if name, err = macName(name); err != nil {
-			return nil, err
+			return "", "", time.Time{}, err
 		}
 	}
 	l, err := s.lendsOf(*p)
 	if err != nil {
-		return nil, err
+		return "", "", time.Time{}, err
 	}
 	if l.Cap != 0 && len(l.Macs) >= l.Cap {
-		return nil, refuse(http.StatusConflict, "You lend %d Macs, which is your cap. One has to Leave first, or a Maintainer raises your cap.", len(l.Macs))
+		return "", "", time.Time{}, refuse(http.StatusConflict, "You lend %d Macs, which is your cap. One has to Leave first, or a Maintainer raises your cap.", len(l.Macs))
 	}
 	if s.dev(name) != nil {
-		return nil, refuse(http.StatusConflict, "A Mac called %s is in the lab already: names are unique.", name)
+		return "", "", time.Time{}, refuse(http.StatusConflict, "A Mac called %s is in the lab already: names are unique.", name)
+	}
+	if s.joinScript(r) == nil {
+		return "", "", time.Time{}, refuse(http.StatusServiceUnavailable, "This lab has no lab-agent to hand out yet.")
 	}
 	req := api.EnrollTokenRequest{Name: name, Label: model.Name, Model: api.ModelDesktop, Volunteer: true, VolunteerID: p.AccountID}
 	if model.Portable {
 		req.Model = api.ModelLaptop
 	}
-	token := "enr_" + randHex(16)
-	line := s.joinCommand(r, token)
-	if line == "" {
-		return nil, refuse(http.StatusServiceUnavailable, "This lab has no lab-agent to hand out yet, so it makes no Join command.")
-	}
+	token = "enr_" + randHex(16)
 	now := s.now()
-	cancelled, err := s.store.addJoinCommandAsked(hashSecret(token), req, p.AccountID, askerOf(r), now, now.Add(joinCommandTTL))
+	exp = now.Add(lendTokenTTL)
+	cancelled, err := s.store.addJoinCommandAsked(hashSecret(token), req, p.AccountID, askerOf(r), now, exp)
 	if errors.Is(err, errNameHeld) {
-		return nil, refuse(http.StatusConflict, "A Join command for a Mac called %s is waiting already: names are unique.", name)
+		return "", "", time.Time{}, refuse(http.StatusConflict, "A Join command for a Mac called %s is waiting already: names are unique.", name)
 	} else if err != nil {
-		return nil, err
+		return "", "", time.Time{}, err
 	}
 	if cancelled != nil {
 		s.saidOfJoinCommand(r, "cancelled the Join command for "+cancelled.Name)
@@ -693,7 +676,7 @@ func (s *Server) makeJoinCommand(r *http.Request, modelID, rawName string) (*mad
 	}
 	s.saidOfJoinCommand(r, "made a Join command for "+name)
 	s.labGroup.JoinCommandMade(name, "")
-	return &madeJoinCommand{Name: name, Line: line, Expires: now.Add(joinCommandTTL)}, nil
+	return token, name, exp, nil
 }
 
 // saidOfJoinCommand writes a Join command's line of the People record for
@@ -706,21 +689,6 @@ func (s *Server) saidOfJoinCommand(r *http.Request, what string) {
 	if err := s.store.addRecord(recordLine{At: s.now(), ActorID: p.AccountID, Actor: p.Handle, What: what}); err != nil {
 		s.log.Printf("the People record: %v", err)
 	}
-}
-
-// cancelOwnJoinCommand cancels the unused Join command of the person signed
-// in on r.
-func (s *Server) cancelOwnJoinCommand(r *http.Request) error {
-	c, err := s.store.cancelJoinCommand(PersonOf(r).AccountID, s.now())
-	if err != nil {
-		return err
-	}
-	if c == nil {
-		return refuse(http.StatusConflict, "You have no unused Join command.")
-	}
-	s.saidOfJoinCommand(r, "cancelled the Join command for "+c.Name)
-	s.labGroup.JoinCommandCancelled(c.Name, "")
-	return nil
 }
 
 // endJoinCommandsOf cancels the unused Join commands p made, so that a line

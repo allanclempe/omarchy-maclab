@@ -529,6 +529,17 @@ func (m *MacSignIns) SignInFromLab(deviceKey, machineID string, accountID int64,
 // `lab sign-in`: labd's challenge, and nothing else.
 const NamespaceLabSignIn = api.SignInNamespace
 
+// MachineIDOf validates publicKey ("ssh-ed25519 <base64>") and returns its
+// machine id under the lab's rules.
+func (m *MacSignIns) MachineIDOf(publicKey string) (string, error) {
+	if fields := strings.Fields(publicKey); len(fields) == 2 {
+		publicKey = fields[0] + " " + fields[1]
+	} else {
+		return "", errors.New("that is not a Machine public key")
+	}
+	return m.rules.MachineIDOf(publicKey)
+}
+
 // SignedChallenge checks that signature, armored, is publicKey's over
 // labd's challenge under NamespaceLabSignIn, and gives the key's machine id.
 func (m *MacSignIns) SignedChallenge(publicKey, challenge, signature string) (machineID string, err error) {
