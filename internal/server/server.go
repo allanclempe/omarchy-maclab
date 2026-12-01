@@ -270,6 +270,11 @@ type Server struct {
 	// cleanup) per Mac name so a replacement Mac cannot publish under a name
 	// while the previous Mac's screenshots, logs, or runner are still on disk.
 	nameLocks map[string]*nameLockEntry
+	// stuckAudit records any Mac name whose bare Audit log failed to rename
+	// during live retirement (name -> retired enrollment ID), under mu. New
+	// enrollment under that name retries the rename and refuses if it still
+	// fails, keeping the previous Mac's Audit log isolated.
+	stuckAudit map[string]string
 	// lendApproveMu orders Volunteer lend token replacement, superseded
 	// Approved session removal, and session result publication so overlapping
 	// approvals for the same account never drop the newer result.
@@ -392,6 +397,26 @@ func (s *Server) renameRetiredAudit(name, id string) error {
 	if err := os.Rename(a, renamed); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	return nil
+}
+
+// clearStuckAudit retries archiving any bare Audit log that failed to rename
+// during an earlier live retirement of name. Caller holds lockName(name).
+func (s *Server) clearStuckAudit(name string) error {
+	s.mu.Lock()
+	id := s.stuckAudit[name]
+	s.mu.Unlock()
+	if id == "" {
+		return nil
+	}
+	if err := s.renameRetiredAudit(name, id); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.stuckAudit[name] == id {
+		delete(s.stuckAudit, name)
+	}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -1380,6 +1405,10 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	unlockName := s.lockName(t.Name)
 	defer unlockName()
+	if err := s.clearStuckAudit(t.Name); err != nil {
+		s.refusedEnrollment(w, t.Name, refuse(http.StatusServiceUnavailable, "The previous Mac named %s could not finish archiving its Audit log yet (%v). Choose another name or try again later.", t.Name, err))
+		return
+	}
 	var deviceKey string
 	if grant != nil {
 		if err := s.precheckLendSignIn(grant, machineID); err != nil {

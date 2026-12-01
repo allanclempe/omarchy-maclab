@@ -719,8 +719,16 @@ func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T)
 	if err != nil {
 		t.Fatalf("restart New(): %v", err)
 	}
-	if s2.dev("edith-overdue") == nil {
+	v2 := s2.dev("edith-overdue")
+	if v2 == nil {
 		t.Fatalf("enrolled Mac edith-overdue missing after restart")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for v2.snapshot().State != api.StateNeedsHands && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := v2.snapshot().State; got != api.StateNeedsHands {
+		t.Fatalf("edith-overdue state after overdue macOS timer = %q, want %q", got, api.StateNeedsHands)
 	}
 	if _, err := os.Stat(auditBare); !os.IsNotExist(err) {
 		t.Fatalf("bare audit log %s was not renamed on startup recovery", auditBare)

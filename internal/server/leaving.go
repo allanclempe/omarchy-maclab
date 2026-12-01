@@ -184,12 +184,19 @@ func (s *Server) retireAudit(v *dev, name, id string) {
 	defer v.auditMu.Unlock()
 	a := s.auditPath(name)
 	renamed := strings.TrimSuffix(a, ".jsonl") + "." + id + ".jsonl"
-	if err := os.Rename(a, renamed); err != nil && !os.IsNotExist(err) {
-		s.log.Printf("forget %s: audit log: %v", name, err)
+	renameErr := os.Rename(a, renamed)
+	if renameErr != nil && !os.IsNotExist(renameErr) {
+		s.log.Printf("forget %s: audit log: %v", name, renameErr)
 	}
 	s.mu.Lock()
 	if s.devs[name] == v {
 		delete(s.devs, name)
+	}
+	if renameErr != nil && !os.IsNotExist(renameErr) {
+		if s.stuckAudit == nil {
+			s.stuckAudit = map[string]string{}
+		}
+		s.stuckAudit[name] = id
 	}
 	if s.retiredAudit == nil {
 		s.retiredAudit = map[*dev]string{}
