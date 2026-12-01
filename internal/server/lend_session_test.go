@@ -695,12 +695,17 @@ func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T)
 	if err := l.s.store.retire(&d, leftByVolunteer, l.clock.Now(), nil); err != nil {
 		t.Fatalf("store.retire: %v", err)
 	}
-	// Persist a macOS run with a deadline so s.macOS() arms a timer inside
-	// macosOnce.Do on startup (verifying zero sync.Once re-entrancy deadlock).
-	dl := l.clock.Now().Add(time.Hour)
+	// Keep a second enrolled Mac with an OVERDUE persisted macOS run deadline
+	// so startup arms an immediately-firing timer AFTER s.devs is populated
+	// (testing both zero sync.Once deadlock and zero s.devs map race under -race).
+	vEnrolled, _ := l.signedIn(edithID).lent("edith-overdue")
+	if vEnrolled == nil {
+		t.Fatal("failed to lend edith-overdue")
+	}
+	overdue := l.clock.Now().Add(-time.Minute)
 	m := l.s.macOS()
 	m.mu.Lock()
-	m.st.Runs["other-mac"] = &api.MacOSRun{ID: "r-1", Mac: "other-mac", State: api.MacOSStarted, Deadline: &dl}
+	m.st.Runs["edith-overdue"] = &api.MacOSRun{ID: "r-1", Mac: "edith-overdue", State: api.MacOSStarted, Deadline: &overdue}
 	if err := m.saveLocked(); err != nil {
 		m.mu.Unlock()
 		t.Fatalf("save macos runs: %v", err)
@@ -708,12 +713,15 @@ func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T)
 	m.mu.Unlock()
 
 	// Fresh Server on the same DataDir must start cleanly without deadlocking
-	// AND rename the orphaned bare audit log away from the reusable name.
+	// or racing s.devs, rename the orphaned bare audit log, and transition the
+	// overdue macOS run's Mac cleanly.
 	s2, err := New(t.Context(), Config{DataDir: l.s.cfg.DataDir, Clock: l.clock, MachineIDKey: testMachineIDKey()}, l.s.log)
 	if err != nil {
 		t.Fatalf("restart New(): %v", err)
 	}
-	_ = s2
+	if s2.dev("edith-overdue") == nil {
+		t.Fatalf("enrolled Mac edith-overdue missing after restart")
+	}
 	if _, err := os.Stat(auditBare); !os.IsNotExist(err) {
 		t.Fatalf("bare audit log %s was not renamed on startup recovery", auditBare)
 	}

@@ -370,9 +370,8 @@ func (s *Server) reconcileBlockedDevices() error {
 			return fmt.Errorf("reconciling blocked Mac %s: %w", d.Name, err)
 		}
 		s.handleRetired(&d)
-		s.renameRetiredAudit(d.Name, d.ID)
-		if _, err := s.macOS().revoke(d.Name); err != nil {
-			s.log.Printf("reconcile blocked %s: macOS runner: %v", d.Name, err)
+		if err := s.renameRetiredAudit(d.Name, d.ID); err != nil {
+			return fmt.Errorf("reconciling blocked Mac %s audit log: %w", d.Name, err)
 		}
 		s.dropNamedState(d.Name)
 		s.log.Printf("startup: retired %s belonging to Blocked account %d", d.Name, d.VolunteerID)
@@ -382,26 +381,29 @@ func (s *Server) reconcileBlockedDevices() error {
 
 // renameRetiredAudit replays the Audit log rename for a retired Mac during
 // startup recovery so a crash between retire() and retireAudit() never leaves
-// an old Mac's Audit log readable under a reused name.
-func (s *Server) renameRetiredAudit(name, id string) {
+// an old Mac's Audit log readable under a reused name. Fails closed on any
+// error other than ErrNotExist.
+func (s *Server) renameRetiredAudit(name, id string) error {
 	if name == "" || id == "" {
-		return
+		return nil
 	}
 	a := s.auditPath(name)
 	renamed := strings.TrimSuffix(a, ".jsonl") + "." + id + ".jsonl"
 	if err := os.Rename(a, renamed); err != nil && !os.IsNotExist(err) {
-		s.log.Printf("startup retired cleanup %s: audit log: %v", name, err)
+		return err
 	}
+	return nil
 }
 
-// reconcileRetiredNamedState purges any name-keyed state (Audit log under the
-// bare name, screenshots, serial log, baselines, macOS runner) left behind on
-// disk for Retired Macs whose names are not currently enrolled, covering a
-// crash between retire() and afterRetiring().
-func (s *Server) reconcileRetiredNamedState() error {
+// reconcileRetiredNamedState purges any name-keyed files (Audit log under the
+// bare name, screenshots, serial log, baselines) left behind on disk for
+// Retired Macs whose names are not currently enrolled, covering a crash
+// between retire() and afterRetiring(). Does not touch s.macOS() so restored
+// macOS timers never fire before s.devs is populated.
+func (s *Server) reconcileRetiredNamedState() ([]string, error) {
 	rows, err := s.store.devices()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	active := make(map[string]bool, len(rows))
 	for _, row := range rows {
@@ -409,21 +411,22 @@ func (s *Server) reconcileRetiredNamedState() error {
 	}
 	retired, err := s.store.retiredMacs(10000)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	seen := map[string]bool{}
+	var retiredNames []string
 	for _, m := range retired {
 		if active[m.Name] || seen[m.Name] {
 			continue
 		}
 		seen[m.Name] = true
-		s.renameRetiredAudit(m.Name, m.ID)
-		if _, err := s.macOS().revoke(m.Name); err != nil {
-			s.log.Printf("startup retired cleanup %s: macOS runner: %v", m.Name, err)
+		if err := s.renameRetiredAudit(m.Name, m.ID); err != nil {
+			return nil, fmt.Errorf("startup retired cleanup %s: audit log: %w", m.Name, err)
 		}
 		s.dropNamedState(m.Name)
+		retiredNames = append(retiredNames, m.Name)
 	}
-	return nil
+	return retiredNames, nil
 }
 
 // clock is where labd reads time: Config.Clock, or the wall clock when unset.
@@ -611,7 +614,8 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 	if err := s.reconcileBlockedDevices(); err != nil {
 		return nil, err
 	}
-	if err := s.reconcileRetiredNamedState(); err != nil {
+	retiredNames, err := s.reconcileRetiredNamedState()
+	if err != nil {
 		return nil, err
 	}
 	rows, err := st.devices()
@@ -662,6 +666,14 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 			wasUp = append(wasUp, v)
 		}
 		go s.deviceLoop(v)
+	}
+	// Revoke any macOS runners left by retired Macs AFTER s.devs is populated
+	// so restoring persisted macOS run timers (including overdue ones) never
+	// races fleet loading.
+	for _, name := range retiredNames {
+		if _, err := s.macOS().revoke(name); err != nil {
+			s.log.Printf("startup retired cleanup %s: macOS runner: %v", name, err)
+		}
 	}
 	s.seedMacHandles()
 	s.adoptReleases()

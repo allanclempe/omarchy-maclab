@@ -322,7 +322,7 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		fmt.Fprintf(env.errw, "This Mac cannot be lent to the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.\n", strings.Join(pre.Stops, "\n  - "))
 		if *andTest {
 			if alreadyInLab {
-				fmt.Fprintln(env.errw, "Run `lab test` separately once this Mac's baseline finishes or after pausing it (`sudo lab-agent pause`).")
+				fmt.Fprintln(env.errw, "Run `lab test` separately once this Mac's baseline finishes or after pausing it (`sudo lab-agent pause --until YYYY-MM-DD`).")
 				return errors.New("pre-check failed")
 			}
 			fmt.Fprintln(env.out, "\nContinuing to lab test...")
