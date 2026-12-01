@@ -271,10 +271,10 @@ type Server struct {
 	// while the previous Mac's screenshots, logs, or runner are still on disk.
 	nameLocks map[string]*nameLockEntry
 	// stuckAudit records any Mac name whose bare Audit log failed to rename
-	// during live retirement (name -> retired enrollment ID), under mu. New
-	// enrollment under that name retries the rename and refuses if it still
-	// fails, keeping the previous Mac's Audit log isolated.
-	stuckAudit map[string]string
+	// during live retirement, under mu. While stuck, late audit writes for that
+	// retired *dev stay on the bare path until clearStuckAudit moves the file
+	// and switches retiredAudit[v] under auditWrite.RLock + v.auditMu.
+	stuckAudit map[string]stuckAuditEntry
 	// lendApproveMu orders Volunteer lend token replacement, superseded
 	// Approved session removal, and session result publication so overlapping
 	// approvals for the same account never drop the newer result.
@@ -303,6 +303,11 @@ type Server struct {
 type nameLockEntry struct {
 	mu   sync.Mutex
 	refs int
+}
+
+type stuckAuditEntry struct {
+	v  *dev
+	id string
 }
 
 // lockName serializes retirement (including named-state cleanup) and new
@@ -401,19 +406,32 @@ func (s *Server) renameRetiredAudit(name, id string) error {
 }
 
 // clearStuckAudit retries archiving any bare Audit log that failed to rename
-// during an earlier live retirement of name. Caller holds lockName(name).
+// during an earlier live retirement of name, switching the retired *dev's
+// audit target under auditWrite.RLock and v.auditMu so late audit entries are
+// never lost. Caller holds lockName(name).
 func (s *Server) clearStuckAudit(name string) error {
 	s.mu.Lock()
-	id := s.stuckAudit[name]
+	ent, ok := s.stuckAudit[name]
 	s.mu.Unlock()
-	if id == "" {
+	if !ok || ent.id == "" {
 		return nil
 	}
-	if err := s.renameRetiredAudit(name, id); err != nil {
+	s.auditWrite.RLock()
+	defer s.auditWrite.RUnlock()
+	if ent.v != nil {
+		ent.v.auditMu.Lock()
+		defer ent.v.auditMu.Unlock()
+	}
+	a := s.auditPath(name)
+	renamed := strings.TrimSuffix(a, ".jsonl") + "." + ent.id + ".jsonl"
+	if err := os.Rename(a, renamed); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	s.mu.Lock()
-	if s.stuckAudit[name] == id {
+	if ent.v != nil && s.retiredAudit != nil {
+		s.retiredAudit[ent.v] = renamed
+	}
+	if s.stuckAudit[name] == ent {
 		delete(s.stuckAudit, name)
 	}
 	s.mu.Unlock()

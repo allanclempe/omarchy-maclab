@@ -192,16 +192,18 @@ func (s *Server) retireAudit(v *dev, name, id string) {
 	if s.devs[name] == v {
 		delete(s.devs, name)
 	}
+	target := renamed
 	if renameErr != nil && !os.IsNotExist(renameErr) {
 		if s.stuckAudit == nil {
-			s.stuckAudit = map[string]string{}
+			s.stuckAudit = map[string]stuckAuditEntry{}
 		}
-		s.stuckAudit[name] = id
+		s.stuckAudit[name] = stuckAuditEntry{v: v, id: id}
+		target = a
 	}
 	if s.retiredAudit == nil {
 		s.retiredAudit = map[*dev]string{}
 	}
-	s.retiredAudit[v] = renamed
+	s.retiredAudit[v] = target
 	s.mu.Unlock()
 }
 
