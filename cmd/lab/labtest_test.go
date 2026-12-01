@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -38,7 +40,8 @@ func TestLabTestRunsTheEngineItCarries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prog := filepath.Join(home, ".local/share/lab/engine/omarchy-m-test/bin/omarchy-m-test")
+	h := sha256.Sum256(engine)
+	prog := filepath.Join(home, ".local/share/lab/engine", hex.EncodeToString(h[:])[:16], "omarchy-m-test/bin/omarchy-m-test")
 	if want := append([]string{"/usr/bin/python3", prog}, args...); !slices.Equal(argv, want) {
 		t.Fatalf("argv %v", argv)
 	}

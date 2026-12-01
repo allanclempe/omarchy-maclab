@@ -683,6 +683,21 @@ func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T)
 		t.Fatal("failed to lend edith-audit")
 	}
 	d := v.snapshot()
+	// Keep a second enrolled Mac with an OVERDUE persisted macOS run deadline
+	// so startup arms an immediately-firing timer AFTER s.devs is populated
+	// (testing both zero sync.Once deadlock and zero s.devs map race under -race).
+	vEnrolled, _ := l.signedIn(edithID).lent("edith-overdue")
+	if vEnrolled == nil {
+		t.Fatal("failed to lend edith-overdue")
+	}
+	// Stop the old server's device loops before simulating a crash so the old
+	// server cannot re-save retired rows back into labd.db concurrently with s2.
+	for _, old := range []*dev{v, vEnrolled} {
+		old.mu.Lock()
+		old.forgotten = true
+		close(old.stop)
+		old.mu.Unlock()
+	}
 	// Plant an audit log under the bare name and simulate a crash immediately
 	// after store.retire (before retireAudit renamed it).
 	auditBare := l.s.auditPath(d.Name)
@@ -694,13 +709,6 @@ func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T)
 	}
 	if err := l.s.store.retire(&d, leftByVolunteer, l.clock.Now(), nil); err != nil {
 		t.Fatalf("store.retire: %v", err)
-	}
-	// Keep a second enrolled Mac with an OVERDUE persisted macOS run deadline
-	// so startup arms an immediately-firing timer AFTER s.devs is populated
-	// (testing both zero sync.Once deadlock and zero s.devs map race under -race).
-	vEnrolled, _ := l.signedIn(edithID).lent("edith-overdue")
-	if vEnrolled == nil {
-		t.Fatal("failed to lend edith-overdue")
 	}
 	overdue := l.clock.Now().Add(-time.Minute)
 	m := l.s.macOS()

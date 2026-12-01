@@ -206,15 +206,19 @@ main() {
   # On an Apple Silicon Mac under Omarchy, lab carries the test suite.
   if [[ "$os-$arch" == linux-arm64 ]]; then
     echo "Test this Mac with: $run test (it needs no login)"
-    echo "Lend this Test machine with: $run lend (it needs no login)"
+    if [[ "$lab_url" == "https://lab.omarchy-mac.org" ]]; then
+      echo "Lend this Test machine with: $run lend (it needs no login)"
+    else
+      echo "Lend this Test machine with: $run lend --server $lab_url (it needs no login)"
+    fi
     if ! command -v python3 >/dev/null 2>&1; then
       echo "lab test needs python3, which isn't installed. Install it with: sudo pacman -S python"
     fi
   fi
   if [[ "$run" == lab ]]; then
-    echo "Log in with: lab login https://lab.omarchy-mac.org"
+    echo "Log in with: lab login $lab_url"
   else
-    echo "Log in with: $bin login https://lab.omarchy-mac.org (add $bin_dir to your PATH to type just lab)"
+    echo "Log in with: $bin login $lab_url (add $bin_dir to your PATH to type just lab)"
   fi
 }
 

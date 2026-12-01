@@ -105,22 +105,23 @@ func sum(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// Unpack makes dir hold the engine tarball, unless it already does, and
-// returns the path of the engine's program. The folder is swapped whole, so
-// a run never mixes two engines' files.
+// Unpack ensures an immutable hash-addressed subdirectory under dir holds the
+// engine tarball and returns the path of the engine's program. Each release
+// keeps its own directory so upgrading lab or running `lab test --version`
+// from a newer release never replaces files out from under a running test.
 func Unpack(tarball []byte, dir string) (string, error) {
-	prog := filepath.Join(dir, filepath.FromSlash(launcher))
 	want := sum(tarball)
-	if unpacked(dir, want) {
+	slot := filepath.Join(dir, want[:16])
+	prog := filepath.Join(slot, filepath.FromSlash(launcher))
+	if unpacked(slot, want) {
 		return prog, nil
 	}
-	parent := filepath.Dir(dir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return "", fmt.Errorf("lab test couldn't make %s for its test suite: %w", parent, err)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("lab test couldn't make %s for its test suite: %w", dir, err)
 	}
-	tmp, err := os.MkdirTemp(parent, ".engine-new-")
+	tmp, err := os.MkdirTemp(dir, ".engine-new-")
 	if err != nil {
-		return "", fmt.Errorf("lab test couldn't unpack its test suite in %s: %w", parent, err)
+		return "", fmt.Errorf("lab test couldn't unpack its test suite in %s: %w", dir, err)
 	}
 	defer os.RemoveAll(tmp)
 	if err := extract(tarball, tmp); err != nil {
@@ -132,26 +133,12 @@ func Unpack(tarball []byte, dir string) (string, error) {
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		return "", err
 	}
-	old := ""
-	if _, err := os.Lstat(dir); err == nil {
-		if old, err = os.MkdirTemp(parent, ".engine-old-"); err != nil {
-			return "", err
-		}
-		defer os.RemoveAll(old)
-		old = filepath.Join(old, "engine")
-		if err := os.Rename(dir, old); err != nil {
-			return "", fmt.Errorf("lab test couldn't replace its test suite in %s: %w", dir, err)
-		}
-	}
-	if err := os.Rename(tmp, dir); err != nil {
+	if err := os.Rename(tmp, slot); err != nil {
 		// Another lab test unpacked the same engine first.
-		if unpacked(dir, want) {
+		if unpacked(slot, want) {
 			return prog, nil
 		}
-		if old != "" {
-			os.Rename(old, dir)
-		}
-		return "", fmt.Errorf("lab test couldn't put its test suite in %s: %w", dir, err)
+		return "", fmt.Errorf("lab test couldn't put its test suite in %s: %w", slot, err)
 	}
 	return prog, nil
 }

@@ -62,48 +62,55 @@ func engine(t *testing.T, version string) []byte {
 		entry{name: "omarchy-m-test/VERSION", body: version + "\n", mode: 0o644})
 }
 
-// The engine is unpacked once into lab's own folder, executable where it
-// was and writable by its person alone, and again, whole, only when lab
-// carries another.
+// The engine is unpacked once into a hash-addressed folder under lab's own
+// engine root, executable where it was and writable by its person alone; a
+// newer engine unpacks beside it so an in-flight test run keeps its own files.
 func TestTheEngineIsUnpackedOnceAndReplacedWhole(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "share", "lab", "engine")
-	prog, err := Unpack(engine(t, "1.0.0"), dir)
+	v1 := engine(t, "1.0.0")
+	prog1, err := Unpack(v1, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prog != filepath.Join(dir, "omarchy-m-test", "bin", "omarchy-m-test") {
-		t.Fatalf("the engine's program is at %s", prog)
+	slot1 := filepath.Join(dir, sum(v1)[:16])
+	if prog1 != filepath.Join(slot1, "omarchy-m-test", "bin", "omarchy-m-test") {
+		t.Fatalf("the engine's program is at %s", prog1)
 	}
-	if st, err := os.Stat(prog); err != nil || st.Mode().Perm() != 0o755 {
+	if st, err := os.Stat(prog1); err != nil || st.Mode().Perm() != 0o755 {
 		t.Fatalf("the engine's program: %v %v", st, err)
 	}
-	if st, _ := os.Stat(filepath.Join(dir, "omarchy-m-test", "omarchy_m_test", "__init__.py")); st == nil || st.Mode().Perm() != 0o644 {
+	if st, _ := os.Stat(filepath.Join(slot1, "omarchy-m-test", "omarchy_m_test", "__init__.py")); st == nil || st.Mode().Perm() != 0o644 {
 		t.Fatalf("a module others could write: %v", st)
 	}
 
 	// The same engine again: nothing is unpacked, what the run left stays.
-	left := filepath.Join(dir, "omarchy-m-test", "omarchy_m_test", "__pycache__")
+	left := filepath.Join(slot1, "omarchy-m-test", "omarchy_m_test", "__pycache__")
 	os.MkdirAll(left, 0o755)
-	if _, err := Unpack(engine(t, "1.0.0"), dir); err != nil {
-		t.Fatal(err)
+	if prog1b, err := Unpack(v1, dir); err != nil || prog1b != prog1 {
+		t.Fatalf("second unpack: %s %v", prog1b, err)
 	}
 	if _, err := os.Stat(left); err != nil {
 		t.Fatal("the same engine was unpacked again")
 	}
 
-	// Another engine replaces the folder whole.
-	if _, err := Unpack(engine(t, "1.0.1"), dir); err != nil {
+	// Another engine unpacks into its own hash-addressed slot without disturbing v1.
+	v2 := engine(t, "1.0.1")
+	prog2, err := Unpack(v2, dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "omarchy-m-test", "VERSION")); string(b) != "1.0.1\n" {
+	slot2 := filepath.Join(dir, sum(v2)[:16])
+	if prog2 != filepath.Join(slot2, "omarchy-m-test", "bin", "omarchy-m-test") || slot2 == slot1 {
+		t.Fatalf("new engine slot = %s (%s)", slot2, prog2)
+	}
+	if b, _ := os.ReadFile(filepath.Join(slot2, "omarchy-m-test", "VERSION")); string(b) != "1.0.1\n" {
 		t.Fatalf("the new engine says %q", b)
 	}
-	if _, err := os.Stat(left); err == nil {
-		t.Fatal("the old engine's files were left beside the new one")
+	if b, _ := os.ReadFile(filepath.Join(slot1, "omarchy-m-test", "VERSION")); string(b) != "1.0.0\n" {
+		t.Fatalf("unpacking a newer engine disturbed the running engine: %q", b)
 	}
-	ents, _ := os.ReadDir(filepath.Dir(dir))
-	if len(ents) != 1 || ents[0].Name() != "engine" {
-		t.Fatalf("unpacking left more than the engine: %v", ents)
+	if _, err := os.Stat(left); err != nil {
+		t.Fatal("unpacking a newer engine removed files of the earlier engine")
 	}
 }
 
@@ -111,9 +118,11 @@ func TestTheEngineIsUnpackedOnceAndReplacedWhole(t *testing.T) {
 // without the engine's program, is refused, and the engine there stays.
 func TestATarballThatIsNotTheEngineIsRefusedAndTheEngineStays(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "engine")
-	if _, err := Unpack(engine(t, "1.0.0"), dir); err != nil {
+	v1 := engine(t, "1.0.0")
+	if _, err := Unpack(v1, dir); err != nil {
 		t.Fatal(err)
 	}
+	slot := filepath.Join(dir, sum(v1)[:16])
 	prog := "omarchy-m-test/bin/omarchy-m-test"
 	for name, bad := range map[string][]byte{
 		"outside":     tarball(t, entry{name: prog, body: "x", mode: 0o755}, entry{name: "elsewhere/x", body: "x"}),
@@ -126,12 +135,12 @@ func TestATarballThatIsNotTheEngineIsRefusedAndTheEngineStays(t *testing.T) {
 		if _, err := Unpack(bad, dir); err == nil {
 			t.Errorf("%s: unpacked", name)
 		}
-		if b, _ := os.ReadFile(filepath.Join(dir, "omarchy-m-test", "VERSION")); string(b) != "1.0.0\n" {
+		if b, _ := os.ReadFile(filepath.Join(slot, "omarchy-m-test", "VERSION")); string(b) != "1.0.0\n" {
 			t.Errorf("%s: the engine there is gone (%q)", name, b)
 		}
 	}
-	ents, _ := os.ReadDir(filepath.Dir(dir))
-	if len(ents) != 1 {
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 || ents[0].Name() != sum(v1)[:16] {
 		t.Errorf("refusals left files behind: %v", ents)
 	}
 }
