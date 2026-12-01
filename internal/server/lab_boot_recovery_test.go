@@ -92,7 +92,14 @@ func (l *lab) bootIDs() (stop func() []string) {
 			}
 		}
 	}()
-	return func() []string { close(quit); <-done; look(); mu.Lock(); defer mu.Unlock(); return ids }
+	return func() []string {
+		close(quit)
+		<-done
+		look()
+		mu.Lock()
+		defer mu.Unlock()
+		return ids
+	}
 }
 
 // lostContactLab is a lab on a fake clock that runs at wall speed; tests jump

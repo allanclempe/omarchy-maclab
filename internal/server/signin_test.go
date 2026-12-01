@@ -20,18 +20,20 @@ import (
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/agent"
+	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/githubtest"
 )
 
 // signInLab is a labd at the Lab address, behind the tunnel, whose GitHub is
 // the fake. Account 1 is the Admin its configuration names.
 type signInLab struct {
-	t     *testing.T
-	s     *Server
-	h     http.Handler
-	gh    *githubtest.Server
-	clock *agent.FakeClock
-	dir   string
+	t          *testing.T
+	s          *Server
+	h          http.Handler
+	gh         *githubtest.Server
+	clock      *agent.FakeClock
+	dir        string
+	lendProofs map[string]*api.SignInProof
 }
 
 const ownerID = 1
@@ -857,7 +859,8 @@ func TestAFormHeldOpenAcrossACutChangesNothing(t *testing.T) {
 			owner, thief, ravi := l.signedIn(ownerID), l.signedIn(maintainerID), l.signedIn(maintainerID)
 			l.signedIn(graceID)
 			block := thief.heldForm(personPath(graceID, "block"), "sure", "yes", "reason", "held past the cut")
-			join := thief.heldForm("/lend/join-command", "model", lendModelID, "name", "held-mac")
+			start, _ := l.startLend([]string{"apple," + lendModelID}, true)
+			join := thief.heldForm("/lend/confirm/approve", "code", start.Code, "name", "held-mac", "accept_terms", termsSum())
 			c.cut(owner, ravi)
 			w := block()
 			if w.Code != c.status || (w.Code == http.StatusSeeOther && w.Header().Get("Location") != "/sign-in") {

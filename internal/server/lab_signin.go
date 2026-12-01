@@ -167,6 +167,9 @@ func secretFreePath(path string) string {
 	if rest, ok := strings.CutPrefix(path, "/sign-in/mac/"); ok && rest != "" {
 		return "/sign-in/mac/-"
 	}
+	if rest, ok := strings.CutPrefix(path, "/api/lend/sessions/"); ok && rest != "" {
+		return "/api/lend/sessions/-"
+	}
 	parts := strings.Split(path, "/")
 	if len(parts) == 6 && parts[1] == "api" && parts[2] == "devices" && parts[4] == "sign-in" {
 		parts[5] = "-"

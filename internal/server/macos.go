@@ -341,10 +341,10 @@ func (s *Server) macOS() *macosRuns {
 		}
 		s.macos.mu.Unlock()
 		for _, r := range started {
-			s.armMacOSDeadline(r.Mac, r.ID, r.Deadline.Sub(s.now()))
+			s.armMacOSTimerOn(s.macos, r.Mac, r.ID, r.Deadline.Sub(s.now()), s.macOSDeadlinePassed)
 		}
 		for _, r := range waiting {
-			s.armMacOSTimer(r.Mac, r.ID, r.Expires.Sub(s.now()), s.macOSNobodyCame)
+			s.armMacOSTimerOn(s.macos, r.Mac, r.ID, r.Expires.Sub(s.now()), s.macOSNobodyCame)
 		}
 	})
 	return s.macos
@@ -390,7 +390,10 @@ func (s *Server) armMacOSDeadline(mac, id string, d time.Duration) {
 // earlier timer of the Mac's: a run waits for a person, then for its
 // deadline, never both.
 func (s *Server) armMacOSTimer(mac, id string, d time.Duration, f func(mac, id string)) {
-	m := s.macOS()
+	s.armMacOSTimerOn(s.macOS(), mac, id, d, f)
+}
+
+func (s *Server) armMacOSTimerOn(m *macosRuns, mac, id string, d time.Duration, f func(mac, id string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if stop := m.timers[mac]; stop != nil {

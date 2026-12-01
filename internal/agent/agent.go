@@ -32,7 +32,7 @@ import (
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
 )
 
-const Version = "0.12.0"
+const Version = "0.13.0"
 
 type Config struct {
 	Server   string `json:"server"`
@@ -213,7 +213,7 @@ func EnrollWith(ctx context.Context, server, token string, facts api.Facts, p la
 	}
 	var resp api.EnrollResponse
 	err = postJSON(ctx, c, strings.TrimRight(server, "/")+"/api/agent/enroll", "",
-		api.EnrollRequest{Token: token, Facts: facts, ActivationKey: act.Key, TermsSHA256: act.TermsSHA256}, &resp)
+		api.EnrollRequest{Token: token, Facts: facts, ActivationKey: act.Key, TermsSHA256: act.TermsSHA256, SignIn: act.SignIn}, &resp)
 	return &resp, err
 }
 
@@ -281,6 +281,20 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.log.Printf("Lab boot deadlines: %v", err)
 			}
 		})
+	}
+	if l, ok := a.sys.(*Linux); ok {
+		// Honor any wait-for-test gate BEFORE backfilling the server marker or
+		// polling labd so `lab test` completes before first check-in.
+		waitForTestPID(ctx, waitPIDFile, a.cfg.DeviceID, a.clock(), a.log.Printf)
+		// Backfill the non-secret server marker for existing Macs that upgraded
+		// from an older lab-agent before `lab lend` introduced it.
+		if a.cfg.Server != "" && !HasLeft(l.WorkDir) {
+			want := strings.TrimRight(a.cfg.Server, "/") + "\n"
+			marker := filepath.Join(l.WorkDir, serverFile)
+			if cur, err := os.ReadFile(marker); err != nil || string(cur) != want {
+				_ = writeAtomic(marker, []byte(want))
+			}
+		}
 	}
 	for ctx.Err() == nil {
 		if a.hasLeft.Load() {
