@@ -390,6 +390,9 @@ func (st *store) cancelJoinCommandsMadeBy(accountID int64, labOwned bool, now ti
 	if _, err := tx.Exec(`DELETE FROM tokens WHERE token_hash IN (SELECT t.token_hash`+unusedMadeBy+`)`, accountID, labOwned); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(`DELETE FROM lend_grants WHERE expires < ?`, now.Unix()); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(dropOrphans); err != nil {
 		return nil, err
 	}
@@ -434,6 +437,9 @@ func (st *store) expireJoinCommands(now time.Time) ([]joinCommand, error) {
 		if _, err := tx.Exec(`DELETE FROM tokens WHERE token_hash IN (SELECT t.token_hash`+ranOut+`)`, now.Unix()); err != nil {
 			return nil, err
 		}
+	}
+	if _, err := tx.Exec(`DELETE FROM lend_grants WHERE expires < ?`, now.Unix()); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(dropOrphans); err != nil {
 		return nil, err
@@ -648,8 +654,9 @@ func (s *Server) nameFree(name string) bool {
 
 // makeLendToken mints the short-lived one-time enrollment token and persists
 // its lendGrant in SQLite in the same transaction, in place of any unused one
-// the person had.
-func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string, grant *lendGrant) (token, name string, exp time.Time, err error) {
+// the person had. If deadline is non-zero and has passed when the token is
+// persisted, it refuses without creating a token.
+func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string, grant *lendGrant, deadline time.Time) (token, name string, exp time.Time, err error) {
 	p := PersonOf(r)
 	if !p.MayLend() {
 		return "", "", time.Time{}, refuse(http.StatusForbidden, "You need leave to lend first: send a Request to lend.")
@@ -684,6 +691,9 @@ func (s *Server) makeLendToken(r *http.Request, model lendModel, rawName string,
 	}
 	token = "enr_" + randHex(16)
 	now := s.now()
+	if !deadline.IsZero() && now.After(deadline) {
+		return "", "", time.Time{}, errLendExpired
+	}
 	exp = now.Add(lendTokenTTL)
 	if grant != nil {
 		grant.Expires = exp

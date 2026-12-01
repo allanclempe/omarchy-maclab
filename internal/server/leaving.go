@@ -186,7 +186,9 @@ func (s *Server) retireAudit(v *dev, name, id string) {
 		s.log.Printf("forget %s: audit log: %v", name, err)
 	}
 	s.mu.Lock()
-	delete(s.devs, name)
+	if s.devs[name] == v {
+		delete(s.devs, name)
+	}
 	if s.retiredAudit == nil {
 		s.retiredAudit = map[*dev]string{}
 	}
@@ -213,14 +215,13 @@ func (s *Server) afterRetiring(d *api.Device, l leaving) {
 	s.macSaid(d.Name, d.ID, macLeft, line)
 	s.handleRetired(d)
 	s.leftOnPeopleRecord(d, l)
-	if _, err := s.store.dropTokens(d.Name); err != nil {
-		s.log.Printf("retire %s: its enrollment tokens: %v", d.Name, err)
+	if s.dev(d.Name) == nil {
+		if _, err := s.macOS().revoke(d.Name); err != nil {
+			s.log.Printf("retire %s: its macOS runner: %v", d.Name, err)
+		}
+		s.cancelDroppedMacOSRuns()
+		s.dropNamedState(d.Name)
 	}
-	if _, err := s.macOS().revoke(d.Name); err != nil {
-		s.log.Printf("retire %s: its macOS runner: %v", d.Name, err)
-	}
-	s.cancelDroppedMacOSRuns()
-	s.dropNamedState(d.Name)
 }
 
 // leftOnPeopleRecord writes a Mac's leaving in the People record, which is

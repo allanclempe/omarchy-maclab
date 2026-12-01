@@ -393,6 +393,13 @@ func join(ctx context.Context, o SetupOptions, m SetupMac, f JoinFacts, policy l
 	if len(pre.Stops) > 0 {
 		return nil, fmt.Errorf("this Mac cannot join the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing", strings.Join(pre.Stops, "\n  - "))
 	}
+	// Validate any existing Availability window file BEFORE asking to leave
+	// another lab or enrolling, so corrupt settings fail closed before any
+	// side effects.
+	_, work := m.Home()
+	if _, _, err := readWindow(work); err != nil {
+		return nil, fmt.Errorf("reading existing Availability window: %w. Fix or remove %s before joining; nothing was changed", err, filepath.Join(work, windowFile))
+	}
 	if pre.Other != nil {
 		if err := askLeaveOther(tty, pre.Other, o.Server); err != nil {
 			return nil, err
@@ -409,7 +416,6 @@ func join(ctx context.Context, o SetupOptions, m SetupMac, f JoinFacts, policy l
 
 	// From here the lab hears of the Mac. The key is kept before it is used,
 	// so that a setup cut off at any point runs again as the same Mac.
-	_, work := m.Home()
 	hadWork, hadKey := exists(work), exists(filepath.Join(work, activationFile))
 	key, err := activationKey(work, o.Token)
 	if err != nil {

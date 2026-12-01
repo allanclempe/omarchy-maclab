@@ -545,18 +545,57 @@ class RealHost:
 
     def machine_sign(self, key_path: str, namespace: str, message: bytes) -> MachineSignature:
         directory = os.path.dirname(key_path)
+        uid = os.geteuid()
         try:
+            if os.path.islink(directory) or os.path.islink(key_path):
+                raise SigningError(f"refusing to use symbolic link for machine key ({key_path})")
             os.makedirs(directory, mode=0o700, exist_ok=True)
-            os.chmod(directory, 0o700)
-            if not os.path.exists(key_path):
+            dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                dst = os.fstat(dir_fd)
+                if dst.st_uid != uid:
+                    raise SigningError(f"machine key directory {directory} is not owned by the current user")
+                os.fchmod(dir_fd, 0o700)
+            finally:
+                os.close(dir_fd)
+            if not os.path.lexists(key_path):
                 # No passphrase: the key only ever signs reports, and a run must never prompt for it.
-                self._ssh_keygen(["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", key_path])
-            os.chmod(key_path, 0o600)  # ssh-keygen refuses a key others can read
+                # Generate to a sibling temp path and link atomically so concurrent creators never clobber.
+                tmp_key = os.path.join(directory, f".machine-key-{os.getpid()}-{os.urandom(6).hex()}")
+                try:
+                    self._ssh_keygen(["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", tmp_key])
+                    os.chmod(tmp_key, 0o600)
+                    try:
+                        os.link(tmp_key, key_path)
+                    except FileExistsError:
+                        pass
+                finally:
+                    for p in (tmp_key, tmp_key + ".pub"):
+                        try:
+                            os.unlink(p)
+                        except FileNotFoundError:
+                            pass
+            key_fd = os.open(key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                kst = os.fstat(key_fd)
+                if not stat.S_ISREG(kst.st_mode):
+                    raise SigningError(f"machine key {key_path} is not a regular file")
+                if kst.st_uid != uid:
+                    raise SigningError(f"machine key {key_path} is not owned by the current user")
+                os.fchmod(key_fd, 0o600)  # ssh-keygen refuses a key others can read
+            finally:
+                os.close(key_fd)
             public_key_path = key_path + ".pub"
+            if os.path.islink(public_key_path):
+                raise SigningError(f"refusing to use symbolic link for public key ({public_key_path})")
             if not os.path.exists(public_key_path):  # only the private half survived: derive it again
                 self.write_file(public_key_path, self._ssh_keygen(["-y", "-f", key_path]))
-            with open(public_key_path, encoding="utf-8") as f:
-                public_key = " ".join(f.read().split()[:2])
+            pub_fd = os.open(public_key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with os.fdopen(pub_fd, encoding="utf-8") as f:
+                    public_key = " ".join(f.read().split()[:2])
+            except Exception:
+                raise
         except OSError as error:
             raise SigningError(f"couldn't keep the machine key in {directory} ({error.strerror or error})") from error
         signature = self._ssh_keygen(["-Y", "sign", "-f", key_path, "-n", namespace], message)

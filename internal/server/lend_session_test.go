@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/reports"
+	"github.com/omacom/omarchy-maclab/internal/sqlitedb"
 	"github.com/omacom/omarchy-maclab/internal/sshsig"
 	"github.com/omacom/omarchy-maclab/internal/window"
 )
@@ -328,29 +331,46 @@ func TestLabLendCrashReconciliationAndWithdrawnRequest(t *testing.T) {
 	if ok, err := l.s.store.activateAndSave(tokHashA, hashSecret(keyA), l.clock.Now(), &devA, hashSecret("secA"), tsA, l.s.cfg.Admins); err != nil || !ok {
 		t.Fatalf("activateAndSave A: ok=%v err=%v", ok, err)
 	}
+	// Even if tokens/lend_grants are revoked before restart, lend_pending survives
+	// and reconciles cleanly!
+	if _, err := l.s.store.revokeTokens("crash-rollback"); err != nil {
+		t.Fatal(err)
+	}
 	if err := l.s.reconcilePendingLends(); err != nil {
 		t.Fatalf("reconcilePendingLends A: %v", err)
 	}
 	if n := l.count(`SELECT count(*) FROM devices WHERE id = 'd-crasha'`); n != 0 {
 		t.Errorf("uncommitted crash-rollback device was not removed (count=%d)", n)
 	}
-	if n := l.count(`SELECT count(*) FROM tokens WHERE token_hash = ? AND activated_by = ''`, tokHashA); n != 1 {
-		t.Errorf("token activation was not reset on rollback")
+	if n := l.count(`SELECT count(*) FROM lend_pending WHERE device_id = 'd-crasha'`); n != 0 {
+		t.Errorf("lend_pending row was not cleaned up on rollback")
 	}
 
-	// 3. Crash Case B: both labd.db and reports.db committed, crash before markLendGrantCommitted.
-	grantA, err := l.s.store.lendGrant(tokHashA, l.clock.Now())
-	if err != nil || grantA == nil {
-		t.Fatalf("reload grant A: %v %+v", err, grantA)
+	// 3. Crash Case B: both labd.db and reports.db committed (with immutable
+	// lend_receipts), even if handle state later changes before restart!
+	startB, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	if w := edith.post("/lend/confirm/approve", "code", startB.Code, "name", "crash-commit", "accept_terms", termsSum()); w.Code != http.StatusOK {
+		t.Fatalf("approve crash-commit: %d", w.Code)
 	}
-	tsA, _ = l.s.store.tokenState(tokHashA, l.clock.Now())
+	stB := l.pollLend(startB.ID)
+	tokHashB := hashSecret(stB.Token)
+	grantB, err := l.s.store.lendGrant(tokHashB, l.clock.Now())
+	if err != nil || grantB == nil {
+		t.Fatalf("reload grant B: %v %+v", err, grantB)
+	}
+	tsB, _ := l.s.store.tokenState(tokHashB, l.clock.Now())
 	devB := api.Device{ID: "d-crashb", Name: "crash-commit", Model: api.ModelLaptop, DeviceKey: reports.NewDeviceKey(),
-		MachineID: grantA.MachineID, Enrollment: api.Enrollment{Kind: api.KindVolunteer, VolunteerID: edithID}, Volunteer: true}
-	if ok, err := l.s.store.activateAndSave(tokHashA, hashSecret(keyA), l.clock.Now(), &devB, hashSecret("secB"), tsA, l.s.cfg.Admins); err != nil || !ok {
+		MachineID: grantB.MachineID, Enrollment: api.Enrollment{Kind: api.KindVolunteer, VolunteerID: edithID}, Volunteer: true}
+	if ok, err := l.s.store.activateAndSave(tokHashB, hashSecret(keyA), l.clock.Now(), &devB, hashSecret("secB"), tsB, l.s.cfg.Admins); err != nil || !ok {
 		t.Fatalf("activateAndSave B: ok=%v err=%v", ok, err)
 	}
-	if _, _, err := l.s.macSignIns.SignInLend(devB.DeviceKey, grantA.MachineID, grantA.AccountID, grantA.Handle, 0, "", 0); err != nil {
+	if _, _, err := l.s.macSignIns.SignInLend(devB.ID, devB.DeviceKey, grantB.MachineID, grantB.AccountID, grantB.Handle, 0, "", 0); err != nil {
 		t.Fatalf("SignInLend B: %v", err)
+	}
+	// Mutate handle state (e.g. ClearHandlesOf) before reconciliation: immutable
+	// lend_receipts still proves reports.db committed devB!
+	if _, err := l.s.reports.ClearHandlesOf(grantB.AccountID, l.clock.Now()); err != nil {
+		t.Fatalf("ClearHandlesOf: %v", err)
 	}
 	if err := l.s.reconcilePendingLends(); err != nil {
 		t.Fatalf("reconcilePendingLends B: %v", err)
@@ -358,8 +378,49 @@ func TestLabLendCrashReconciliationAndWithdrawnRequest(t *testing.T) {
 	if n := l.count(`SELECT count(*) FROM devices WHERE id = 'd-crashb'`); n != 1 {
 		t.Errorf("committed device was wrongly rolled back (count=%d)", n)
 	}
-	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ? AND committed = 1`, tokHashA); n != 1 {
+	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ? AND committed = 1`, tokHashB); n != 1 {
 		t.Errorf("committed grant was not marked committed=1")
+	}
+	if n := l.count(`SELECT count(*) FROM lend_pending WHERE device_id = 'd-crashb'`); n != 0 {
+		t.Errorf("lend_pending row was not deleted after commit reconciliation")
+	}
+	if got := l.s.store.enrolledTokenFor(devB.ID, devB.Name); got != tokHashB {
+		t.Errorf("enrolledTokenFor = %q, want %q", got, tokHashB)
+	}
+}
+
+func TestLabLendMigration19To20Upgrade(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "labd.db")
+	db, err := sqlitedb.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed schema at exact version 19 (original 0019_lend_grants without
+	// device_id/device_key/committed/lend_pending).
+	if _, err := db.Exec(`CREATE TABLE lend_grants (
+		token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
+		machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
+		replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
+		was_handle TEXT NOT NULL DEFAULT '', was_signed_at INTEGER NOT NULL DEFAULT 0,
+		expires INTEGER NOT NULL
+	); PRAGMA user_version = 19;`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		t.Fatalf("openStore upgrading v19 -> v20: %v", err)
+	}
+	defer st.db.Close()
+	if pending, err := st.pendingLendGrants(); err != nil || len(pending) != 0 {
+		t.Fatalf("pendingLendGrants after v19->v20 upgrade: %v %v", pending, err)
+	}
+	if g, err := st.lendGrant("none", time.Now()); err != nil || g != nil {
+		t.Fatalf("lendGrant after v19->v20 upgrade: %v %v", g, err)
 	}
 }
 
@@ -371,6 +432,17 @@ func TestLabLendOldAgentVersionUnprovedTTLAndValidPollUnderRefusals(t *testing.T
 	body, _ := json.Marshal(api.LendStartRequest{Compatible: []string{"apple," + lendModelID}, MachinePublicKey: sshsig.PublicKey(pub)})
 	if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "0.13.0") {
 		t.Fatalf("old agent version start: %d %s", w.Code, w.Body)
+	}
+
+	// 1b. Stale signed ELF binary missing lend-stdin flag is also refused at /api/lend/start.
+	staleELF := filepath.Join(t.TempDir(), "lab-agent-old")
+	if err := os.WriteFile(staleELF, []byte("\x7fELFold-agent-0.12.0-without-lend-flags"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldLab.s.cfg.LabAgent = "0.13.0"
+	oldLab.s.cfg.AgentBinary = staleELF
+	if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stale ELF binary start: %d %s, want 503", w.Code, w.Body)
 	}
 
 	// 2. Unproved sessions expire after unprovedSessionTTL (30s) rather than 10m.
@@ -430,5 +502,21 @@ func TestMyMacsReplaceAlwaysWindow(t *testing.T) {
 	d := v.snapshot()
 	if d.WindowWanted == nil || len(d.WindowWanted.Rules) != 1 || d.WindowWanted.Rules[0] == window.Always {
 		t.Fatalf("WindowWanted = %+v, want only mon-fri 19:00-07:00 without always", d.WindowWanted)
+	}
+
+	// Even when the narrower rule is ALREADY present alongside `always`,
+	// replace_always=yes still removes `always` cleanly (no 409).
+	monFri, _ := window.ParseRule("mon-fri 19:00-07:00")
+	v.mu.Lock()
+	v.d.Window = &window.Settings{Rules: []window.Rule{window.Always, monFri}}
+	v.d.WindowWanted = nil
+	v.mu.Unlock()
+	w2 := grace.post("/my-macs/grace-m1/window", "days", "mon-fri", "from", "19:00", "to", "07:00", "replace_always", "yes")
+	if w2.Code != http.StatusSeeOther {
+		t.Fatalf("replace_always with existing rule: %d %s", w2.Code, w2.Body)
+	}
+	d2 := v.snapshot()
+	if d2.WindowWanted == nil || len(d2.WindowWanted.Rules) != 1 || d2.WindowWanted.Rules[0] != monFri {
+		t.Fatalf("WindowWanted with existing rule = %+v, want only mon-fri", d2.WindowWanted)
 	}
 }

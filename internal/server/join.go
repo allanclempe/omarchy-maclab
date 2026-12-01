@@ -130,40 +130,76 @@ func (s *Server) hJoinCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, api.JoinCheck{Name: t.Name, Kind: kind, Expires: t.Expires, Enrolled: t.ActivatedBy != "", TermsSHA256: terms.SHA256, TermsDate: terms.Date})
 }
 
-// agentSum caches the sha256 of the lab-agent labd hands out, by its size and
-// modification time.
+// agentSum caches the sha256 and `lab lend` flag capability of the lab-agent
+// binary labd hands out, by its path, size and modification time.
 type agentSum struct {
-	mu   sync.Mutex
-	size int64
-	mod  time.Time
-	sum  string
+	mu      sync.Mutex
+	path    string
+	size    int64
+	mod     time.Time
+	sum     string
+	lendCap bool
 }
 
 var agentSums agentSum
 
-// agentSHA256 is the sha256 of the lab-agent labd hands out, "" when it has
-// none.
-func (s *Server) agentSHA256() string {
+func (s *Server) agentMeta() (sum string, lendCap bool) {
 	f, err := os.Open(s.cfg.AgentBinary)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return ""
+		return "", false
 	}
 	agentSums.mu.Lock()
 	defer agentSums.mu.Unlock()
-	if agentSums.sum != "" && agentSums.size == st.Size() && agentSums.mod.Equal(st.ModTime()) {
-		return agentSums.sum
+	if agentSums.sum != "" && agentSums.path == s.cfg.AgentBinary && agentSums.size == st.Size() && agentSums.mod.Equal(st.ModTime()) {
+		return agentSums.sum, agentSums.lendCap
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return ""
+	b, err := io.ReadAll(io.LimitReader(f, 128<<20))
+	if err != nil {
+		return "", false
 	}
-	agentSums.size, agentSums.mod, agentSums.sum = st.Size(), st.ModTime(), hex.EncodeToString(h.Sum(nil))
-	return agentSums.sum
+	h := sha256.Sum256(b)
+	capOK := true
+	if isExecutableBinary(b) {
+		capOK = bytes.Contains(b, []byte("lend-stdin")) &&
+			bytes.Contains(b, []byte("expected-sha256")) &&
+			bytes.Contains(b, []byte("wait-pid"))
+	}
+	agentSums.path, agentSums.size, agentSums.mod = s.cfg.AgentBinary, st.Size(), st.ModTime()
+	agentSums.sum, agentSums.lendCap = hex.EncodeToString(h[:]), capOK
+	return agentSums.sum, agentSums.lendCap
+}
+
+func isExecutableBinary(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	// ELF or Mach-O (32/64/fat) magic.
+	return bytes.HasPrefix(b, []byte{0x7f, 'E', 'L', 'F'}) ||
+		bytes.HasPrefix(b, []byte{0xfe, 0xed, 0xfa, 0xce}) ||
+		bytes.HasPrefix(b, []byte{0xfe, 0xed, 0xfa, 0xcf}) ||
+		bytes.HasPrefix(b, []byte{0xce, 0xfa, 0xed, 0xfe}) ||
+		bytes.HasPrefix(b, []byte{0xcf, 0xfa, 0xed, 0xfe}) ||
+		bytes.HasPrefix(b, []byte{0xca, 0xfe, 0xba, 0xbe})
+}
+
+// agentSHA256 is the sha256 of the lab-agent labd hands out, "" when it has
+// none.
+func (s *Server) agentSHA256() string {
+	sum, _ := s.agentMeta()
+	return sum
+}
+
+// agentSupportsLend reports whether the lab-agent binary labd actually serves
+// supports the `lab lend` setup flags (--lend-stdin, --expected-sha256,
+// --wait-pid).
+func (s *Server) agentSupportsLend() bool {
+	sum, ok := s.agentMeta()
+	return sum != "" && ok
 }
 
 // publicBase is labd's URL as a Mac reaches it: --public-url, else the
@@ -205,7 +241,7 @@ const (
 // for the password, so they reach the person under curl | bash too.
 var joinScriptText = template.Must(template.New("join").Parse(`#!/bin/bash
 # Omarchy Mac Lab's Join command, for the lab at {{.Base}}
-# Run the Join command from Lend a Mac on the Mac, as yourself:
+# Run the Join command from lab enroll on a Lab-owned Mac (Volunteers use lab lend):
 #   curl -fsSL {{.Base}}/join | LAB_JOIN=enr_... bash
 # Nothing runs until the last line has come.
 

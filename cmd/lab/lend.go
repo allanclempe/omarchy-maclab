@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,6 +79,9 @@ func defaultLendEnv() lendEnv {
 			}
 			if _, err := exec.LookPath("python3"); err != nil {
 				return errors.New(testNoPython)
+			}
+			if _, err := labtest.Dir(os.Getenv); err != nil {
+				return err
 			}
 			return nil
 		},
@@ -188,44 +192,50 @@ func loadPendingLend(path, server, pubKey string, now time.Time) *pendingLendRec
 	return &rec
 }
 
-func savePendingLend(path string, rec pendingLendRecord) {
+func savePendingLend(path string, rec pendingLendRecord) error {
 	if path == "" {
-		return
+		return nil
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
+		return err
 	}
-	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return
+	if st, err := os.Lstat(dir); err != nil {
+		return err
+	} else if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is not a real directory", dir)
 	}
-	_ = os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
 	b, err := json.Marshal(rec)
 	if err != nil {
-		return
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".pending-lend-*")
 	if err != nil {
-		return
+		return err
 	}
 	tmpName := tmp.Name()
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if _, err := tmp.Write(append(b, '\n')); err != nil {
 		tmp.Close()
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
+		return err
 	}
+	return nil
 }
 
 func labLend(ctx context.Context, args []string) error {
@@ -283,7 +293,13 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	for _, w := range pre.Warnings {
 		fmt.Fprintf(env.out, "Warning: %s\n", w)
 	}
+	pendingFile := pendingLendPath(env)
 	if len(pre.Stops) > 0 {
+		// If setup already finished (same-lab marker present), drop any stale
+		// pending-lend.json left over from an earlier interruption.
+		if pendingFile != "" && slices.ContainsFunc(pre.Stops, func(s string) bool { return strings.Contains(s, "already in this lab") }) {
+			_ = os.Remove(pendingFile)
+		}
 		fmt.Fprintf(env.errw, "This Mac cannot be lent to the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.\n", strings.Join(pre.Stops, "\n  - "))
 		if *andTest {
 			fmt.Fprintln(env.out, "\nContinuing to lab test...")
@@ -292,7 +308,9 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		return errors.New("pre-check failed")
 	}
 	if env.checkTTY != nil {
-		if err := env.checkTTY(pre.OtherLab); err != nil {
+		// Moving from another lab asks once on /dev/tty, and --and-test runs
+		// interactive lab test prompts right after enrollment.
+		if err := env.checkTTY(pre.OtherLab || *andTest); err != nil {
 			if *andTest {
 				fmt.Fprintf(env.errw, "%v\nContinuing to lab test...\n", err)
 				return env.runLabTest(nil, "")
@@ -310,6 +328,9 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	if err != nil {
 		return fmt.Errorf("Machine key: %w", err)
 	}
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		fmt.Fprintf(env.out, "Lending for desktop account %s (Machine key %s)\n", u.Username, keyPath)
+	}
 
 	httpClient, err := policy.Client(60 * time.Second)
 	if err != nil {
@@ -319,7 +340,6 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	// If an earlier run was approved in the browser and then interrupted
 	// before setup finished, resume with the saved token and proof before
 	// asking the user to pair again.
-	pendingFile := pendingLendPath(env)
 	if rec := loadPendingLend(pendingFile, server, pubKey, env.now()); rec != nil {
 		fmt.Fprintf(env.out, "Resuming interrupted lending for %s...\n", rec.Name)
 		st := api.LendStatus{
@@ -403,7 +423,7 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	if st.Message != "" {
 		fmt.Fprintln(env.out, st.Message)
 	}
-	savePendingLend(pendingFile, pendingLendRecord{
+	if err := savePendingLend(pendingFile, pendingLendRecord{
 		Server:      server,
 		Name:        st.Name,
 		Token:       st.Token,
@@ -411,7 +431,9 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		Handle:      st.Handle,
 		SignIn:      proof,
 		Expires:     st.Expires,
-	})
+	}); err != nil {
+		fmt.Fprintf(env.errw, "Warning: could not save resume receipt (%v); if setup is interrupted, run lab lend again.\n", err)
+	}
 	if err := finishLendSetup(ctx, httpClient, server, st, proof, *caFile, *allowPlain, *andTest, env); err != nil {
 		if errors.Is(err, errLendTokenDead) && pendingFile != "" {
 			_ = os.Remove(pendingFile)
@@ -525,6 +547,8 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 // the secret payload directly from the root-owned 0600 file (keeping secrets
 // out of sudo's stdin I/O audit stream).
 const rootStageScript = `set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 umask 077
 agent_src=$1; sig_src=$2; payload_src=$3
 signer=$4; ns=$5; pubkey=$6; want_sha=$7
@@ -532,13 +556,22 @@ shift 7
 stage=$(mktemp -d /run/lab-agent-stage.XXXXXX)
 trap 'rm -rf "$stage"' EXIT INT TERM
 chmod 700 "$stage"
+has_dd_nofollow=0
+if dd if=/dev/null of=/dev/null iflag=nofollow,nonblock status=none 2>/dev/null; then
+  has_dd_nofollow=1
+fi
 copy_reg() {
   src=$1; dst=$2; mode=$3; max=$4
   if [ -L "$src" ] || [ ! -f "$src" ]; then
     echo "refused: staged input is not a regular file" >&2
     exit 1
   fi
-  cp -P -- "$src" "$dst"
+  if [ "$has_dd_nofollow" -eq 1 ]; then
+    blocks=$(( (max / 65536) + 2 ))
+    dd if="$src" of="$dst" bs=65536 count="$blocks" iflag=nofollow,nonblock status=none
+  else
+    head -c "$((max + 1))" "$src" > "$dst"
+  fi
   if [ -L "$dst" ] || [ ! -f "$dst" ]; then
     echo "refused: copied input is not a regular file" >&2
     exit 1
@@ -631,6 +664,13 @@ var errTransientLendPoll = errors.New("connection lost while waiting for confirm
 func waitForLendSession(ctx context.Context, c *http.Client, server, id string, expires time.Time) (api.LendStatus, error) {
 	waitSec := max(int(lendPollWait.Seconds()), 1)
 	u := fmt.Sprintf("%s/api/lend/session?wait=%d", server, waitSec)
+	// Allow a bounded grace past the code expiry so a terminal recovering from
+	// a transient tunnel drop can still retrieve an approval submitted right
+	// before the deadline.
+	retryUntil := time.Time{}
+	if !expires.IsZero() {
+		retryUntil = expires.Add(15 * time.Second)
+	}
 	backoff := lendRetryBase
 	for {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -645,7 +685,7 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 			if ctx.Err() != nil {
 				return api.LendStatus{}, ctx.Err()
 			}
-			if !expires.IsZero() && time.Now().After(expires) {
+			if !retryUntil.IsZero() && time.Now().After(retryUntil) {
 				return api.LendStatus{}, fmt.Errorf("waiting for confirmation at %s: %w", server, err)
 			}
 			if !sleepLendRetry(ctx, backoff) {
@@ -658,7 +698,7 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 			code := resp.StatusCode
 			msg := readLendError(resp)
 			resp.Body.Close()
-			if isTransientHTTPStatus(code) && (expires.IsZero() || !time.Now().After(expires)) {
+			if isTransientHTTPStatus(code) && (retryUntil.IsZero() || !time.Now().After(retryUntil)) {
 				if !sleepLendRetry(ctx, backoff) {
 					return api.LendStatus{}, ctx.Err()
 				}
@@ -670,7 +710,7 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 		st, err := decodeLendStatus(resp)
 		resp.Body.Close()
 		if err != nil {
-			if errors.Is(err, errTransientLendPoll) && (expires.IsZero() || !time.Now().After(expires)) {
+			if errors.Is(err, errTransientLendPoll) && (retryUntil.IsZero() || !time.Now().After(retryUntil)) {
 				if !sleepLendRetry(ctx, backoff) {
 					return api.LendStatus{}, ctx.Err()
 				}

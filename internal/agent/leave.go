@@ -270,9 +270,9 @@ const (
 	leaveRefused
 )
 
-// tellLabdResult tells labd this Mac has left, distinguishing an explicit
-// refusal by a reachable lab (4xx other than 401, e.g. Lab-owned in that lab)
-// from an unreachable lab (network/timeout/5xx). A 401 counts as told.
+// tellLabdResult tells labd this Mac has left, distinguishing any response
+// from a reachable lab (4xx/5xx other than 401) from a genuine transport
+// failure (network/DNS/timeout). A 401 counts as told.
 func (r *left) tellLabdResult(ctx context.Context) (leaveReport, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -286,9 +286,7 @@ func (r *left) tellLabdResult(ctx context.Context) (leaveReport, error) {
 		if se.Code == http.StatusUnauthorized {
 			return leaveTold, nil
 		}
-		if se.Code >= 400 && se.Code < 500 {
-			return leaveRefused, err
-		}
+		return leaveRefused, err
 	}
 	return leaveUnreachable, err
 }

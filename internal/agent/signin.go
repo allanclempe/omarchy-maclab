@@ -164,6 +164,8 @@ func readOwnedFile(root, rel string, uid int) ([]byte, error) {
 		return nil, errors.New("not a regular file")
 	case int(st.Uid) != uid:
 		return nil, errors.New("not owned by the desktop user")
+	case st.Mode&0o077 != 0:
+		return nil, errors.New("permissions are too broad (must not be accessible to group or others; run chmod 600)")
 	case st.Size > maxMachineKey:
 		return nil, errors.New("too large to be a Machine key")
 	}

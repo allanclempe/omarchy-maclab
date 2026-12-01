@@ -292,7 +292,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				_ = writeAtomic(marker, []byte(want))
 			}
 		}
-		waitForTestPID(ctx, waitPIDFile, a.clock(), a.log.Printf)
+		waitForTestPID(ctx, waitPIDFile, a.cfg.DeviceID, a.clock(), a.log.Printf)
 	}
 	for ctx.Err() == nil {
 		if a.hasLeft.Load() {

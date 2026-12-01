@@ -24,6 +24,7 @@ const (
 )
 
 type waitPIDRecord struct {
+	DeviceID  string    `json:"device_id,omitempty"`
 	PID       int       `json:"pid"`
 	StartTime string    `json:"start_time"`
 	Expires   time.Time `json:"expires"`
@@ -62,7 +63,7 @@ func withWaitPIDLock(path string, fn func() error) error {
 	return fn()
 }
 
-func recordWaitPID(path string, pid, uid int, now time.Time) error {
+func recordWaitPID(path, deviceID string, pid, uid int, now time.Time) error {
 	if pid <= 0 {
 		return errors.New("wait-pid must be positive")
 	}
@@ -73,7 +74,7 @@ func recordWaitPID(path string, pid, uid int, now time.Time) error {
 	if err != nil {
 		return fmt.Errorf("wait-pid %d: %w", pid, err)
 	}
-	rec := waitPIDRecord{PID: pid, StartTime: start, Expires: now.Add(waitPIDWarn)}
+	rec := waitPIDRecord{DeviceID: deviceID, PID: pid, StartTime: start, Expires: now.Add(waitPIDWarn)}
 	b, _ := json.Marshal(rec)
 	return withWaitPIDLock(path, func() error {
 		return writeAtomicSecret(path, append(b, '\n'))
@@ -104,23 +105,36 @@ func readWaitPIDFile(path string) (waitPIDRecord, bool, error) {
 	return rec, true, nil
 }
 
-func removeWaitPIDIfMatch(path string, want *waitPIDRecord) {
+// removeWaitPIDIfMatch removes path under the wait-pid lock only if its
+// current record still matches want (or is invalid when want == nil).
+// Returns true when path is gone or removed, false if a newer valid gate
+// replaced it (so the caller can reload and honor the replacement).
+func removeWaitPIDIfMatch(path string, want *waitPIDRecord) bool {
+	done := true
 	_ = withWaitPIDLock(path, func() error {
 		cur, valid, err := readWaitPIDFile(path)
 		if err != nil {
+			done = true
 			return nil
 		}
 		if want == nil {
 			if !valid {
 				_ = os.Remove(path)
+				done = true
+			} else {
+				done = false
 			}
 			return nil
 		}
-		if valid && cur.PID == want.PID && cur.StartTime == want.StartTime {
+		if valid && cur.DeviceID == want.DeviceID && cur.PID == want.PID && cur.StartTime == want.StartTime {
 			_ = os.Remove(path)
+			done = true
+			return nil
 		}
+		done = !valid
 		return nil
 	})
+	return done
 }
 
 func writeAtomicSecret(path string, data []byte) error {
@@ -150,35 +164,46 @@ func writeAtomicSecret(path string, data []byte) error {
 	return nil
 }
 
-func waitForTestPID(ctx context.Context, path string, clk Clock, logf func(string, ...any)) {
-	rec, valid, err := readWaitPIDFile(path)
-	if err != nil {
-		return
-	}
-	if !valid {
-		removeWaitPIDIfMatch(path, nil)
-		return
-	}
-	if !procStillAlive(rec.PID, rec.StartTime) {
-		removeWaitPIDIfMatch(path, &rec)
-		return
-	}
-	if logf != nil {
-		logf("waiting for local lab test (pid %d) to finish before checking in", rec.PID)
-	}
-	warnedLong := false
+func waitForTestPID(ctx context.Context, path, deviceID string, clk Clock, logf func(string, ...any)) {
 	for ctx.Err() == nil {
-		if !procStillAlive(rec.PID, rec.StartTime) {
-			removeWaitPIDIfMatch(path, &rec)
+		rec, valid, err := readWaitPIDFile(path)
+		if err != nil {
 			return
 		}
-		if !warnedLong && !rec.Expires.IsZero() && clk.Now().After(rec.Expires) {
-			warnedLong = true
-			if logf != nil {
-				logf("local lab test (pid %d) is still running past %s; continuing to wait before checking in", rec.PID, waitPIDWarn)
+		if !valid {
+			if removeWaitPIDIfMatch(path, nil) {
+				return
 			}
+			continue
 		}
-		sleepCtx(ctx, clk, time.Second)
+		if rec.DeviceID != "" && deviceID != "" && rec.DeviceID != deviceID {
+			return
+		}
+		if !procStillAlive(rec.PID, rec.StartTime) {
+			if removeWaitPIDIfMatch(path, &rec) {
+				return
+			}
+			continue
+		}
+		if logf != nil {
+			logf("waiting for local lab test (pid %d) to finish before checking in", rec.PID)
+		}
+		warnedLong := false
+		for ctx.Err() == nil {
+			if !procStillAlive(rec.PID, rec.StartTime) {
+				if removeWaitPIDIfMatch(path, &rec) {
+					return
+				}
+				break
+			}
+			if !warnedLong && !rec.Expires.IsZero() && clk.Now().After(rec.Expires) {
+				warnedLong = true
+				if logf != nil {
+					logf("local lab test (pid %d) is still running past %s; continuing to wait before checking in", rec.PID, waitPIDWarn)
+				}
+			}
+			sleepCtx(ctx, clk, time.Second)
+		}
 	}
 	// ctx was cancelled (e.g. lab-agent restart) while the test is still
 	// running: preserve waitPIDFile so the restarted agent keeps holding off.

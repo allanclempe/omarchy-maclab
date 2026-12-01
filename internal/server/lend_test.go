@@ -36,7 +36,7 @@ func lendLab(t *testing.T) (*signInLab, *lockedBuffer) {
 	logs := &lockedBuffer{b: &bytes.Buffer{}}
 	l := rolesLab(t, func(c *Config) {
 		bin := filepath.Join(t.TempDir(), "lab-agent")
-		if err := os.WriteFile(bin, []byte("\x7fELF lab-agent for the test"), 0o755); err != nil {
+		if err := os.WriteFile(bin, []byte("\x7fELF lab-agent for the test lend-stdin expected-sha256 wait-pid"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		c.AgentBinary = bin

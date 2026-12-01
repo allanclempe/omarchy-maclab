@@ -192,12 +192,11 @@ func (s *Store) signInFromLab(deviceKey, machineID string, accountID int64, hand
 }
 
 // signInLend ensures the Mac's handle row, ties machineID as its current key,
-// signs machineID in as (accountID, handle), and reads back the settled
-// MacHandle in ONE transaction so no post-commit read can fail. When
-// machineID is already signed in as another account, it succeeds only if that
-// sign-in still matches (wasAccount, wasHandle, wasSignedAtMicros) so
-// browser replacement consent is bound to the exact sign-in shown.
-func (s *Store) signInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64, at time.Time) (*SignIn, *MacHandle, string, error) {
+// signs machineID in as (accountID, handle), records an immutable receipt for
+// deviceID, and reads back the settled MacHandle in ONE transaction so no
+// post-commit read can fail and crash reconciliation never depends on mutable
+// handle state.
+func (s *Store) signInLend(deviceID, deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64, at time.Time) (*SignIn, *MacHandle, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, nil, "", err
@@ -241,11 +240,31 @@ func (s *Store) signInLend(deviceKey, machineID string, accountID int64, handle 
 	if _, err := s.settle(tx, deviceKey, at); err != nil {
 		return nil, nil, "", err
 	}
+	if deviceID != "" {
+		if _, err := tx.Exec(`INSERT INTO lend_receipts (device_id, device_key, committed_at) VALUES (?, ?, ?)
+			ON CONFLICT (device_id) DO UPDATE SET device_key = excluded.device_key, committed_at = excluded.committed_at`,
+			deviceID, deviceKey, at.UnixMicro()); err != nil {
+			return nil, nil, "", err
+		}
+	}
 	macHandle, err := handleIn(tx, deviceKey)
 	if err != nil {
 		return nil, nil, "", err
 	}
 	return signIn, macHandle, replacedHandle, tx.Commit()
+}
+
+// HasLendReceipt reports whether reports.db committed a SignInLend transaction
+// for deviceID (an immutable receipt unaffected by later handle changes).
+func (s *Store) HasLendReceipt(deviceID string) (bool, error) {
+	if deviceID == "" {
+		return false, nil
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM lend_receipts WHERE device_id = ?`, deviceID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // SignInOf is the sign-in of the Mac with that machine id, nil for none.
@@ -583,29 +602,22 @@ func (m *MacSignIns) SignInFromLab(deviceKey, machineID string, accountID int64,
 }
 
 // SignInLend atomically creates/adopts the Mac handle row for deviceKey, ties
-// machineID, signs it in as (accountID, handle), and returns the settled
-// MacHandle from the same transaction, enforcing exact replacement consent
-// when machineID is currently signed in as another account.
-func (m *MacSignIns) SignInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64) (macHandle *MacHandle, replacedHandle string, err error) {
+// machineID, signs it in as (accountID, handle), records an immutable receipt
+// for deviceID, and returns the settled MacHandle from the same transaction.
+// Callers serialize with Block (handleChangeMu) so a concurrent Block either
+// commits before the pre-commit check here (refusing before reports.db changes)
+// or runs its full handle-clear and device retirement cleanly afterward.
+func (m *MacSignIns) SignInLend(deviceID, deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64) (macHandle *MacHandle, replacedHandle string, err error) {
 	blocked, err := m.people.Know(accountID, handle)
 	if err != nil {
 		return nil, "", err
 	}
-	if blocked {
+	if blocked || m.people.Blocked(accountID) {
 		return nil, "", ErrBlocked
 	}
-	signIn, macHandle, replacedHandle, err := m.store.signInLend(deviceKey, machineID, accountID, handle, wasAccount, wasHandle, wasSignedAtMicros, m.now())
+	_, macHandle, replacedHandle, err = m.store.signInLend(deviceID, deviceKey, machineID, accountID, handle, wasAccount, wasHandle, wasSignedAtMicros, m.now())
 	if err != nil {
 		return nil, "", err
-	}
-	if m.people.Blocked(accountID) {
-		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
-			return nil, "", err
-		}
-		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
-			return nil, "", err
-		}
-		return nil, "", ErrBlocked
 	}
 	return macHandle, replacedHandle, nil
 }

@@ -506,6 +506,9 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		}
 		v := newDev(s, d, row.secretHash)
 		v.dirty = !unused // labd may have stopped mid-job
+		if d.BootID == "" {
+			v.enrolledWith = st.enrolledTokenFor(d.ID, d.Name)
+		}
 		s.devs[d.Name] = v
 		if l := s.screens(d.Name); len(l) > 0 {
 			v.screenAt, v.screenName = l[0].Time, l[0].Name
@@ -1253,7 +1256,7 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	var replacedHandle string
 	if grant != nil {
 		var serr error
-		macHandle, replacedHandle, serr = s.commitLendSignIn(deviceKey, grant, machineID)
+		macHandle, replacedHandle, serr = s.commitLendSignIn(d.ID, deviceKey, grant, machineID)
 		if serr != nil {
 			if rbErr := s.store.rollbackActivation(tokHash, keyHash, d.ID); rbErr != nil {
 				s.log.Printf("enrolling %s: rollback activation after sign-in error (%v): %v", d.Name, serr, rbErr)
@@ -1261,7 +1264,7 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 			s.refusedEnrollment(w, d.Name, serr)
 			return
 		}
-		if merr := s.store.markLendGrantCommitted(tokHash); merr != nil {
+		if merr := s.store.markLendGrantCommitted(tokHash, d.ID); merr != nil {
 			s.log.Printf("enrolling %s: mark lend grant committed: %v", d.Name, merr)
 		}
 	}

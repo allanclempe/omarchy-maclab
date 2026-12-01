@@ -266,21 +266,37 @@ func (s *store) activateAndSave(hash, keyHash string, now time.Time, d *api.Devi
 			}
 			return false, refuse(http.StatusForbidden, "This Volunteer lend token has no valid Machine-key grant (it expired or was revoked). Run lab lend again.")
 		}
+		if _, err := tx.Exec(`INSERT INTO lend_pending(device_id, token_hash, device_key, machine_id, account_id)
+			SELECT ?, token_hash, ?, machine_id, account_id FROM lend_grants WHERE token_hash=?`, d.ID, d.DeviceKey, hash); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
 }
 
 // markLendGrantCommitted marks a Volunteer lend enrollment complete after
-// reports.db has committed the matching Mac sign-in. The grant row stays until
-// spendTokens cleans it up on first check-in so enrollAgain can still verify
-// the Machine key's signature over the grant challenge.
-func (s *store) markLendGrantCommitted(hash string) error {
-	_, err := s.db.Exec(`UPDATE lend_grants SET committed=1 WHERE token_hash=?`, hash)
-	return err
+// reports.db has committed the matching Mac sign-in and removes its pending
+// recovery record. The lend_grants row stays until spendTokens cleans it up on
+// first check-in (or periodic expiry) so enrollAgain can still verify the
+// Machine key's signature over the grant challenge.
+func (s *store) markLendGrantCommitted(hash, deviceID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE lend_grants SET committed=1 WHERE token_hash=?`, hash); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // pendingLendGrant is an enrollment committed in labd.db whose reports.db
-// completion was not yet marked committed when labd stopped.
+// completion was not yet finalized when labd stopped. Stored in lend_pending
+// independently of tokens/lend_grants so token revocation never loses recovery.
 type pendingLendGrant struct {
 	TokenHash string
 	DeviceID  string
@@ -290,8 +306,7 @@ type pendingLendGrant struct {
 }
 
 func (s *store) pendingLendGrants() ([]pendingLendGrant, error) {
-	rows, err := s.db.Query(`SELECT token_hash, device_id, device_key, machine_id, account_id
-		FROM lend_grants WHERE device_id != '' AND committed = 0`)
+	rows, err := s.db.Query(`SELECT token_hash, device_id, device_key, machine_id, account_id FROM lend_pending`)
 	if err != nil {
 		return nil, err
 	}
@@ -305,6 +320,23 @@ func (s *store) pendingLendGrants() ([]pendingLendGrant, error) {
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// enrolledTokenFor recovers the enrollment token hash that created an
+// unchecked-in device so enrollAgain keeps working across labd restarts.
+func (s *store) enrolledTokenFor(deviceID, name string) string {
+	var hash string
+	if deviceID != "" {
+		if err := s.db.QueryRow(`SELECT token_hash FROM lend_grants WHERE device_id=? AND committed=1 LIMIT 1`, deviceID).Scan(&hash); err == nil && hash != "" {
+			return hash
+		}
+	}
+	if name != "" {
+		if err := s.db.QueryRow(`SELECT token_hash FROM tokens WHERE name=? AND activated_by!='' LIMIT 1`, name).Scan(&hash); err == nil && hash != "" {
+			return hash
+		}
+	}
+	return ""
 }
 
 // rollbackActivation undoes activateAndSave if atomic post-activation work
@@ -324,11 +356,14 @@ func (s *store) rollbackActivation(hash, keyHash, deviceID string) error {
 	if _, err := tx.Exec(`UPDATE lend_grants SET device_id='', device_key='', committed=0 WHERE token_hash=?`, hash); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
 // rollbackPendingLend undoes an uncommitted labd.db enrollment on startup when
-// reports.db never committed the matching Mac sign-in.
+// reports.db has no lend_receipts entry for deviceID.
 func (s *store) rollbackPendingLend(hash, deviceID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -342,6 +377,9 @@ func (s *store) rollbackPendingLend(hash, deviceID string) error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE lend_grants SET device_id='', device_key='', committed=0 WHERE token_hash=?`, hash); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
 		return err
 	}
 	return tx.Commit()

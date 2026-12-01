@@ -144,14 +144,19 @@ func (s *Server) changeWindowWith(v *dev, by Person, add, replaceAlways bool, r 
 	case v.d.Window != nil:
 		rules = slices.Clone(v.d.Window.Rules)
 	}
+	removedAlways := false
 	if add && replaceAlways && r != window.Always {
+		before := len(rules)
 		rules = slices.DeleteFunc(rules, func(x window.Rule) bool { return x == window.Always })
+		removedAlways = len(rules) < before
 	}
 	i := slices.Index(rules, r)
 	switch {
-	case add && i >= 0:
+	case add && i >= 0 && !removedAlways:
 		v.mu.Unlock()
 		return refuse(http.StatusConflict, "%s is already one of this Mac's windows.", r)
+	case add && i >= 0 && removedAlways:
+		// Replacing `always` with an already-listed narrower window keeps that window and removes `always`.
 	case !add && i < 0:
 		v.mu.Unlock()
 		return refuse(http.StatusConflict, "%s is not one of this Mac's windows.", r)

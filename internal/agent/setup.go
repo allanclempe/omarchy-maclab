@@ -516,7 +516,7 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 				uid = n
 			}
 		}
-		if err := recordWaitPID(waitPIDFile, o.WaitPID, uid, time.Now()); err != nil {
+		if err := recordWaitPID(waitPIDFile, cfg.DeviceID, o.WaitPID, uid, time.Now()); err != nil {
 			return err
 		}
 	}
