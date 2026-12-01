@@ -24,6 +24,10 @@ const (
 // It asks no lab and needs no login: the engine uploads and signs in by
 // itself, as omarchy-m-test does.
 func labTestCommand(goos string, engine []byte, getenv func(string) string, environ []string, lookPath func(string) (string, error), args []string) (argv, env []string, err error) {
+	return labTestCommandWithKey(goos, engine, getenv, environ, lookPath, "", args)
+}
+
+func labTestCommandWithKey(goos string, engine []byte, getenv func(string) string, environ []string, lookPath func(string) (string, error), keyPath string, args []string) (argv, env []string, err error) {
 	if goos != "linux" {
 		return nil, nil, errors.New(testOnMacOS)
 	}
@@ -42,13 +46,22 @@ func labTestCommand(goos string, engine []byte, getenv func(string) string, envi
 	if err != nil {
 		return nil, nil, err
 	}
-	return append([]string{python, prog}, args...), labtest.Env(environ, labtest.MachineKey(getenv)), nil
+	if keyPath == "" {
+		keyPath = labtest.MachineKey(getenv)
+	}
+	return append([]string{python, prog}, args...), labtest.Env(environ, keyPath), nil
 }
 
 // labTest runs the suite in lab's place, so that the engine has the
 // terminal, its signals and its exit status.
 func labTest(args []string) error {
-	argv, env, err := labTestCommand(runtime.GOOS, labtest.Engine, os.Getenv, os.Environ(), exec.LookPath, args)
+	return labTestWithKey(args, "")
+}
+
+// labTestWithKey runs the suite using keyPath as LAB_MACHINE_KEY (when non-empty),
+// preserving the exact enrolled Machine key across custom XDG_STATE_HOME settings.
+func labTestWithKey(args []string, keyPath string) error {
+	argv, env, err := labTestCommandWithKey(runtime.GOOS, labtest.Engine, os.Getenv, os.Environ(), exec.LookPath, keyPath, args)
 	if err != nil {
 		return err
 	}

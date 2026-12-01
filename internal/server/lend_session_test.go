@@ -14,6 +14,7 @@ import (
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/reports"
 	"github.com/omacom/omarchy-maclab/internal/sshsig"
+	"github.com/omacom/omarchy-maclab/internal/window"
 )
 
 func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
@@ -86,9 +87,27 @@ func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
 	if h.Handle != "edith" || h.State != reports.HandleValidated {
 		t.Fatalf("Mac handle = %+v, want validated @edith", h)
 	}
-	// Used grant is cleaned up after commit.
+	// Grant stays committed through the pre-check-in retry window so enrollAgain
+	// verifies the full signature, and is cleaned up on first check-in.
+	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ? AND committed = 1`, hashSecret(st.Token)); n != 1 {
+		t.Errorf("expected committed lend_grant during retry window, got %d", n)
+	}
+	// Retry with tampered signature must be refused, while valid signature succeeds.
+	badRetry, _ := json.Marshal(api.EnrollRequest{
+		Token: st.Token, ActivationKey: keyA, TermsSHA256: termsSum(),
+		SignIn: &api.SignInProof{PublicKey: proof.PublicKey, Signature: "tampered"},
+	})
+	if rw := l.asMac("POST", "/api/agent/enroll", "", string(badRetry)); rw.Code != http.StatusForbidden {
+		t.Fatalf("enrollAgain with tampered signature: %d %s", rw.Code, rw.Body)
+	}
+	if rw := l.asMac("POST", "/api/agent/enroll", "", string(okBody)); rw.Code != http.StatusOK {
+		t.Fatalf("enrollAgain with valid signature: %d %s", rw.Code, rw.Body)
+	}
+	if err := l.s.store.spendTokens("edith-m1"); err != nil {
+		t.Fatalf("spendTokens: %v", err)
+	}
 	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ?`, hashSecret(st.Token)); n != 0 {
-		t.Errorf("lend_grant not deleted after enrollment (%d)", n)
+		t.Errorf("lend_grant not deleted after first check-in spendTokens (%d)", n)
 	}
 
 	// 2. External volunteer lends a brand-new uncatalogued board: falls back to raw board id, arrives not_on_team.
@@ -271,5 +290,145 @@ func TestLabLendCancelExpiryPreviewAndNoURLSecret(t *testing.T) {
 	body, _ := json.Marshal(api.LendStartRequest{Compatible: []string{"apple," + lendModelID}, MachinePublicKey: sshsig.PublicKey(pub)})
 	if w := lp.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusForbidden {
 		t.Errorf("Preview POST /api/lend/start: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestLabLendCrashReconciliationAndWithdrawnRequest(t *testing.T) {
+	l, _ := lendLab(t)
+	ravi := l.signedIn(maintainerID)
+	ravi.did("/people/mark", "handle", "edith", "as", "m-team")
+	edith := l.signedIn(edithID)
+	linus := l.signedIn(linusID)
+
+	// 1. Withdrawn Request to lend still resolves terminal as request_needed.
+	linus.did("/lend/request", "model", lendModelID, "note", "testing")
+	linus.did("/lend/request/withdraw", "sure", "yes")
+	startW, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	w := linus.post("/lend/confirm", "code", startW.Code)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `action="/lend/request"`) {
+		t.Fatalf("withdrawn request confirm page: %d %s", w.Code, w.Body.String())
+	}
+	if st := l.pollLend(startW.ID); st.State != api.LendStateRequestNeeded {
+		t.Fatalf("withdrawn request left terminal in %+v, want request_needed", st)
+	}
+
+	// 2. Crash Case A: labd.db committed device + lend_grant(committed=0), reports.db did NOT commit.
+	startA, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	if w := edith.post("/lend/confirm/approve", "code", startA.Code, "name", "crash-rollback", "accept_terms", termsSum()); w.Code != http.StatusOK {
+		t.Fatalf("approve crash-rollback: %d", w.Code)
+	}
+	stA := l.pollLend(startA.ID)
+	tokHashA := hashSecret(stA.Token)
+	tsA, err := l.s.store.tokenState(tokHashA, l.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	devA := api.Device{ID: "d-crasha", Name: "crash-rollback", Model: api.ModelLaptop, DeviceKey: reports.NewDeviceKey(),
+		Enrollment: api.Enrollment{Kind: api.KindVolunteer, VolunteerID: edithID}, Volunteer: true}
+	if ok, err := l.s.store.activateAndSave(tokHashA, hashSecret(keyA), l.clock.Now(), &devA, hashSecret("secA"), tsA, l.s.cfg.Admins); err != nil || !ok {
+		t.Fatalf("activateAndSave A: ok=%v err=%v", ok, err)
+	}
+	if err := l.s.reconcilePendingLends(); err != nil {
+		t.Fatalf("reconcilePendingLends A: %v", err)
+	}
+	if n := l.count(`SELECT count(*) FROM devices WHERE id = 'd-crasha'`); n != 0 {
+		t.Errorf("uncommitted crash-rollback device was not removed (count=%d)", n)
+	}
+	if n := l.count(`SELECT count(*) FROM tokens WHERE token_hash = ? AND activated_by = ''`, tokHashA); n != 1 {
+		t.Errorf("token activation was not reset on rollback")
+	}
+
+	// 3. Crash Case B: both labd.db and reports.db committed, crash before markLendGrantCommitted.
+	grantA, err := l.s.store.lendGrant(tokHashA, l.clock.Now())
+	if err != nil || grantA == nil {
+		t.Fatalf("reload grant A: %v %+v", err, grantA)
+	}
+	tsA, _ = l.s.store.tokenState(tokHashA, l.clock.Now())
+	devB := api.Device{ID: "d-crashb", Name: "crash-commit", Model: api.ModelLaptop, DeviceKey: reports.NewDeviceKey(),
+		MachineID: grantA.MachineID, Enrollment: api.Enrollment{Kind: api.KindVolunteer, VolunteerID: edithID}, Volunteer: true}
+	if ok, err := l.s.store.activateAndSave(tokHashA, hashSecret(keyA), l.clock.Now(), &devB, hashSecret("secB"), tsA, l.s.cfg.Admins); err != nil || !ok {
+		t.Fatalf("activateAndSave B: ok=%v err=%v", ok, err)
+	}
+	if _, _, err := l.s.macSignIns.SignInLend(devB.DeviceKey, grantA.MachineID, grantA.AccountID, grantA.Handle, 0, "", 0); err != nil {
+		t.Fatalf("SignInLend B: %v", err)
+	}
+	if err := l.s.reconcilePendingLends(); err != nil {
+		t.Fatalf("reconcilePendingLends B: %v", err)
+	}
+	if n := l.count(`SELECT count(*) FROM devices WHERE id = 'd-crashb'`); n != 1 {
+		t.Errorf("committed device was wrongly rolled back (count=%d)", n)
+	}
+	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ? AND committed = 1`, tokHashA); n != 1 {
+		t.Errorf("committed grant was not marked committed=1")
+	}
+}
+
+func TestLabLendOldAgentVersionUnprovedTTLAndValidPollUnderRefusals(t *testing.T) {
+	// 1. Old agent version (< 0.13.0) fails cleanly at /api/lend/start.
+	oldLab, _ := lendLab(t)
+	oldLab.s.cfg.LabAgent = "0.12.0"
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	body, _ := json.Marshal(api.LendStartRequest{Compatible: []string{"apple," + lendModelID}, MachinePublicKey: sshsig.PublicKey(pub)})
+	if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "0.13.0") {
+		t.Fatalf("old agent version start: %d %s", w.Code, w.Body)
+	}
+
+	// 2. Unproved sessions expire after unprovedSessionTTL (30s) rather than 10m.
+	l, _ := lendLab(t)
+	w := l.asMac("POST", "/api/lend/start", "", string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("start unproved: %d %s", w.Code, w.Body)
+	}
+	var unproved api.LendStart
+	json.Unmarshal(w.Body.Bytes(), &unproved)
+	l.clock.Advance(31 * time.Second)
+	if pw := l.asMac("GET", "/api/lend/session?wait=0", unproved.ID, ""); pw.Code != http.StatusNotFound {
+		t.Fatalf("unproved session after 31s: %d %s, want 404", pw.Code, pw.Body)
+	}
+
+	// 3. Valid proved session poll is NOT blocked by unrelated refusals from the same IP.
+	start, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	for i := 0; i < 40; i++ {
+		_ = l.asMac("GET", "/api/lend/session?wait=0", "wrong-session-id", "")
+	}
+	if pw := l.asMac("GET", "/api/lend/session?wait=0", start.ID, ""); pw.Code != http.StatusOK {
+		t.Fatalf("valid poll blocked by unrelated NAT refusals: %d %s", pw.Code, pw.Body)
+	}
+}
+
+func TestMyMacsReplaceAlwaysWindow(t *testing.T) {
+	l, _ := lendLab(t)
+	ravi := l.signedIn(maintainerID)
+	ravi.did("/people/mark", "handle", "grace", "as", "invite")
+	grace := l.signedIn(graceID)
+
+	start, proof := l.startLend([]string{"apple," + lendModelID}, true)
+	if w := grace.post("/lend/confirm/approve", "code", start.Code, "name", "grace-m1", "accept_terms", termsSum()); w.Code != http.StatusOK {
+		t.Fatalf("approve: %d", w.Code)
+	}
+	st := l.pollLend(start.ID)
+	okBody, _ := json.Marshal(api.EnrollRequest{Token: st.Token, ActivationKey: keyA, TermsSHA256: termsSum(), SignIn: proof})
+	if ew := l.asMac("POST", "/api/agent/enroll", "", string(okBody)); ew.Code != http.StatusOK {
+		t.Fatalf("enroll: %d %s", ew.Code, ew.Body)
+	}
+	// Simulate the Mac arriving with `always` open.
+	v := l.s.dev("grace-m1")
+	v.mu.Lock()
+	v.d.Window = &window.Settings{Rules: []window.Rule{window.Always}}
+	v.mu.Unlock()
+
+	// My Macs offers the one-click replace-always button.
+	page := grace.do("GET", "/my-macs", "").Body.String()
+	if !strings.Contains(page, `name="replace_always"`) {
+		t.Fatalf("My Macs missing replace_always control when Mac has always:\n%s", page)
+	}
+	// Narrowing with replace_always=yes replaces `always` with the requested hours in one click.
+	w := grace.post("/my-macs/grace-m1/window", "days", "mon-fri", "from", "19:00", "to", "07:00", "replace_always", "yes")
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("replace_always post: %d %s", w.Code, w.Body)
+	}
+	d := v.snapshot()
+	if d.WindowWanted == nil || len(d.WindowWanted.Rules) != 1 || d.WindowWanted.Rules[0] == window.Always {
+		t.Fatalf("WindowWanted = %+v, want only mon-fri 19:00-07:00 without always", d.WindowWanted)
 	}
 }

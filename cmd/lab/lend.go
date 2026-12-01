@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"rsc.io/qr"
@@ -38,16 +39,30 @@ var lendPollWait = 25 * time.Second
 // lendRetryBase is the initial backoff on a transient poll/tunnel error.
 var lendRetryBase = time.Second
 
+type sudoSetupRequest struct {
+	AgentPath        string
+	SigPath          string
+	PayloadPath      string
+	Payload          string // raw JSON for unit test inspection; production runSudoSetup reads PayloadPath
+	ReleaseKey       string
+	ReleaseSigner    string
+	ReleaseNamespace string
+	ExpectedSHA256   string
+	Args             []string
+}
+
 type lendEnv struct {
 	getenv     func(string) string
 	precheck   func(server string) agent.UnprivilegedCheck
-	checkTTY   func() error
-	checkPy    func() error
+	checkTTY   func(needTTY bool) error
+	checkTest  func() error
 	ensureKey  func(getenv func(string) string) (string, ed25519.PrivateKey, string, error)
-	runSetup   func(ctx context.Context, agentBin string, args []string, stdinPayload string) error
-	runLabTest func(args []string) error
+	stateDir   func(getenv func(string) string) string
+	runSetup   func(ctx context.Context, req sudoSetupRequest) error
+	runLabTest func(args []string, keyPath string) error
 	releaseKey string
 	pid        int
+	now        func() time.Time
 	out        io.Writer
 	errw       io.Writer
 }
@@ -57,9 +72,12 @@ func defaultLendEnv() lendEnv {
 		getenv:   os.Getenv,
 		precheck: agent.UnprivilegedPrecheck,
 		checkTTY: checkLendInteractive,
-		checkPy: func() error {
+		checkTest: func() error {
+			if len(labtest.Engine) == 0 {
+				return errors.New(testNoEngine)
+			}
 			if _, err := exec.LookPath("python3"); err != nil {
-				return errors.New("lab test needs python3, which isn't installed. Install it with: sudo pacman -S python")
+				return errors.New(testNoPython)
 			}
 			return nil
 		},
@@ -69,19 +87,37 @@ func defaultLendEnv() lendEnv {
 			}
 			return labtest.EnsureMachineKey(getenv)
 		},
+		stateDir:   defaultLendStateDir,
 		runSetup:   runSudoSetup,
-		runLabTest: labTest,
+		runLabTest: labTestWithKey,
 		releaseKey: agent.ReleaseKey,
 		pid:        os.Getpid(),
+		now:        time.Now,
 		out:        os.Stdout,
 		errw:       os.Stderr,
 	}
 }
 
-func checkLendInteractive() error {
+func defaultLendStateDir(getenv func(string) string) string {
+	if u, err := user.Current(); err == nil && filepath.IsAbs(u.HomeDir) {
+		return filepath.Join(u.HomeDir, ".local", "state", "lab")
+	}
+	if s := getenv("XDG_STATE_HOME"); filepath.IsAbs(s) {
+		return filepath.Join(s, "lab")
+	}
+	if h := getenv("HOME"); filepath.IsAbs(h) {
+		return filepath.Join(h, ".local", "state", "lab")
+	}
+	return ""
+}
+
+func checkLendInteractive(needTTY bool) error {
 	if f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
 		f.Close()
 		return nil
+	}
+	if needTTY {
+		return errors.New("moving this Mac from another lab needs an interactive terminal to confirm (over SSH, connect with ssh -t)")
 	}
 	// Non-PTY SSH can still succeed if passwordless sudo is configured and
 	// this Mac is not moving from another lab.
@@ -91,11 +127,115 @@ func checkLendInteractive() error {
 	return errors.New("lab lend needs an interactive terminal for sudo (over SSH, connect with ssh -t)")
 }
 
+type pendingLendRecord struct {
+	Server      string          `json:"server"`
+	Name        string          `json:"name"`
+	Token       string          `json:"token"`
+	TermsSHA256 string          `json:"terms_sha256"`
+	Handle      string          `json:"handle,omitempty"`
+	SignIn      api.SignInProof `json:"sign_in"`
+	Expires     time.Time       `json:"expires"`
+}
+
+func pendingLendPath(env lendEnv) string {
+	if env.stateDir == nil {
+		return ""
+	}
+	dir := env.stateDir(env.getenv)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "pending-lend.json")
+}
+
+func loadPendingLend(path, server, pubKey string, now time.Time) *pendingLendRecord {
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 16<<10 {
+		return nil
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		return nil
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 16<<10))
+	if err != nil {
+		return nil
+	}
+	var rec pendingLendRecord
+	if json.Unmarshal(b, &rec) != nil || rec.Token == "" || rec.TermsSHA256 == "" {
+		return nil
+	}
+	if strings.TrimRight(rec.Server, "/") != strings.TrimRight(server, "/") {
+		return nil
+	}
+	if rec.SignIn.PublicKey != pubKey || rec.SignIn.Signature == "" {
+		return nil
+	}
+	if !rec.Expires.IsZero() && now.After(rec.Expires) {
+		_ = os.Remove(path)
+		return nil
+	}
+	return &rec
+}
+
+func savePendingLend(path string, rec pendingLendRecord) {
+	if path == "" {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".pending-lend-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
 func labLend(ctx context.Context, args []string) error {
 	return runLabLend(ctx, args, defaultLendEnv())
 }
 
 func runLabLend(ctx context.Context, args []string, env lendEnv) error {
+	if env.now == nil {
+		env.now = time.Now
+	}
 	fs := flag.NewFlagSet("lend", flag.ContinueOnError)
 	fs.SetOutput(env.errw)
 	serverFlag := fs.String("server", "", "the Lab address (default "+defaultLendServer+")")
@@ -147,26 +287,26 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		fmt.Fprintf(env.errw, "This Mac cannot be lent to the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.\n", strings.Join(pre.Stops, "\n  - "))
 		if *andTest {
 			fmt.Fprintln(env.out, "\nContinuing to lab test...")
-			return env.runLabTest(nil)
+			return env.runLabTest(nil, "")
 		}
 		return errors.New("pre-check failed")
 	}
 	if env.checkTTY != nil {
-		if err := env.checkTTY(); err != nil {
+		if err := env.checkTTY(pre.OtherLab); err != nil {
 			if *andTest {
 				fmt.Fprintf(env.errw, "%v\nContinuing to lab test...\n", err)
-				return env.runLabTest(nil)
+				return env.runLabTest(nil, "")
 			}
 			return err
 		}
 	}
-	if *andTest && env.checkPy != nil {
-		if err := env.checkPy(); err != nil {
+	if *andTest && env.checkTest != nil {
+		if err := env.checkTest(); err != nil {
 			return err
 		}
 	}
 
-	_, privKey, pubKey, err := env.ensureKey(env.getenv)
+	keyPath, privKey, pubKey, err := env.ensureKey(env.getenv)
 	if err != nil {
 		return fmt.Errorf("Machine key: %w", err)
 	}
@@ -174,6 +314,41 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	httpClient, err := policy.Client(60 * time.Second)
 	if err != nil {
 		return err
+	}
+
+	// If an earlier run was approved in the browser and then interrupted
+	// before setup finished, resume with the saved token and proof before
+	// asking the user to pair again.
+	pendingFile := pendingLendPath(env)
+	if rec := loadPendingLend(pendingFile, server, pubKey, env.now()); rec != nil {
+		fmt.Fprintf(env.out, "Resuming interrupted lending for %s...\n", rec.Name)
+		st := api.LendStatus{
+			State:       api.LendStateApproved,
+			Name:        rec.Name,
+			Token:       rec.Token,
+			TermsSHA256: rec.TermsSHA256,
+			Handle:      rec.Handle,
+			Expires:     rec.Expires,
+		}
+		err := finishLendSetup(ctx, httpClient, server, st, rec.SignIn, *caFile, *allowPlain, *andTest, env)
+		if err == nil {
+			if pendingFile != "" {
+				_ = os.Remove(pendingFile)
+			}
+			if *andTest {
+				fmt.Fprintln(env.out, "Starting lab test (lab-agent will check in once the test finishes)...")
+				return env.runLabTest(nil, keyPath)
+			}
+			return nil
+		}
+		if errors.Is(err, errLendTokenDead) {
+			if pendingFile != "" {
+				_ = os.Remove(pendingFile)
+			}
+			fmt.Fprintln(env.out, "Previous pending approval expired or was already used; starting a fresh confirmation...")
+		} else {
+			return err
+		}
 	}
 
 	start, err := lendStartSession(ctx, httpClient, server, api.LendStartRequest{
@@ -210,14 +385,14 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		fmt.Fprintln(env.out, st.Message)
 		if *andTest {
 			fmt.Fprintln(env.out, "Continuing to lab test...")
-			return env.runLabTest(nil)
+			return env.runLabTest(nil, keyPath)
 		}
 		return nil
 	case api.LendStateRefused:
 		if *andTest {
 			fmt.Fprintln(env.out, st.Message)
 			fmt.Fprintln(env.out, "Continuing to lab test...")
-			return env.runLabTest(nil)
+			return env.runLabTest(nil, keyPath)
 		}
 		return errors.New(st.Message)
 	case api.LendStateApproved:
@@ -228,15 +403,32 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	if st.Message != "" {
 		fmt.Fprintln(env.out, st.Message)
 	}
+	savePendingLend(pendingFile, pendingLendRecord{
+		Server:      server,
+		Name:        st.Name,
+		Token:       st.Token,
+		TermsSHA256: st.TermsSHA256,
+		Handle:      st.Handle,
+		SignIn:      proof,
+		Expires:     st.Expires,
+	})
 	if err := finishLendSetup(ctx, httpClient, server, st, proof, *caFile, *allowPlain, *andTest, env); err != nil {
+		if errors.Is(err, errLendTokenDead) && pendingFile != "" {
+			_ = os.Remove(pendingFile)
+		}
 		return err
+	}
+	if pendingFile != "" {
+		_ = os.Remove(pendingFile)
 	}
 	if *andTest {
 		fmt.Fprintln(env.out, "Starting lab test (lab-agent will check in once the test finishes)...")
-		return env.runLabTest(nil)
+		return env.runLabTest(nil, keyPath)
 	}
 	return nil
 }
+
+var errLendTokenDead = errors.New("enrollment token expired or already used")
 
 func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.LendStatus, proof api.SignInProof, caFile string, allowPlain, andTest bool, env lendEnv) error {
 	if strings.TrimSpace(env.releaseKey) == "" {
@@ -288,6 +480,10 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	if err != nil {
 		return err
 	}
+	payloadPath := filepath.Join(dir, "lend-payload.json")
+	if err := os.WriteFile(payloadPath, append(stdinPayload, '\n'), 0o600); err != nil {
+		return err
+	}
 
 	setupArgs := []string{
 		"setup",
@@ -307,12 +503,79 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	if andTest && env.pid > 0 {
 		setupArgs = append(setupArgs, "--wait-pid", strconv.Itoa(env.pid))
 	}
-	return env.runSetup(ctx, agentPath, setupArgs, string(stdinPayload))
+	return env.runSetup(ctx, sudoSetupRequest{
+		AgentPath:        agentPath,
+		SigPath:          sigPath,
+		PayloadPath:      payloadPath,
+		Payload:          string(stdinPayload),
+		ReleaseKey:       env.releaseKey,
+		ReleaseSigner:    agent.ReleaseSigner,
+		ReleaseNamespace: agent.ReleaseNamespace,
+		ExpectedSHA256:   expectedSHA,
+		Args:             setupArgs,
+	})
 }
 
-func runSudoSetup(ctx context.Context, agentBin string, args []string, stdinPayload string) error {
-	cmd := exec.CommandContext(ctx, "sudo", append([]string{agentBin}, args...)...)
-	cmd.Stdin = strings.NewReader(stdinPayload + "\n")
+// rootStageScript runs as root under sudo BEFORE executing a single byte of
+// lab-agent: it copies lab-agent, its signature, and the lend secret payload
+// into a root-owned 0700 directory under /run (rejecting symlinks and oversize
+// inputs), verifies BOTH the exact SHA-256 digest and the OpenSSH release
+// signature on the root-owned copy using ssh-keygen -Y verify against the
+// compiled-in release key, and only then runs the root-owned lab-agent reading
+// the secret payload directly from the root-owned 0600 file (keeping secrets
+// out of sudo's stdin I/O audit stream).
+const rootStageScript = `set -eu
+umask 077
+agent_src=$1; sig_src=$2; payload_src=$3
+signer=$4; ns=$5; pubkey=$6; want_sha=$7
+shift 7
+stage=$(mktemp -d /run/lab-agent-stage.XXXXXX)
+trap 'rm -rf "$stage"' EXIT INT TERM
+chmod 700 "$stage"
+copy_reg() {
+  src=$1; dst=$2; mode=$3; max=$4
+  if [ -L "$src" ] || [ ! -f "$src" ]; then
+    echo "refused: staged input is not a regular file" >&2
+    exit 1
+  fi
+  cp -P -- "$src" "$dst"
+  if [ -L "$dst" ] || [ ! -f "$dst" ]; then
+    echo "refused: copied input is not a regular file" >&2
+    exit 1
+  fi
+  sz=$(wc -c < "$dst")
+  if [ "$sz" -gt "$max" ]; then
+    echo "refused: staged input exceeds size limit" >&2
+    exit 1
+  fi
+  chmod "$mode" "$dst"
+}
+copy_reg "$agent_src" "$stage/lab-agent" 500 134217728
+copy_reg "$sig_src" "$stage/lab-agent.sig" 400 16384
+copy_reg "$payload_src" "$stage/payload.json" 600 16384
+got_sha=$(sha256sum "$stage/lab-agent" | awk '{print $1}')
+if [ "$got_sha" != "$want_sha" ]; then
+  echo "refused: lab-agent digest changed before execution" >&2
+  exit 1
+fi
+printf '%s namespaces="%s" %s\n' "$signer" "$ns" "$pubkey" > "$stage/signers"
+chmod 400 "$stage/signers"
+if ! ssh-keygen -Y verify -f "$stage/signers" -I "$signer" -n "$ns" -s "$stage/lab-agent.sig" < "$stage/lab-agent" >/dev/null 2>&1; then
+  echo "refused: lab-agent signature did not verify as root" >&2
+  exit 1
+fi
+"$stage/lab-agent" "$@" < "$stage/payload.json"
+`
+
+func runSudoSetup(ctx context.Context, req sudoSetupRequest) error {
+	cmdArgs := []string{
+		"--", "/bin/sh", "-c", rootStageScript, "lab-lend-stage",
+		req.AgentPath, req.SigPath, req.PayloadPath,
+		req.ReleaseSigner, req.ReleaseNamespace, req.ReleaseKey, req.ExpectedSHA256,
+	}
+	cmdArgs = append(cmdArgs, req.Args...)
+	cmd := exec.CommandContext(ctx, "sudo", cmdArgs...)
+	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -488,7 +751,11 @@ func downloadWithToken(ctx context.Context, c *http.Client, target, token, dst s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errors.New(readLendError(resp))
+		msg := readLendError(resp)
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w: %s", errLendTokenDead, msg)
+		}
+		return errors.New(msg)
 	}
 	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {

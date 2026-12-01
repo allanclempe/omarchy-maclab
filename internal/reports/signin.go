@@ -192,24 +192,25 @@ func (s *Store) signInFromLab(deviceKey, machineID string, accountID int64, hand
 }
 
 // signInLend ensures the Mac's handle row, ties machineID as its current key,
-// and signs machineID in as (accountID, handle) in one transaction. When
+// signs machineID in as (accountID, handle), and reads back the settled
+// MacHandle in ONE transaction so no post-commit read can fail. When
 // machineID is already signed in as another account, it succeeds only if that
 // sign-in still matches (wasAccount, wasHandle, wasSignedAtMicros) so
 // browser replacement consent is bound to the exact sign-in shown.
-func (s *Store) signInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64, at time.Time) (*SignIn, string, error) {
+func (s *Store) signInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64, at time.Time) (*SignIn, *MacHandle, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	defer tx.Rollback()
 	existing, err := scanSignIn(tx.QueryRow(`SELECT `+signInColumns+` FROM mac_sign_ins WHERE machine_id = ?`, machineID))
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	replacedHandle := ""
 	if existing != nil && existing.AccountID != accountID {
 		if wasAccount == 0 || existing.AccountID != wasAccount || existing.Handle != wasHandle || existing.At.UnixMicro() != wasSignedAtMicros {
-			return nil, "", ErrHandleChanged
+			return nil, nil, "", ErrHandleChanged
 		}
 		replacedHandle = existing.Handle
 	}
@@ -219,28 +220,32 @@ func (s *Store) signInLend(deviceKey, machineID string, accountID int64, handle 
 			account_id = coalesce(mac_handles.account_id, excluded.account_id), handle = coalesce(mac_handles.handle, excluded.handle),
 			updated_at = excluded.updated_at
 		WHERE mac_handles.standalone = 1`, deviceKey, account, name, at.UnixMicro()); err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	ok, err := s.addMachineKeyIn(tx, deviceKey, machineID, at, true)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	if !ok {
-		return nil, "", ErrAnotherMacsKey
+		return nil, nil, "", ErrAnotherMacsKey
 	}
 	signIn, _, err := s.signInIn(tx, machineID, accountID, handle, at)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	if _, err := tx.Exec(`UPDATE mac_handle_keys SET used_at = 1 + (SELECT max(max(k.used_at, coalesce(s.updated_at, 0)))
 		FROM mac_handle_keys k LEFT JOIN mac_sign_ins s ON s.machine_id = k.machine_id WHERE k.device_key = ?)
 		WHERE machine_id = ?`, deviceKey, machineID); err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	if _, err := s.settle(tx, deviceKey, at); err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	return signIn, replacedHandle, tx.Commit()
+	macHandle, err := handleIn(tx, deviceKey)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return signIn, macHandle, replacedHandle, tx.Commit()
 }
 
 // SignInOf is the sign-in of the Mac with that machine id, nil for none.
@@ -578,30 +583,31 @@ func (m *MacSignIns) SignInFromLab(deviceKey, machineID string, accountID int64,
 }
 
 // SignInLend atomically creates/adopts the Mac handle row for deviceKey, ties
-// machineID, and signs it in as (accountID, handle), enforcing exact
-// replacement consent when machineID is currently signed in as another account.
-func (m *MacSignIns) SignInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64) (verified bool, replacedHandle string, err error) {
+// machineID, signs it in as (accountID, handle), and returns the settled
+// MacHandle from the same transaction, enforcing exact replacement consent
+// when machineID is currently signed in as another account.
+func (m *MacSignIns) SignInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64) (macHandle *MacHandle, replacedHandle string, err error) {
 	blocked, err := m.people.Know(accountID, handle)
 	if err != nil {
-		return false, "", err
+		return nil, "", err
 	}
 	if blocked {
-		return false, "", ErrBlocked
+		return nil, "", ErrBlocked
 	}
-	signIn, replacedHandle, err := m.store.signInLend(deviceKey, machineID, accountID, handle, wasAccount, wasHandle, wasSignedAtMicros, m.now())
+	signIn, macHandle, replacedHandle, err := m.store.signInLend(deviceKey, machineID, accountID, handle, wasAccount, wasHandle, wasSignedAtMicros, m.now())
 	if err != nil {
-		return false, "", err
+		return nil, "", err
 	}
 	if m.people.Blocked(accountID) {
 		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
-			return false, "", err
+			return nil, "", err
 		}
 		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
-			return false, "", err
+			return nil, "", err
 		}
-		return false, "", ErrBlocked
+		return nil, "", ErrBlocked
 	}
-	return m.people.OnMTeam(accountID), replacedHandle, nil
+	return macHandle, replacedHandle, nil
 }
 
 // NamespaceLabSignIn is the SSHSIG namespace of what lab-agent signs for

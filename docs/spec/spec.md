@@ -99,7 +99,7 @@ One exception to rule 1: nobody, a Maintainer included, runs `lab exec` without 
 ### Kinds of Mac
 
 - A **Lab-owned Mac** has no Volunteer; Maintainers keep it. At the start: the M1 Pro (`m1-pro`, unencrypted) and the M2 Max (`m2-max`, LUKS with `lab-only-autounlock`). ("Moving the fleet"; "Out-of-band wiring")
-- A **Volunteer's Mac** belongs to exactly one person, by account id, and is a Test machine: a Mac with nothing on it, in Omarchy or in macOS, that its Volunteer cannot afford to lose or to have read. Software cannot check that; the typed `yes` covers it. A Mac its owner uses daily is not welcome. ("Data and identity"; "Terms and privacy")
+- A **Volunteer's Mac** belongs to exactly one person, by account id, and is a Test machine: a Mac with nothing on it, in Omarchy or in macOS, that its Volunteer cannot afford to lose or to have read. Software cannot check that; the explicit confirmation and terms acceptance on `/lend/confirm` covers it. A Mac its owner uses daily is not welcome. ("Data and identity"; "Terms and privacy")
 - A Mac is in one lab at a time. ("Moving the fleet")
 
 ### Volunteering: the flow
@@ -864,7 +864,7 @@ A Retired Mac's name is left as it was typed. The lines the People record and "A
 
 ### The Volunteer's terms
 
-One line, dated 2026-11-17 (the owner's decision of 2026-11-17, replacing the eight-point terms of 2026-11-14). Join shows it and asks `Type yes:`; `/terms` shows it with its date, and "Lend a Mac" shows it in place of the old text and its sha256. The yes is recorded as before: the account, the Mac, the time and the sha256 of the text. Since the text changed, every enrolled Volunteer is asked again on My Macs (decision 7).
+One line, dated 2026-11-17 (the owner's decision of 2026-11-17, replacing the eight-point terms of 2026-11-14). `lab lend` shows it on `/lend/confirm` with an explicit checkbox and approval button (while `lab enroll` for a Lab-owned Mac still asks `Type yes:` on the terminal); `/terms` shows it with its date, and "Lend a Mac" shows it in place of the old text and its sha256. Acceptance is recorded as before: the account, the Mac, the time and the sha256 of the text. Since the text changed, every enrolled Volunteer is asked again on My Macs (decision 7).
 
 ```
 This Mac is for testing: the lab may install anything on it and run any test, and its data may be lost.

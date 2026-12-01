@@ -486,15 +486,7 @@ func (l lends) Count() int {
 
 // lendsOf is what p lends and the cap it counts toward.
 func (s *Server) lendsOf(p Person) (lends, error) {
-	return s.lendsOfWith(p, s.macsLentBy(p.AccountID))
-}
-
-func (s *Server) lendsOfLocked(p Person) (lends, error) {
-	return s.lendsOfWith(p, s.macsLentByLocked(p.AccountID))
-}
-
-func (s *Server) lendsOfWith(p Person, macs []string) (lends, error) {
-	l := lends{Macs: macs}
+	l := lends{Macs: s.macsLentBy(p.AccountID)}
 	var err error
 	if l.Unused, err = s.store.unusedJoinCommand(p.AccountID, s.now()); err != nil {
 		return l, err
@@ -785,24 +777,11 @@ func (s *Server) joinCommandLoop() {
 // the name was taken since the Join command was made. A Lab-owned Mac's token
 // asks that whoever made it is still a Maintainer, and meets the last.
 func (s *Server) mayEnroll(t *tokenState) error {
-	return s.mayEnrollWith(t, false)
-}
-
-// mayEnrollLocked is mayEnroll with s.mu already held.
-func (s *Server) mayEnrollLocked(t *tokenState) error {
-	return s.mayEnrollWith(t, true)
-}
-
-func (s *Server) mayEnrollWith(t *tokenState, muHeld bool) error {
-	getPerson := s.person
-	if muHeld {
-		getPerson = s.personLocked
-	}
 	if t.VolunteerID != 0 {
 		if s.asksToBeForgotten(t.VolunteerID) {
 			return refuse(http.StatusConflict, "You asked to be forgotten: you cannot lend a Mac.")
 		}
-		p, err := getPerson(t.VolunteerID)
+		p, err := s.person(t.VolunteerID)
 		switch {
 		case err != nil:
 			return refuse(http.StatusForbidden, "The person who made this Join command is not known to the lab any more.")
@@ -811,12 +790,7 @@ func (s *Server) mayEnrollWith(t *tokenState, muHeld bool) error {
 		case !p.MayLend():
 			return refuse(http.StatusForbidden, "The person who made this Join command no longer has leave to lend.")
 		}
-		var l lends
-		if muHeld {
-			l, err = s.lendsOfLocked(p)
-		} else {
-			l, err = s.lendsOf(p)
-		}
+		l, err := s.lendsOf(p)
 		if err != nil {
 			return err
 		}
@@ -824,18 +798,12 @@ func (s *Server) mayEnrollWith(t *tokenState, muHeld bool) error {
 			return refuse(http.StatusConflict, "Cap reached: you lend %d Macs, which is your cap. One has to Leave first, or a Maintainer raises your cap.", len(l.Macs))
 		}
 	} else if t.MadeBy != 0 {
-		if p, err := getPerson(t.MadeBy); err != nil || p.Blocked || !p.isMaintainer() {
+		if p, err := s.person(t.MadeBy); err != nil || p.Blocked || !p.isMaintainer() {
 			return refuse(http.StatusForbidden, "The person who made this Join command is no longer a Maintainer.")
 		}
 	}
-	var taken bool
-	if muHeld {
-		_, taken = s.devs[t.Name]
-	} else {
-		taken = s.dev(t.Name) != nil
-	}
-	if taken {
-		return refuse(http.StatusConflict, "Name taken: a Mac called %s is in the lab already. Make a new Join command with another name.", t.Name)
+	if s.dev(t.Name) != nil {
+		return refuse(http.StatusConflict, "Name taken: a Mac called %s is in the lab already. Choose another name.", t.Name)
 	}
 	return nil
 }

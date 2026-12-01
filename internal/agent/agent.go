@@ -32,7 +32,7 @@ import (
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
 )
 
-const Version = "0.12.0"
+const Version = "0.13.0"
 
 type Config struct {
 	Server   string `json:"server"`

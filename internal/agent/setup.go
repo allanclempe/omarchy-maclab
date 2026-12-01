@@ -95,6 +95,7 @@ type SetupOptions struct {
 	// making any changes, and install those exact bytes without reopening a
 	// user-controlled path.
 	ExpectedSHA256 string
+	verifiedSelf   []byte
 	TTY            io.ReadWriter
 	// Mac is the Mac to set up; nil is this one.
 	Mac SetupMac
@@ -187,16 +188,28 @@ func Setup(ctx context.Context, o SetupOptions) error {
 		o.Log = func(string, ...any) {}
 	}
 	say := o.Log
-	m := o.Mac
-	if m == nil {
-		guiUser, err := resolveDesktopUser(o.GUIUser)
+	realLinux := o.Mac == nil
+	if o.ExpectedSHA256 != "" && realLinux {
+		verified, err := readVerifiedSelf(o.ExpectedSHA256)
 		if err != nil {
 			return err
 		}
-		o.GUIUser = guiUser
+		o.verifiedSelf = verified
+	}
+	if o.GUIUser != "" {
+		if realLinux {
+			guiUser, err := resolveDesktopUser(o.GUIUser)
+			if err != nil {
+				return err
+			}
+			o.GUIUser = guiUser
+		} else if !validLinuxUser(o.GUIUser) {
+			return fmt.Errorf("invalid --gui-user %q", o.GUIUser)
+		}
+	}
+	m := o.Mac
+	if m == nil {
 		m = &Linux{WorkDir: workDir, GUIUser: o.GUIUser}
-	} else if o.GUIUser != "" && !validLinuxUser(o.GUIUser) {
-		return fmt.Errorf("invalid --gui-user %q", o.GUIUser)
 	}
 	_, work := m.Home()
 	f := m.JoinFacts(o.Token)
@@ -205,6 +218,23 @@ func Setup(ctx context.Context, o SetupOptions) error {
 	}
 
 	cfg := f.Enrolled
+	// For tokenless maintenance on an existing enrollment, preserve the
+	// recorded desktop account unless --gui-user was passed explicitly.
+	if o.GUIUser == "" {
+		switch {
+		case o.Token == "" && cfg != nil && cfg.GUIUser != "":
+			o.GUIUser = cfg.GUIUser
+		case realLinux:
+			guiUser, err := resolveDesktopUser("")
+			if err != nil {
+				return err
+			}
+			o.GUIUser = guiUser
+		}
+		if lx, ok := m.(*Linux); ok {
+			lx.GUIUser = o.GUIUser
+		}
+	}
 	if err := refuseMoveInSetup(cfg, o.Token, o.Server); err != nil {
 		return err
 	}
@@ -463,8 +493,8 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 		say("desktop autologin for %s", o.GUIUser)
 	}
 
-	var verifiedSelf []byte
-	if o.ExpectedSHA256 != "" {
+	verifiedSelf := o.verifiedSelf
+	if len(verifiedSelf) == 0 && o.ExpectedSHA256 != "" {
 		var err error
 		if verifiedSelf, err = readVerifiedSelf(o.ExpectedSHA256); err != nil {
 			return err

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +30,7 @@ import (
 	"github.com/omacom/omarchy-maclab/internal/agent"
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
+	"github.com/omacom/omarchy-maclab/internal/sshsig"
 	"github.com/omacom/omarchy-maclab/internal/testpki"
 )
 
@@ -253,8 +256,9 @@ func newLabWith(t *testing.T, c labConfig) *lab {
 			t.Fatal(err)
 		}
 	}
+	cfg.MachineIDKey = testMachineIDKey()
 	if c.reports {
-		cfg.OMT, cfg.OMTPublish, cfg.MachineIDKey = true, true, testMachineIDKey()
+		cfg.OMT, cfg.OMTPublish = true, true
 		sim.OMTReport = func(kernel string) []byte { return labReport(t, name, kernel, l.reportChange) }
 	}
 	if c.config != nil {
@@ -304,11 +308,8 @@ func newLabWith(t *testing.T, c labConfig) *lab {
 
 	// Enroll the simulated Mac exactly as lab-agent setup would: its owner
 	// accepts the terms, and the token is used up by its activation.
-	addToken := s.store.addTokenForTest
-	if c.volunteer {
-		addToken = s.store.addVolunteerTokenForTest
-	}
 	var tok string
+	var signInProof *api.SignInProof
 	if c.lender != 0 {
 		if err := s.store.know(c.lender, "vera", clock.Now()); err != nil {
 			t.Fatal(err)
@@ -317,17 +318,43 @@ func newLabWith(t *testing.T, c labConfig) *lab {
 			t.Fatal(err)
 		}
 		tok = "enr_test_lent_" + name
-		if _, err := s.store.addJoinCommand(hashSecret(tok), api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteerID: c.lender}, c.lender, clock.Now(), clock.Now().Add(time.Hour)); err != nil {
+		pubRaw, privKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
 			t.Fatal(err)
 		}
+		pubKey := sshsig.PublicKey(pubRaw)
+		machineID, err := s.macSignIns.MachineIDOf(pubKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenge := randHex(32)
+		exp := clock.Now().Add(time.Hour)
+		grant := &lendGrant{
+			Challenge: challenge,
+			PubKey:    pubKey,
+			MachineID: machineID,
+			AccountID: c.lender,
+			Handle:    "vera",
+			Expires:   exp,
+		}
+		req := api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteerID: c.lender}
+		if _, err := s.store.addJoinCommandAndGrant(hashSecret(tok), req, c.lender, asker{}, clock.Now(), exp, grant); err != nil {
+			t.Fatal(err)
+		}
+		sig := sshsig.Sign(privKey, api.SignInNamespace, []byte(challenge))
+		signInProof = &api.SignInProof{PublicKey: pubKey, Signature: string(sig)}
+	} else if c.volunteer {
+		tok = "enr_test_vol_" + name
+		req := api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteerName: "Ada Lovelace", Contact: "ada@example.org"}
+		signInProof = seedVolunteerTokenAndProof(t, s, tok, req, 0, "")
 	} else {
-		tok, _ = addToken(name)
+		tok, _ = s.store.addTokenForTest(name)
 	}
 	terms, err := agent.FetchTerms(ctx, l.url, tok, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := agent.EnrollWith(ctx, l.url, tok, sim.Facts(), policy, agent.Activation{Key: agent.NewActivationKey(), TermsSHA256: terms.SHA256})
+	resp, err := agent.EnrollWith(ctx, l.url, tok, sim.Facts(), policy, agent.Activation{Key: agent.NewActivationKey(), TermsSHA256: terms.SHA256, SignIn: signInProof})
 	if err != nil {
 		t.Fatal(err)
 	}

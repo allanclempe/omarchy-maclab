@@ -126,7 +126,7 @@ func TestPersonSeesOnlyTheirOwnMacs(t *testing.T) {
 		}
 		return nil, fmt.Errorf("no match for IP")
 	}
-	s, err := newWith("ada", "lab_adm_secret", ctx, Config{DataDir: t.TempDir(), Person: personAt(whois)},
+	s, err := newWith("ada", "lab_adm_secret", ctx, Config{DataDir: t.TempDir(), Person: personAt(whois), MachineIDKey: testMachineIDKey()},
 		log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
@@ -149,9 +149,9 @@ func TestPersonSeesOnlyTheirOwnMacs(t *testing.T) {
 		return w
 	}
 	var secret string // the last enrolled Mac's device secret
-	enroll := func(token string) {
+	enroll := func(token string, proof *api.SignInProof) {
 		t.Helper()
-		w := do("POST", "/api/agent/enroll", other, "", enrollJSON(token))
+		w := do("POST", "/api/agent/enroll", other, "", enrollJSONWithProof(token, proof))
 		var resp api.EnrollResponse
 		if json.Unmarshal(w.Body.Bytes(), &resp); w.Code != 200 || resp.Secret == "" {
 			t.Fatalf("enroll: %d %s", w.Code, w.Body)
@@ -160,16 +160,14 @@ func TestPersonSeesOnlyTheirOwnMacs(t *testing.T) {
 	}
 	volunteer := func(login, name string) {
 		t.Helper()
-		tok, err := s.store.volunteeredTokenForTest(name, login)
-		if err != nil {
-			t.Fatal(err)
-		}
-		enroll(tok)
+		tok := "enr_volunteered_" + name
+		proof := seedVolunteerTokenAndProof(t, s, tok, api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteeredBy: login, VolunteerName: login, Contact: login}, 0, "")
+		enroll(tok, proof)
 	}
 	volunteer("visitor@github", "mine")
 	volunteer("other@github", "theirs")
 	tok, _ := s.store.addTokenForTest("lab")
-	enroll(tok)
+	enroll(tok, nil)
 	for _, d := range []string{"mine", "theirs", "lab"} {
 		if err := s.store.saveJob(&api.Job{ID: "j-" + d, Spec: api.JobSpec{Device: d}, DeviceID: s.dev(d).d.ID, State: api.JobDone, Created: s.now()}); err != nil {
 			t.Fatal(err)

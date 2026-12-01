@@ -8,9 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -44,7 +48,7 @@ func TestLabLendFailsClosedWithoutReleaseKey(t *testing.T) {
 		precheck: func(string) agent.UnprivilegedCheck {
 			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}}
 		},
-		runLabTest: func([]string) error { return nil },
+		runLabTest: func([]string, string) error { return nil },
 		releaseKey: "",
 		out:        &out,
 		errw:       &errw,
@@ -73,7 +77,7 @@ func TestLabLendStopsOnPrecheckBeforeServerAndContinuesWithAndTest(t *testing.T)
 		precheck: func(string) agent.UnprivilegedCheck {
 			return agent.UnprivilegedCheck{Stops: []string{"the disk waits for a passphrase"}}
 		},
-		runLabTest: func([]string) error { tested = true; return nil },
+		runLabTest: func([]string, string) error { tested = true; return nil },
 		releaseKey: releasePub,
 		out:        &out,
 		errw:       &errw,
@@ -95,7 +99,51 @@ func TestLabLendStopsOnPrecheckBeforeServerAndContinuesWithAndTest(t *testing.T)
 	}
 }
 
-func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
+func TestLabLendPreChecksOtherLabTTYAndTestEngineBeforePairing(t *testing.T) {
+	_, releasePub := testKeyPair(t)
+	calledServer := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calledServer = true
+		http.Error(w, "should not be reached", 500)
+	}))
+	defer srv.Close()
+
+	var gotNeedTTY bool
+	var out, errw bytes.Buffer
+	env := lendEnv{
+		getenv: func(string) string { return "" },
+		precheck: func(string) agent.UnprivilegedCheck {
+			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}, OtherLab: true}
+		},
+		checkTTY: func(needTTY bool) error {
+			gotNeedTTY = needTTY
+			return errors.New("need tty for other lab")
+		},
+		checkTest:  func() error { return nil },
+		runLabTest: func([]string, string) error { return nil },
+		releaseKey: releasePub,
+		out:        &out,
+		errw:       &errw,
+	}
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil || !strings.Contains(err.Error(), "need tty") {
+		t.Fatalf("expected TTY refusal for OtherLab, got %v", err)
+	}
+	if !gotNeedTTY || calledServer {
+		t.Fatalf("gotNeedTTY=%v calledServer=%v", gotNeedTTY, calledServer)
+	}
+
+	// Missing lab test engine must fail before pairing when --and-test is passed.
+	env.checkTTY = func(bool) error { return nil }
+	env.checkTest = func() error { return errors.New(testNoEngine) }
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL, "--and-test"}, env); err == nil || !strings.Contains(err.Error(), "no test suite") {
+		t.Fatalf("expected testNoEngine before pairing, got %v", err)
+	}
+	if calledServer {
+		t.Fatal("server reached despite missing test engine")
+	}
+}
+
+func TestLabLendVerifiesAgentSignatureStagesPayloadAndPinsTestKey(t *testing.T) {
 	releasePriv, releasePub := testKeyPair(t)
 	macPriv, macPub := testKeyPair(t)
 	agentBytes := []byte("#!/bin/sh\necho fake-agent\n")
@@ -106,6 +154,7 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 		challenge   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		enrollToken = "enr_0123456789abcdef0123456789abcdef"
 		termsSHA    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		enrolledKey = "/home/tester/.local/state/lab/machine-key"
 	)
 
 	proved := false
@@ -164,6 +213,7 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 				TermsSHA256: termsSHA,
 				Handle:      "edith",
 				Verified:    true,
+				Expires:     time.Now().Add(10 * time.Minute),
 				Message:     "Confirmed for m1-pro as @edith.",
 			})
 		case r.Method == "GET" && r.URL.Path == "/api/join/lab-agent":
@@ -184,8 +234,11 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var gotArgs []string
-	var gotStdin string
+	stateDir := t.TempDir()
+	var gotReq sudoSetupRequest
+	var gotPayloadFileMode os.FileMode
+	var gotPayloadFileBytes []byte
+	var testedKey string
 	tested := false
 	var out, errw bytes.Buffer
 	env := lendEnv{
@@ -193,17 +246,27 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 		precheck: func(string) agent.UnprivilegedCheck {
 			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}, Portable: true}
 		},
-		checkTTY: func() error { return nil },
-		checkPy:  func() error { return nil },
+		checkTTY:  func(bool) error { return nil },
+		checkTest: func() error { return nil },
 		ensureKey: func(func(string) string) (string, ed25519.PrivateKey, string, error) {
-			return "/tmp/key", macPriv, macPub, nil
+			return enrolledKey, macPriv, macPub, nil
 		},
-		runSetup: func(_ context.Context, _ string, args []string, stdinPayload string) error {
-			gotArgs = append([]string(nil), args...)
-			gotStdin = stdinPayload
+		stateDir: func(func(string) string) string { return stateDir },
+		runSetup: func(_ context.Context, req sudoSetupRequest) error {
+			gotReq = req
+			st, err := os.Stat(req.PayloadPath)
+			if err != nil {
+				return err
+			}
+			gotPayloadFileMode = st.Mode().Perm()
+			gotPayloadFileBytes, err = os.ReadFile(req.PayloadPath)
+			return err
+		},
+		runLabTest: func(_ []string, keyPath string) error {
+			tested = true
+			testedKey = keyPath
 			return nil
 		},
-		runLabTest: func([]string) error { tested = true; return nil },
 		releaseKey: releasePub,
 		pid:        4242,
 		out:        &out,
@@ -223,41 +286,144 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 		t.Error("enrollment token leaked into terminal output")
 	}
 	for _, want := range []string{"--lend-stdin", "--expected-sha256", wantSHA, "--no-qr", "--prompt-tty", "--wait-pid", "4242", "--accept-terms", termsSHA} {
-		if !slices.Contains(gotArgs, want) {
-			t.Errorf("setup args missing %q: %v", want, gotArgs)
+		if !slices.Contains(gotReq.Args, want) {
+			t.Errorf("setup args missing %q: %v", want, gotReq.Args)
 		}
 	}
-	if slices.Contains(gotArgs, "--gui-user") || slices.Contains(gotArgs, "--sign-in-file") {
-		t.Errorf("setup args must not pass caller-controlled --gui-user or --sign-in-file: %v", gotArgs)
+	if gotReq.ExpectedSHA256 != wantSHA || gotReq.ReleaseKey != releasePub || gotReq.ReleaseNamespace != agent.ReleaseNamespace || gotReq.ReleaseSigner != agent.ReleaseSigner {
+		t.Errorf("root staging request metadata mismatch: %+v", gotReq)
+	}
+	if gotPayloadFileMode != 0o600 {
+		t.Errorf("payload file mode = %04o, want 0600", gotPayloadFileMode)
+	}
+	if slices.Contains(gotReq.Args, "--gui-user") || slices.Contains(gotReq.Args, "--sign-in-file") {
+		t.Errorf("setup args must not pass caller-controlled --gui-user or --sign-in-file: %v", gotReq.Args)
 	}
 	var payload struct {
 		Token  string          `json:"token"`
 		SignIn api.SignInProof `json:"sign_in"`
 	}
-	if err := json.Unmarshal([]byte(gotStdin), &payload); err != nil {
-		t.Fatalf("parse stdin payload: %v", err)
+	if err := json.Unmarshal(gotPayloadFileBytes, &payload); err != nil {
+		t.Fatalf("parse staged payload file: %v", err)
 	}
 	if payload.Token != enrollToken || payload.SignIn.PublicKey != macPub {
-		t.Errorf("stdin payload mismatch: %+v", payload)
+		t.Errorf("payload mismatch: %+v", payload)
 	}
 	if err := sshsig.Verify(macPub, api.SignInNamespace, strings.NewReader(challenge), []byte(payload.SignIn.Signature)); err != nil {
 		t.Errorf("proof signature invalid: %v", err)
 	}
-	if !tested {
-		t.Errorf("expected --and-test to invoke lab test after setup")
+	if !tested || testedKey != enrolledKey {
+		t.Errorf("tested=%v testedKey=%q, want true & %q", tested, testedKey, enrolledKey)
+	}
+	// Pending lend state must be cleaned up on success.
+	if _, err := os.Stat(filepath.Join(stateDir, "pending-lend.json")); !os.IsNotExist(err) {
+		t.Errorf("pending-lend.json still present after successful setup: %v", err)
 	}
 
 	// Tampered signature must be rejected before setup runs.
 	_, badPub := testKeyPair(t)
 	env.releaseKey = badPub
 	setupRan := false
-	env.runSetup = func(context.Context, string, []string, string) error { setupRan = true; return nil }
+	env.runSetup = func(context.Context, sudoSetupRequest) error { setupRan = true; return nil }
 	polls = 1
 	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil || !strings.Contains(err.Error(), "not signed by the release key") {
 		t.Fatalf("expected signature rejection, got %v", err)
 	}
 	if setupRan {
 		t.Fatal("setup ran despite bad lab-agent signature")
+	}
+}
+
+func TestLabLendResumesInterruptedSetupWithoutRePairing(t *testing.T) {
+	releasePriv, releasePub := testKeyPair(t)
+	macPriv, macPub := testKeyPair(t)
+	agentBytes := []byte("#!/bin/sh\necho fake-agent\n")
+	agentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, agentBytes)
+	const (
+		challenge   = "1111111111111111111111111111111111111111111111111111111111111111"
+		enrollToken = "enr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		termsSHA    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	starts := 0
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/lend/start":
+			starts++
+			json.NewEncoder(w).Encode(api.LendStart{
+				ID: "s1", Code: "ABCD-2345", ConfirmURL: srv.URL + "/lend/confirm",
+				Challenge: challenge, Expires: time.Now().Add(10 * time.Minute),
+			})
+		case r.Method == "POST" && r.URL.Path == "/api/lend/session/proof":
+			json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case r.Method == "GET" && r.URL.Path == "/api/lend/session":
+			json.NewEncoder(w).Encode(api.LendStatus{
+				ID: "s1", State: api.LendStateApproved, Name: "m1-pro",
+				Token: enrollToken, TermsSHA256: termsSHA, Expires: time.Now().Add(10 * time.Minute),
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/join/lab-agent":
+			w.Write(agentBytes)
+		case r.Method == "GET" && r.URL.Path == "/api/join/lab-agent.sig":
+			w.Write(agentSig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	setupCalls := 0
+	var out bytes.Buffer
+	env := lendEnv{
+		getenv: func(string) string { return "" },
+		precheck: func(string) agent.UnprivilegedCheck {
+			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}}
+		},
+		checkTTY: func(bool) error { return nil },
+		ensureKey: func(func(string) string) (string, ed25519.PrivateKey, string, error) {
+			return filepath.Join(stateDir, "machine-key"), macPriv, macPub, nil
+		},
+		stateDir: func(func(string) string) string { return stateDir },
+		runSetup: func(context.Context, sudoSetupRequest) error {
+			setupCalls++
+			if setupCalls == 1 {
+				return errors.New("sudo interrupted by Ctrl-C")
+			}
+			return nil
+		},
+		runLabTest: func([]string, string) error { return nil },
+		releaseKey: releasePub,
+		out:        &out,
+		errw:       io.Discard,
+	}
+
+	// First run approves in browser, persists pending-lend.json, then sudo fails.
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil {
+		t.Fatal("expected first run to fail on interrupted sudo")
+	}
+	pendingPath := filepath.Join(stateDir, "pending-lend.json")
+	st, err := os.Stat(pendingPath)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("pending-lend.json stat = %v (%v), want 0600", st, err)
+	}
+	if starts != 1 {
+		t.Fatalf("starts = %d, want 1", starts)
+	}
+
+	// Second run resumes directly without starting a new lend session!
+	out.Reset()
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err != nil {
+		t.Fatalf("resumed run failed: %v", err)
+	}
+	if starts != 1 || setupCalls != 2 {
+		t.Fatalf("starts=%d setupCalls=%d, want 1 and 2", starts, setupCalls)
+	}
+	if !strings.Contains(out.String(), "Resuming interrupted lending") {
+		t.Errorf("expected resume message, got %q", out.String())
+	}
+	if _, err := os.Stat(pendingPath); !os.IsNotExist(err) {
+		t.Errorf("pending-lend.json was not removed after successful resume")
 	}
 }
 
@@ -292,12 +458,13 @@ func TestLabLendRequestNeededExitsCleanlyWithoutSudo(t *testing.T) {
 		precheck: func(string) agent.UnprivilegedCheck {
 			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}}
 		},
-		checkTTY: func() error { return nil },
+		checkTTY: func(bool) error { return nil },
 		ensureKey: func(func(string) string) (string, ed25519.PrivateKey, string, error) {
 			return "/tmp/k", macPriv, macPub, nil
 		},
-		runSetup:   func(context.Context, string, []string, string) error { setupRan = true; return nil },
-		runLabTest: func([]string) error { return nil },
+		stateDir:   func(func(string) string) string { return t.TempDir() },
+		runSetup:   func(context.Context, sudoSetupRequest) error { setupRan = true; return nil },
+		runLabTest: func([]string, string) error { return nil },
 		releaseKey: releasePub,
 		out:        &out,
 		errw:       io.Discard,
@@ -370,5 +537,86 @@ func TestWaitForLendSessionDecodesHeldNDJSONStreamAndRetriesTransientErrors(t *t
 	got := readLendError(edgeResp)
 	if strings.Contains(got, "<html") || !strings.Contains(got, "HTTP 524, ray 999-BNE") {
 		t.Errorf("readLendError(HTML) = %q", got)
+	}
+}
+
+func TestRootStageScriptVerifiesBeforeExecAndRejectsTampering(t *testing.T) {
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("sha256sum unavailable")
+	}
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen unavailable")
+	}
+	releasePriv, releasePub := testKeyPair(t)
+	stageParent := t.TempDir()
+	script := strings.Replace(rootStageScript, "/run/lab-agent-stage.XXXXXX", filepath.Join(stageParent, "stage.XXXXXX"), 1)
+
+	srcDir := t.TempDir()
+	marker := filepath.Join(srcDir, "ran.txt")
+	agentBytes := []byte("#!/bin/sh\ncat > " + marker + "\n")
+	agentSum := sha256.Sum256(agentBytes)
+	wantSHA := hex.EncodeToString(agentSum[:])
+	agentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, agentBytes)
+
+	agentPath := filepath.Join(srcDir, "lab-agent")
+	sigPath := filepath.Join(srcDir, "lab-agent.sig")
+	payloadPath := filepath.Join(srcDir, "payload.json")
+	if err := os.WriteFile(agentPath, agentBytes, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sigPath, agentSig, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(payloadPath, []byte(`{"token":"enr_secret"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(ap, sp, pp, sha string) ([]byte, error) {
+		cmd := exec.Command("/bin/sh", "-c", script, "lab-lend-stage",
+			ap, sp, pp, agent.ReleaseSigner, agent.ReleaseNamespace, releasePub, sha, "--arg1")
+		return cmd.CombinedOutput()
+	}
+
+	// 1. Valid signed binary executes and receives payload on stdin.
+	if out, err := run(agentPath, sigPath, payloadPath, wantSHA); err != nil {
+		t.Fatalf("valid rootStageScript failed: %v\n%s", err, out)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(got)) != `{"token":"enr_secret"}` {
+		t.Fatalf("marker payload = %q (%v)", got, err)
+	}
+	_ = os.Remove(marker)
+
+	// 2. Swapped/tampered binary must fail BEFORE executing a single byte.
+	tampered := filepath.Join(srcDir, "tampered")
+	if err := os.WriteFile(tampered, []byte("#!/bin/sh\necho PWNED > "+marker+"\n"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(tampered, sigPath, payloadPath, wantSHA); err == nil {
+		t.Fatal("tampered binary was not rejected")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("tampered binary executed!")
+	}
+
+	// 3. Matching SHA with invalid signature must also fail BEFORE executing.
+	tamperedSum := sha256.Sum256([]byte("#!/bin/sh\necho PWNED > " + marker + "\n"))
+	if _, err := run(tampered, sigPath, payloadPath, hex.EncodeToString(tamperedSum[:])); err == nil {
+		t.Fatal("unsigned binary with matching sha was not rejected")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("unsigned binary executed!")
+	}
+
+	// 4. Symlink input must be rejected.
+	sym := filepath.Join(srcDir, "sym-agent")
+	if err := os.Symlink(agentPath, sym); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(sym, sigPath, payloadPath, wantSHA); err == nil {
+		t.Fatal("symlink agent was not rejected")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("symlink agent executed!")
 	}
 }

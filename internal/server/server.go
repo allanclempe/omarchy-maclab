@@ -466,6 +466,9 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 	if _, err := os.Stat(filepath.Join(cfg.DataDir, "admin.token")); err == nil {
 		logger.Printf("%s is ignored: the admin token is retired, and the file can be deleted", filepath.Join(cfg.DataDir, "admin.token"))
 	}
+	if err := s.reconcilePendingLends(); err != nil {
+		return nil, err
+	}
 	rows, err := st.devices()
 	if err != nil {
 		return nil, err
@@ -1143,7 +1146,7 @@ func (s *Server) refusedToken(w http.ResponseWriter, r *http.Request, code int, 
 
 const (
 	tokenRefused   = "enrollment token unknown, used or expired"
-	tokenOtherMacs = "this Join command was first used on another Mac, and serves that Mac only: make a new one on Lend a Mac"
+	tokenOtherMacs = "this enrollment token was first used on another Mac, and serves that Mac only: start lending again on the Mac (or run lab enroll for a Lab-owned Mac)"
 )
 
 // hEnroll turns an enrollment token into a device. It needs no secret, so
@@ -1204,10 +1207,11 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 		s.refusedToken(w, r, 403, tokenOtherMacs)
 		return
 	}
-	// Hold forgetting.RLock -> handleChangeMu -> mu across commit-time
-	// eligibility checks, labd.db activation, and reports.db Mac sign-in so
-	// Block/Forget/Cap/SignIn changes cannot race in and neither store is
-	// exposed without the other succeeding.
+	// Hold forgetting.RLock -> handleChangeMu (never s.mu across SQLite or
+	// device locks). Eligibility, cap, and name uniqueness are verified inside
+	// activateAndSave's IMMEDIATE SQLite transaction, serializing against Block,
+	// Forget, Cap, and role writes without nested mutexes; lend_grants records
+	// the pending commit for crash-atomic startup reconciliation with reports.db.
 	s.forgetting.RLock()
 	defer s.forgetting.RUnlock()
 	if grant != nil {
@@ -1216,6 +1220,10 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	var deviceKey string
 	if grant != nil {
+		if err := s.precheckLendSignIn(grant, machineID); err != nil {
+			s.refusedEnrollment(w, t.Name, err)
+			return
+		}
 		s.handlesMu.Lock()
 		deviceKey = s.resolveLendDeviceKey(machineID)
 		s.handlesMu.Unlock()
@@ -1230,24 +1238,14 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	v := newDev(s, d, hashSecret(secret))
 	v.enrolledWith = tokHash
-	s.mu.Lock()
-	if err := s.mayEnrollLocked(t); err != nil {
-		s.mu.Unlock()
+	// Activate token, enforce policy/cap/name in one IMMEDIATE transaction, and
+	// save the device row (marking lend_grants pending until reports.db commits).
+	ok, err := s.store.activateAndSave(tokHash, keyHash, s.now(), &d, hashSecret(secret), t, s.cfg.Admins)
+	if err != nil {
 		s.refusedEnrollment(w, d.Name, err)
 		return
 	}
-	if grant != nil {
-		if err := s.precheckLendSignInLocked(grant, machineID); err != nil {
-			s.mu.Unlock()
-			s.refusedEnrollment(w, d.Name, err)
-			return
-		}
-	}
-	// Used up here, under s.mu, in one transaction with the device's row: of
-	// two enrollments racing with one token, one gets the Mac and the other
-	// a 403, and a crash leaves no used token without its Mac.
-	if ok, err := s.store.activateAndSave(tokHash, keyHash, s.now(), &d, hashSecret(secret)); err != nil || !ok {
-		s.mu.Unlock()
+	if !ok {
 		s.refusedToken(w, r, 403, tokenRefused)
 		return
 	}
@@ -1260,12 +1258,14 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 			if rbErr := s.store.rollbackActivation(tokHash, keyHash, d.ID); rbErr != nil {
 				s.log.Printf("enrolling %s: rollback activation after sign-in error (%v): %v", d.Name, serr, rbErr)
 			}
-			s.mu.Unlock()
 			s.refusedEnrollment(w, d.Name, serr)
 			return
 		}
-		_ = s.store.deleteLendGrant(tokHash)
+		if merr := s.store.markLendGrantCommitted(tokHash); merr != nil {
+			s.log.Printf("enrolling %s: mark lend grant committed: %v", d.Name, merr)
+		}
 	}
+	s.mu.Lock()
 	s.devs[d.Name] = v
 	s.mu.Unlock()
 	go s.deviceLoop(v)
@@ -1295,7 +1295,7 @@ func (s *Server) refusedEnrollment(w http.ResponseWriter, name string, err error
 	var no *refusal
 	if !errors.As(err, &no) {
 		s.log.Printf("enrolling %s: %v", name, err)
-		no = &refusal{http.StatusConflict, fmt.Sprintf("Name taken: a Mac called %s is in the lab already. Make a new Join command with another name.", name)}
+		no = &refusal{http.StatusConflict, fmt.Sprintf("Name taken: a Mac called %s is in the lab already. Choose another name.", name)}
 	}
 	s.log.Printf("refused to enroll %s: %s", name, no.msg)
 	httpErr(w, no.code, "%s", no.msg)
@@ -1316,8 +1316,18 @@ func (s *Server) enrollAgain(w http.ResponseWriter, r *http.Request, t *api.Enro
 			s.refusedToken(w, r, 403, tokenRefused)
 			return
 		}
-		mid, err := s.macSignIns.MachineIDOf(proof.PublicKey)
-		if err != nil || mid != v.snapshot().MachineID {
+		grant, err := s.store.lendGrant(tokHash, s.now())
+		if err != nil || grant == nil {
+			s.refusedToken(w, r, 403, tokenRefused)
+			return
+		}
+		fields := strings.Fields(proof.PublicKey)
+		if len(fields) != 2 || fields[0]+" "+fields[1] != grant.PubKey {
+			s.refusedToken(w, r, 403, tokenRefused)
+			return
+		}
+		mid, err := s.macSignIns.SignedChallenge(proof.PublicKey, grant.Challenge, proof.Signature)
+		if err != nil || mid != grant.MachineID || mid != v.snapshot().MachineID {
 			s.refusedToken(w, r, 403, tokenRefused)
 			return
 		}

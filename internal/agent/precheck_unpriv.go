@@ -14,22 +14,24 @@ import (
 // starting GitHub sign-in, so a non-Omarchy machine or passphrase-encrypted
 // disk stops immediately without opening a browser or prompting for sudo.
 type UnprivilegedFacts struct {
-	OS           string
-	EUID         int
-	Compatible   []string
-	NotOmarchy   string
-	ServerMarker string
-	Cmdline      string
-	Passphrase   string
-	Missing      []string
-	OnBattery    bool
-	Portable     bool
+	OS            string
+	EUID          int
+	Compatible    []string
+	NotOmarchy    string
+	ServerMarker  string
+	AgentUnitSeen bool
+	Cmdline       string
+	Passphrase    string
+	Missing       []string
+	OnBattery     bool
+	Portable      bool
 }
 
 // UnprivilegedCheck is the result of `lab lend`'s pre-sign-in check.
 type UnprivilegedCheck struct {
 	Compatible []string
 	Portable   bool
+	OtherLab   bool
 	Stops      []string
 	Warnings   []string
 }
@@ -53,6 +55,7 @@ func ReadUnprivilegedFacts() UnprivilegedFacts {
 	}
 	f.NotOmarchy = notOmarchy("/", home)
 	f.ServerMarker = readTrim(filepath.Join(workDir, serverFile))
+	f.AgentUnitSeen = exists(unitPath)
 	f.Cmdline = readTrim("/proc/cmdline")
 	root, _ := findMount("/")
 	boot, _ := findMount("/boot")
@@ -97,7 +100,7 @@ func hasSystemBattery(dir string) bool {
 
 func unprivilegedMissingTools() []string {
 	var missing []string
-	for _, bin := range []string{"sudo", "findmnt", "tar", "depmod", "journalctl"} {
+	for _, bin := range []string{"sudo", "findmnt", "tar", "depmod", "journalctl", "ssh-keygen", "sha256sum"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			missing = append(missing, "missing "+bin)
 		}
@@ -138,6 +141,8 @@ func EvaluateUnprivilegedPrecheck(f UnprivilegedFacts, server string) Unprivileg
 	base := strings.TrimRight(server, "/")
 	if f.ServerMarker != "" && sameLab(f.ServerMarker, server) {
 		stop("this Mac is already in this lab: My Macs shows it (%s/my-macs)", base)
+	} else if f.ServerMarker != "" || f.AgentUnitSeen {
+		out.OtherLab = true
 	}
 	if tag := jobTag(f.Cmdline); tag != "" {
 		stop("this Mac is running a lab kernel (job %s): restart into your own kernel first", tag)

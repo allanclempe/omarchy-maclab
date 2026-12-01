@@ -46,6 +46,22 @@ func ensureRootDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
+func withWaitPIDLock(path string, fn func() error) error {
+	if err := ensureRootDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
+
 func recordWaitPID(path string, pid, uid int, now time.Time) error {
 	if pid <= 0 {
 		return errors.New("wait-pid must be positive")
@@ -57,12 +73,54 @@ func recordWaitPID(path string, pid, uid int, now time.Time) error {
 	if err != nil {
 		return fmt.Errorf("wait-pid %d: %w", pid, err)
 	}
-	if err := ensureRootDir(filepath.Dir(path)); err != nil {
-		return err
-	}
 	rec := waitPIDRecord{PID: pid, StartTime: start, Expires: now.Add(waitPIDWarn)}
 	b, _ := json.Marshal(rec)
-	return writeAtomicSecret(path, append(b, '\n'))
+	return withWaitPIDLock(path, func() error {
+		return writeAtomicSecret(path, append(b, '\n'))
+	})
+}
+
+func readWaitPIDFile(path string) (waitPIDRecord, bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return waitPIDRecord{}, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 4096 {
+		return waitPIDRecord{}, false, errors.New("invalid wait-pid file")
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		return waitPIDRecord{}, false, errors.New("wait-pid file owned by another user")
+	}
+	b := make([]byte, st.Size())
+	if _, err := f.Read(b); err != nil {
+		return waitPIDRecord{}, false, err
+	}
+	var rec waitPIDRecord
+	if json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.StartTime == "" {
+		return waitPIDRecord{}, false, nil
+	}
+	return rec, true, nil
+}
+
+func removeWaitPIDIfMatch(path string, want *waitPIDRecord) {
+	_ = withWaitPIDLock(path, func() error {
+		cur, valid, err := readWaitPIDFile(path)
+		if err != nil {
+			return nil
+		}
+		if want == nil {
+			if !valid {
+				_ = os.Remove(path)
+			}
+			return nil
+		}
+		if valid && cur.PID == want.PID && cur.StartTime == want.StartTime {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
 }
 
 func writeAtomicSecret(path string, data []byte) error {
@@ -93,32 +151,16 @@ func writeAtomicSecret(path string, data []byte) error {
 }
 
 func waitForTestPID(ctx context.Context, path string, clk Clock, logf func(string, ...any)) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	rec, valid, err := readWaitPIDFile(path)
 	if err != nil {
 		return
 	}
-	st, serr := f.Stat()
-	if serr != nil || !st.Mode().IsRegular() || st.Size() > 4096 {
-		f.Close()
-		return
-	}
-	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
-		f.Close()
-		return
-	}
-	b := make([]byte, st.Size())
-	_, rerr := f.Read(b)
-	f.Close()
-	if rerr != nil {
-		return
-	}
-	var rec waitPIDRecord
-	if json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.StartTime == "" {
-		os.Remove(path)
+	if !valid {
+		removeWaitPIDIfMatch(path, nil)
 		return
 	}
 	if !procStillAlive(rec.PID, rec.StartTime) {
-		os.Remove(path)
+		removeWaitPIDIfMatch(path, &rec)
 		return
 	}
 	if logf != nil {
@@ -127,7 +169,7 @@ func waitForTestPID(ctx context.Context, path string, clk Clock, logf func(strin
 	warnedLong := false
 	for ctx.Err() == nil {
 		if !procStillAlive(rec.PID, rec.StartTime) {
-			os.Remove(path)
+			removeWaitPIDIfMatch(path, &rec)
 			return
 		}
 		if !warnedLong && !rec.Expires.IsZero() && clk.Now().After(rec.Expires) {

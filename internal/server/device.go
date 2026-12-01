@@ -353,7 +353,11 @@ func (s *Server) firstBaselineEnded(v *dev, job, outcome string) {
 func (v *dev) heartbeat(ci api.Checkin) {
 	defer v.s.decideTerms(v) // after the unlock below
 	name, published, rebooted := "", false, false
+	var backNotice *Notification
 	defer func() {
+		if backNotice != nil {
+			v.s.notify(*backNotice)
+		}
 		if published {
 			v.s.publishPerf()
 		}
@@ -446,7 +450,8 @@ func (v *dev) heartbeat(ci api.Checkin) {
 		v.restore = ""
 		v.sendOwedDoneLocked()
 		if was == api.StateNeedsHands {
-			v.s.notify(Notification{Device: v.d.Name, Title: v.d.Name + " is back", Body: "Checked in on " + ci.Kernel + ". Nothing else to do.", Priority: "default"})
+			n := Notification{Device: v.d.Name, Title: v.d.Name + " is back", Body: "Checked in on " + ci.Kernel + ". Nothing else to do.", Priority: "default"}
+			backNotice = &n
 		}
 		persist = true
 	}

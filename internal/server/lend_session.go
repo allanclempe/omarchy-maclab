@@ -48,14 +48,17 @@ import (
 
 const (
 	lendSessionTTL       = 10 * time.Minute
-	lendResultKeep       = 2 * time.Minute
+	unprovedSessionTTL   = 30 * time.Second
+	lendResultKeep       = lendTokenTTL
 	lendTokenTTL         = 10 * time.Minute
 	maxLendSessions      = 256
+	maxUnprovedSessions  = 128
 	maxEndedLendSessions = 256
 	lendStartsPerHour    = 30
 	lendGuessesPerWindow = 10
 	lendGuessWindow      = 15 * time.Minute
 	lendCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	lendMinAgent         = "0.13.0"
 )
 
 func init() {
@@ -66,13 +69,14 @@ func init() {
 }
 
 type lendSession struct {
-	id        string
-	code      string // normalized 8 chars
-	challenge string // 64 hex chars
-	pubKey    string // canonical "ssh-ed25519 <base64>"
-	machineID string
-	model     lendModel
-	expires   time.Time
+	id            string
+	code          string // normalized 8 chars
+	challenge     string // 64 hex chars
+	pubKey        string // canonical "ssh-ed25519 <base64>"
+	machineID     string
+	model         lendModel
+	proofDeadline time.Time
+	expires       time.Time
 
 	mu      sync.Mutex
 	proved  bool
@@ -83,10 +87,10 @@ type lendSession struct {
 	done    chan struct{}
 }
 
-func (ls *lendSession) markProved() bool {
+func (ls *lendSession) markProved(now time.Time) bool {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
-	if ls.ended {
+	if ls.ended || now.After(ls.expires) || (!ls.proved && now.After(ls.proofDeadline)) {
 		return false
 	}
 	ls.proved = true
@@ -97,6 +101,12 @@ func (ls *lendSession) isProved() bool {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	return ls.proved
+}
+
+func (ls *lendSession) isBusy() bool {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return ls.busy
 }
 
 func (ls *lendSession) tryClaim(now time.Time) bool {
@@ -151,6 +161,19 @@ func (ls *lendSession) current(now time.Time) api.LendStatus {
 	if ls.ended {
 		return ls.status
 	}
+	// While a browser approval is in flight, keep the terminal waiting so
+	// poll expiry and approval publication cannot split-brain.
+	if ls.busy {
+		return api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateWaiting}
+	}
+	if !ls.proved && now.After(ls.proofDeadline) {
+		return api.LendStatus{
+			ID:      ls.id,
+			Expires: ls.proofDeadline,
+			State:   api.LendStateRefused,
+			Message: "The Mac did not finish proving its Machine key in time. Run lab lend again.",
+		}
+	}
 	if now.After(ls.expires) {
 		return api.LendStatus{
 			ID:      ls.id,
@@ -197,30 +220,12 @@ func (p *lendSessions) allowStart(addr string, now time.Time) bool {
 	return true
 }
 
-func (p *lendSessions) tooManyGuesses(accountID int64, now time.Time) bool {
+// tryReserveGuess atomically reserves one code-guess slot for accountID so
+// concurrent requests cannot bypass lendGuessesPerWindow. Call refundGuess
+// when the submitted code matches a live session.
+func (p *lendSessions) tryReserveGuess(accountID int64, now time.Time) (time.Time, bool) {
 	if accountID == 0 {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cut := now.Add(-lendGuessWindow)
-	var live []time.Time
-	for _, t := range p.guesses[accountID] {
-		if t.After(cut) {
-			live = append(live, t)
-		}
-	}
-	if len(live) == 0 {
-		delete(p.guesses, accountID)
-		return false
-	}
-	p.guesses[accountID] = live
-	return len(live) >= lendGuessesPerWindow
-}
-
-func (p *lendSessions) recordBadGuess(accountID int64, now time.Time) {
-	if accountID == 0 {
-		return
+		return time.Time{}, true
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -241,10 +246,39 @@ func (p *lendSessions) recordBadGuess(accountID int64, now time.Time) {
 			p.guesses[id] = live
 		}
 	}
-	p.guesses[accountID] = append(p.guesses[accountID], now)
+	cur := p.guesses[accountID]
+	if len(cur) >= lendGuessesPerWindow {
+		return time.Time{}, false
+	}
+	stamp := now
+	if n := len(cur); n > 0 && !stamp.After(cur[n-1]) {
+		stamp = cur[n-1].Add(time.Nanosecond)
+	}
+	p.guesses[accountID] = append(cur, stamp)
+	return stamp, true
 }
 
-func (p *lendSessions) gcLocked(now time.Time) (active int) {
+func (p *lendSessions) refundGuess(accountID int64, stamp time.Time) {
+	if accountID == 0 || stamp.IsZero() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cur := p.guesses[accountID]
+	for i := len(cur) - 1; i >= 0; i-- {
+		if cur[i].Equal(stamp) {
+			cur = append(cur[:i], cur[i+1:]...)
+			if len(cur) == 0 {
+				delete(p.guesses, accountID)
+			} else {
+				p.guesses[accountID] = cur
+			}
+			return
+		}
+	}
+}
+
+func (p *lendSessions) gcLocked(now time.Time) (provedActive, unprovedActive int) {
 	type endedEntry struct {
 		h  string
 		at time.Time
@@ -252,10 +286,13 @@ func (p *lendSessions) gcLocked(now time.Time) (active int) {
 	var endedList []endedEntry
 	for h, ls := range p.byID {
 		ls.mu.Lock()
-		ended, endedAt := ls.ended, ls.endedAt
+		proved, ended, endedAt := ls.proved, ls.ended, ls.endedAt
 		ls.mu.Unlock()
 		switch {
 		case ended && now.After(endedAt.Add(lendResultKeep)):
+			delete(p.byID, h)
+			delete(p.byCode, hashSecret(ls.code))
+		case !ended && !proved && now.After(ls.proofDeadline):
 			delete(p.byID, h)
 			delete(p.byCode, hashSecret(ls.code))
 		case !ended && now.After(ls.expires.Add(lendResultKeep)):
@@ -263,8 +300,10 @@ func (p *lendSessions) gcLocked(now time.Time) (active int) {
 			delete(p.byCode, hashSecret(ls.code))
 		case ended:
 			endedList = append(endedList, endedEntry{h: h, at: endedAt})
+		case !proved:
+			unprovedActive++
 		case !now.After(ls.expires):
-			active++
+			provedActive++
 		default:
 			delete(p.byCode, hashSecret(ls.code))
 		}
@@ -280,7 +319,7 @@ func (p *lendSessions) gcLocked(now time.Time) (active int) {
 		delete(p.byID, endedList[oldest].h)
 		endedList = append(endedList[:oldest], endedList[oldest+1:]...)
 	}
-	return active
+	return provedActive, unprovedActive
 }
 
 func (p *lendSessions) add(ls *lendSession, now time.Time) bool {
@@ -290,7 +329,8 @@ func (p *lendSessions) add(ls *lendSession, now time.Time) bool {
 		p.byID = map[string]*lendSession{}
 		p.byCode = map[string]*lendSession{}
 	}
-	if p.gcLocked(now) >= maxLendSessions {
+	provedActive, unprovedActive := p.gcLocked(now)
+	if unprovedActive >= maxUnprovedSessions || provedActive >= maxLendSessions {
 		return false
 	}
 	for i := 0; i < 8; i++ {
@@ -306,6 +346,16 @@ func (p *lendSessions) add(ls *lendSession, now time.Time) bool {
 	return false
 }
 
+func (p *lendSessions) promoteProved(ls *lendSession, now time.Time) (ok, full bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	provedActive, _ := p.gcLocked(now)
+	if !ls.isProved() && provedActive >= maxLendSessions {
+		return false, true
+	}
+	return ls.markProved(now), false
+}
+
 func (p *lendSessions) bySessionID(id string, now time.Time) *lendSession {
 	if id == "" {
 		return nil
@@ -317,9 +367,12 @@ func (p *lendSessions) bySessionID(id string, now time.Time) *lendSession {
 		return nil
 	}
 	ls.mu.Lock()
-	ended, endedAt := ls.ended, ls.endedAt
+	proved, ended, endedAt := ls.proved, ls.ended, ls.endedAt
 	ls.mu.Unlock()
 	if ended && now.After(endedAt.Add(lendResultKeep)) {
+		return nil
+	}
+	if !ended && !proved && now.After(ls.proofDeadline) {
 		return nil
 	}
 	if !ended && now.After(ls.expires.Add(lendResultKeep)) {
@@ -402,6 +455,9 @@ type lendGrant struct {
 	WasHandle    string
 	WasSignedAt  int64 // UnixMicro of the existing sign-in shown to the browser
 	Expires      time.Time
+	DeviceID     string
+	DeviceKey    string
+	Committed    bool
 }
 
 // ---- API handlers ----
@@ -420,6 +476,9 @@ func (s *Server) hLendStart(w http.ResponseWriter, r *http.Request) {
 		return
 	case s.joinScript(r) == nil:
 		httpErr(w, http.StatusServiceUnavailable, "This lab has no lab-agent to hand out yet.")
+		return
+	case !versionAtLeast(s.labAgent(), lendMinAgent):
+		httpErr(w, http.StatusServiceUnavailable, "This lab's lab-agent (%s) is older than %s and does not support lab lend yet.", s.labAgent(), lendMinAgent)
 		return
 	}
 	now := s.now()
@@ -448,16 +507,17 @@ func (s *Server) hLendStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ls := &lendSession{
-		id:        randHex(24),
-		challenge: randHex(32),
-		pubKey:    pubKey,
-		machineID: machineID,
-		model:     model,
-		expires:   now.Add(lendSessionTTL),
-		done:      make(chan struct{}),
+		id:            randHex(24),
+		challenge:     randHex(32),
+		pubKey:        pubKey,
+		machineID:     machineID,
+		model:         model,
+		proofDeadline: now.Add(unprovedSessionTTL),
+		expires:       now.Add(lendSessionTTL),
+		done:          make(chan struct{}),
 	}
 	if !s.lendSessions.add(ls, now) {
-		httpErr(w, http.StatusServiceUnavailable, "labd has %d lend sessions under way already. Try again in a few minutes.", maxLendSessions)
+		httpErr(w, http.StatusServiceUnavailable, "labd has too many lend sessions under way already. Try again in a few minutes.")
 		return
 	}
 	writeJSON(w, api.LendStart{
@@ -473,13 +533,13 @@ func (s *Server) hLendStart(w http.ResponseWriter, r *http.Request) {
 // proves possession of the session's Machine key by verifying its SSHSIG
 // signature over the session challenge BEFORE the browser code becomes active.
 func (s *Server) hLendSessionProof(w http.ResponseWriter, r *http.Request) {
-	if s.networkRefused(w, r) {
-		return
-	}
 	id := bearer(r)
 	now := s.now()
 	ls := s.lendSessions.bySessionID(id, now)
 	if ls == nil || now.After(ls.expires) {
+		if s.networkRefused(w, r) {
+			return
+		}
 		if !s.tooManyRefused(w, r) {
 			httpErr(w, http.StatusNotFound, "No lend session is under way with that id: it expired, or labd restarted. Run lab lend again.")
 		}
@@ -499,7 +559,12 @@ func (s *Server) hLendSessionProof(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusForbidden, "The Mac's Machine key signature is not valid.")
 		return
 	}
-	if !ls.markProved() {
+	ok, full := s.lendSessions.promoteProved(ls, now)
+	if full {
+		httpErr(w, http.StatusServiceUnavailable, "labd has %d lend sessions under way already. Try again in a few minutes.", maxLendSessions)
+		return
+	}
+	if !ok {
 		httpErr(w, http.StatusConflict, "That lend session has already ended.")
 		return
 	}
@@ -509,25 +574,34 @@ func (s *Server) hLendSessionProof(w http.ResponseWriter, r *http.Request) {
 // hLendSessionWait is GET /api/lend/session?wait=SECONDS (Authorization: Bearer <id>):
 // long-polls for the browser confirmation outcome. No secret appears in the URL.
 func (s *Server) hLendSessionWait(w http.ResponseWriter, r *http.Request) {
-	if s.networkRefused(w, r) {
-		return
-	}
 	id := bearer(r)
 	ls := s.lendSessions.bySessionID(id, s.now())
 	if ls == nil {
+		if s.networkRefused(w, r) {
+			return
+		}
 		if !s.tooManyRefused(w, r) {
 			httpErr(w, http.StatusNotFound, "No lend session is under way with that id: it expired, or labd restarted. Run lab lend again.")
 		}
 		return
 	}
 	wait := waitFor(r, "wait", 25*time.Second)
+	if r.URL.Query().Get("wait") == "0" {
+		wait = 0
+	}
 	s.held(w, r, func() (any, error) {
-		if st := ls.current(s.now()); st.State != api.LendStateWaiting {
+		if st := ls.current(s.now()); st.State != api.LendStateWaiting || wait == 0 {
 			return st, nil
 		}
-		if rem := ls.expires.Sub(s.now()); rem <= 0 {
-			return ls.current(s.now()), nil
-		} else if wait > rem {
+		rem := ls.expires.Sub(s.now())
+		if rem <= 0 {
+			if !ls.isBusy() {
+				return ls.current(s.now()), nil
+			}
+			// Wait briefly for an in-flight approval that started right before expiry.
+			rem = 2 * time.Second
+		}
+		if wait > rem {
 			wait = rem
 		}
 		select {
@@ -570,22 +644,23 @@ func (s *Server) pLendConfirm(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Data: page})
 }
 
-func (s *Server) lendCodeRateLimited(w http.ResponseWriter, r *http.Request) bool {
+func (s *Server) reserveLendGuess(w http.ResponseWriter, r *http.Request) (accountID int64, stamp time.Time, ok bool) {
 	if s.networkRefused(w, r) {
-		return true
+		return 0, time.Time{}, false
 	}
-	if p := PersonOf(r); p != nil && s.lendSessions.tooManyGuesses(p.AccountID, s.now()) {
-		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusTooManyRequests,
-			Data: lendConfirmPage{Terms: s.termsText(), Refused: "Too many wrong codes: wait 15 minutes and try again."}})
-		return true
+	if p := PersonOf(r); p != nil {
+		stamp, ok = s.lendSessions.tryReserveGuess(p.AccountID, s.now())
+		if !ok {
+			s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusTooManyRequests,
+				Data: lendConfirmPage{Terms: s.termsText(), Refused: "Too many wrong codes: wait 15 minutes and try again."}})
+			return 0, time.Time{}, false
+		}
+		return p.AccountID, stamp, true
 	}
-	return false
+	return 0, time.Time{}, true
 }
 
 func (s *Server) lendBadCode(w http.ResponseWriter, r *http.Request, rawCode string) {
-	if p := PersonOf(r); p != nil {
-		s.lendSessions.recordBadGuess(p.AccountID, s.now())
-	}
 	if s.tooManyRefused(w, r) {
 		return
 	}
@@ -599,7 +674,8 @@ func (s *Server) pLendConfirmLookup(w http.ResponseWriter, r *http.Request) {
 			Data: lendConfirmPage{Terms: s.termsText(), Preview: true, Refused: "Omarchy Mac Lab is not open yet and lends no Mac."}})
 		return
 	}
-	if s.lendCodeRateLimited(w, r) {
+	acctID, stamp, ok := s.reserveLendGuess(w, r)
+	if !ok {
 		return
 	}
 	rawCode := r.PostFormValue("code")
@@ -608,6 +684,7 @@ func (s *Server) pLendConfirmLookup(w http.ResponseWriter, r *http.Request) {
 		s.lendBadCode(w, r, rawCode)
 		return
 	}
+	s.lendSessions.refundGuess(acctID, stamp)
 	s.renderConfirmForSession(w, r, ls, "", http.StatusOK, "", false)
 }
 
@@ -625,7 +702,7 @@ func (s *Server) resolveSession(ls *lendSession, st api.LendStatus, claimed bool
 	return ok
 }
 
-func (s *Server) renderConfirmForSession(w http.ResponseWriter, r *http.Request, ls *lendSession, typedName string, status int, refused string, claimed bool) {
+func (s *Server) renderConfirmForSession(w http.ResponseWriter, r *http.Request, ls *lendSession, typedName string, status int, refused string, claimed bool) (resolved bool) {
 	p := PersonOf(r)
 	code := formatLendCode(ls.code)
 	page := lendConfirmPage{
@@ -638,58 +715,61 @@ func (s *Server) renderConfirmForSession(w http.ResponseWriter, r *http.Request,
 	}
 	if s.asksToBeForgotten(p.AccountID) {
 		msg := "You asked to be forgotten: you cannot lend a Mac."
-		s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, claimed)
+		resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, claimed)
 		page.Refused = msg
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusConflict, Data: page})
-		return
+		return resolved
 	}
 	if !p.MayLend() {
 		page.NeedRequest = true
 		switch q, err := s.store.lastRequest(p.AccountID); {
 		case errors.Is(err, sql.ErrNoRows):
-			s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
+			resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
 				Message: "Lending needs leave from a Maintainer first. Finish your Request to lend in your browser; once approved, run lab lend again."}, claimed)
 		case err != nil:
 			s.pageFailed(w, err)
-			return
+			return false
 		case q.State == requestWaiting:
 			page.Waiting = &lendAsked{When: utcMinute(q.Asked), Model: q.ModelName()}
-			s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
+			resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
 				Message: "Your Request to lend is waiting for a Maintainer's approval. Once approved, run lab lend again. Nothing was changed on this Mac."}, claimed)
 		case q.State == requestDeclined:
 			page.Declined = &lendAsked{When: utcMinute(q.Answered), Model: q.ModelName(), Reason: q.Reason}
-			s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
+			resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
 				Message: "Your previous Request to lend was declined. You can ask again in your browser; once approved, run lab lend again."}, claimed)
+		default:
+			resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRequestNeeded,
+				Message: "Lending needs leave from a Maintainer first. Finish your Request to lend in your browser; once approved, run lab lend again."}, claimed)
 		}
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusOK, Data: page})
-		return
+		return resolved
 	}
 	s.expireJoinCommands()
 	l, err := s.lendsOf(*p)
 	if err != nil {
 		s.pageFailed(w, err)
-		return
+		return false
 	}
 	if l.Cap != 0 && len(l.Macs) >= l.Cap {
 		msg := fmt.Sprintf("You lend %d Macs, which is your cap. One has to Leave first, or a Maintainer raises your cap.", len(l.Macs))
-		s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, claimed)
+		resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, claimed)
 		page.Refused = msg
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusConflict, Data: page})
-		return
+		return resolved
 	}
 	if free, err := s.reports.MachineKeyFree("", ls.machineID); err != nil {
 		s.pageFailed(w, err)
-		return
+		return false
 	} else if !free {
 		msg := "This Mac's Machine key already belongs to another enrolled Mac in this lab."
-		s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, claimed)
+		resolved = s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, claimed)
 		page.Refused = msg
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusConflict, Data: page})
-		return
+		return resolved
 	}
 	if si, err := s.reports.SignInOf(ls.machineID); err != nil {
 		s.pageFailed(w, err)
-		return
+		return false
 	} else if si != nil && si.AccountID != p.AccountID {
 		page.ReplacingHandle = si.Handle
 		page.ReplacingAccountID = si.AccountID
@@ -701,6 +781,7 @@ func (s *Server) renderConfirmForSession(w http.ResponseWriter, r *http.Request,
 	}
 	page.ShowConfirm = true
 	s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: status, Data: page})
+	return false
 }
 
 func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
@@ -709,7 +790,8 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 			Data: lendConfirmPage{Terms: s.termsText(), Preview: true, Refused: "Omarchy Mac Lab is not open yet and lends no Mac."}})
 		return
 	}
-	if s.lendCodeRateLimited(w, r) {
+	acctID, stamp, ok := s.reserveLendGuess(w, r)
+	if !ok {
 		return
 	}
 	rawCode := r.PostFormValue("code")
@@ -718,6 +800,7 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		s.lendBadCode(w, r, rawCode)
 		return
 	}
+	s.lendSessions.refundGuess(acctID, stamp)
 	claimed := true
 	defer func() {
 		if claimed {
@@ -727,20 +810,24 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 	rawName := r.PostFormValue("name")
 	terms := s.termsText()
 	if r.PostFormValue("accept_terms") != terms.SHA256 {
-		s.renderConfirmForSession(w, r, ls, rawName, http.StatusUnprocessableEntity, "Confirm that this is a Test machine and accept the terms first.", true)
+		if s.renderConfirmForSession(w, r, ls, rawName, http.StatusUnprocessableEntity, "Confirm that this is a Test machine and accept the terms first.", true) {
+			claimed = false
+		}
 		return
 	}
 	p := PersonOf(r)
 	if s.asksToBeForgotten(p.AccountID) {
 		msg := "You asked to be forgotten: you cannot lend a Mac."
-		s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true)
-		claimed = false
+		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
+			claimed = false
+		}
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusConflict, Data: lendConfirmPage{Terms: terms, Refused: msg}})
 		return
 	}
 	if !p.MayLend() {
-		s.renderConfirmForSession(w, r, ls, rawName, http.StatusForbidden, "", true)
-		claimed = false
+		if s.renderConfirmForSession(w, r, ls, rawName, http.StatusForbidden, "", true) {
+			claimed = false
+		}
 		return
 	}
 	var wasAccountID, wasSignedAt int64
@@ -753,7 +840,9 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		gotAcct, _ := strconv.ParseInt(r.PostFormValue("replace_account_id"), 10, 64)
 		gotSignedAt, _ := strconv.ParseInt(r.PostFormValue("replace_signed_at"), 10, 64)
 		if r.PostFormValue("replace_signin") != "yes" || gotAcct != si.AccountID || gotSignedAt != si.At.UnixMicro() {
-			s.renderConfirmForSession(w, r, ls, rawName, http.StatusUnprocessableEntity, fmt.Sprintf("Confirm replacing this Mac's current sign-in (@%s) with @%s.", si.Handle, p.Handle), true)
+			if s.renderConfirmForSession(w, r, ls, rawName, http.StatusUnprocessableEntity, fmt.Sprintf("Confirm replacing this Mac's current sign-in (@%s) with @%s.", si.Handle, p.Handle), true) {
+				claimed = false
+			}
 			return
 		}
 		replace, wasAccountID, wasHandle, wasSignedAt = true, si.AccountID, si.Handle, si.At.UnixMicro()
@@ -763,9 +852,19 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !free {
 		msg := "This Mac's Machine key already belongs to another enrolled Mac in this lab."
-		s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true)
-		claimed = false
+		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
+			claimed = false
+		}
 		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusConflict, Data: lendConfirmPage{Terms: terms, Refused: msg}})
+		return
+	}
+	if s.now().After(ls.expires) {
+		msg := "Nobody confirmed lending in time. Nothing was changed: run lab lend again."
+		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
+			claimed = false
+		}
+		s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Status: http.StatusUnprocessableEntity,
+			Data: lendConfirmPage{Terms: terms, Refused: "That code expired before lending was confirmed. Run lab lend again."}})
 		return
 	}
 	grant := &lendGrant{
@@ -788,7 +887,9 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var no *refusal
 		if errors.As(err, &no) {
-			s.renderConfirmForSession(w, r, ls, rawName, no.code, no.msg, true)
+			if s.renderConfirmForSession(w, r, ls, rawName, no.code, no.msg, true) {
+				claimed = false
+			}
 			return
 		}
 		s.pageFailed(w, err)
@@ -821,7 +922,8 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pLendConfirmCancel(w http.ResponseWriter, r *http.Request) {
-	if s.lendCodeRateLimited(w, r) {
+	acctID, stamp, ok := s.reserveLendGuess(w, r)
+	if !ok {
 		return
 	}
 	rawCode := r.PostFormValue("code")
@@ -835,6 +937,7 @@ func (s *Server) pLendConfirmCancel(w http.ResponseWriter, r *http.Request) {
 		s.lendBadCode(w, r, rawCode)
 		return
 	}
+	s.lendSessions.refundGuess(acctID, stamp)
 	s.render(w, r, "lend_confirm", web.Page{Title: "Confirm lending a Mac", Nav: "lend", Data: lendConfirmPage{
 		Terms: s.termsText(),
 		Done:  "Cancelled. Nothing was changed on the Mac.",
@@ -922,25 +1025,13 @@ func (s *Server) verifyLendEnrollment(t *tokenState, tokHash string, proof *api.
 // BEFORE hEnroll saves the new device or hJoinCheck binds the token.
 // Caller holds s.forgetting.RLock() and s.handleChangeMu.Lock().
 func (s *Server) precheckLendSignIn(grant *lendGrant, machineID string) error {
-	return s.precheckLendSignInWith(grant, machineID, false)
-}
-
-func (s *Server) precheckLendSignInLocked(grant *lendGrant, machineID string) error {
-	return s.precheckLendSignInWith(grant, machineID, true)
-}
-
-func (s *Server) precheckLendSignInWith(grant *lendGrant, machineID string, muHeld bool) error {
 	if s.reports == nil || s.macSignIns == nil {
 		return refuse(http.StatusServiceUnavailable, "This lab signs no Mac in yet: it was given no machine-id key.")
 	}
 	if s.asksToBeForgotten(grant.AccountID) {
 		return refuse(http.StatusConflict, "You asked to be forgotten: you cannot lend a Mac.")
 	}
-	getPerson := s.person
-	if muHeld {
-		getPerson = s.personLocked
-	}
-	p, err := getPerson(grant.AccountID)
+	p, err := s.person(grant.AccountID)
 	if err != nil || p.Blocked || !p.MayLend() {
 		if err == nil && p.Blocked {
 			return refuse(http.StatusForbidden, "%s", blockedSentence)
@@ -976,12 +1067,14 @@ func (s *Server) resolveLendDeviceKey(machineID string) string {
 
 // commitLendSignIn atomically creates/adopts the Mac handle row and signs in
 // machineID in reports.db BEFORE the enrolled device is exposed or returned.
-// Caller holds s.forgetting.RLock() and s.handleChangeMu.Lock().
+// Returns the MacHandle directly from the reports.db transaction so no
+// post-commit read can fail. Caller holds s.forgetting.RLock() and
+// s.handleChangeMu.Lock().
 func (s *Server) commitLendSignIn(deviceKey string, grant *lendGrant, machineID string) (handle *reports.MacHandle, replacedHandle string, err error) {
 	if s.reports == nil || s.macSignIns == nil {
 		return nil, "", refuse(http.StatusServiceUnavailable, "This lab signs no Mac in yet: it was given no machine-id key.")
 	}
-	_, replacedHandle, err = s.macSignIns.SignInLend(deviceKey, machineID, grant.AccountID, grant.Handle, grant.WasAccountID, grant.WasHandle, grant.WasSignedAt)
+	handle, replacedHandle, err = s.macSignIns.SignInLend(deviceKey, machineID, grant.AccountID, grant.Handle, grant.WasAccountID, grant.WasHandle, grant.WasSignedAt)
 	if err != nil {
 		switch {
 		case errors.Is(err, reports.ErrBlocked):
@@ -994,9 +1087,41 @@ func (s *Server) commitLendSignIn(deviceKey string, grant *lendGrant, machineID 
 			return nil, "", err
 		}
 	}
-	h, err := s.reports.MacHandleOf(deviceKey)
+	return handle, replacedHandle, nil
+}
+
+// reconcilePendingLends runs at startup BEFORE loading devices into memory.
+// If labd crashed between committing labd.db (activateAndSave) and marking
+// lend_grants.committed=1 after reports.db committed, this either finishes
+// marking the grant committed (when reports.db already committed the matching
+// non-standalone sign-in) or rolls back the uncommitted labd.db device row.
+func (s *Server) reconcilePendingLends() error {
+	pending, err := s.store.pendingLendGrants()
 	if err != nil {
-		return nil, replacedHandle, err
+		return err
 	}
-	return h, replacedHandle, nil
+	for _, g := range pending {
+		committed := false
+		if s.reports != nil && g.DeviceKey != "" && g.MachineID != "" {
+			h, err := s.reports.MacHandleOfMachine(g.MachineID)
+			if err != nil && !errors.Is(err, reports.ErrNoMac) {
+				return err
+			}
+			if h != nil && h.DeviceKey == g.DeviceKey && !h.Standalone && h.AccountID == g.AccountID && h.SignedIn {
+				committed = true
+			}
+		}
+		if committed {
+			if err := s.store.markLendGrantCommitted(g.TokenHash); err != nil {
+				return err
+			}
+			s.log.Printf("reconciled committed lend enrollment %s", g.DeviceID)
+		} else {
+			if err := s.store.rollbackPendingLend(g.TokenHash, g.DeviceID); err != nil {
+				return err
+			}
+			s.log.Printf("rolled back uncommitted lend enrollment %s (no matching Mac sign-in in reports.db)", g.DeviceID)
+		}
+	}
+	return nil
 }

@@ -331,8 +331,12 @@ func (s *Server) hEndEnrollment(w http.ResponseWriter, r *http.Request) {
 // hAgentLeave is a Mac telling labd its Volunteer has left the lab.
 func (s *Server) hAgentLeave(w http.ResponseWriter, r *http.Request) {
 	v := agentDev(r)
+	if !v.snapshot().IsVolunteer() {
+		httpErr(w, http.StatusForbidden, "this Mac is Lab-owned and cannot leave by itself: ask a Maintainer")
+		return
+	}
 	if err := s.endEnrollment(v, leaving{how: leftByVolunteer, atMac: true}); err != nil && !errors.Is(err, errMacGone) {
-		httpErr(w, 500, "%v", err)
+		httpErr(w, statusOr500(err), "%v", err)
 		return
 	}
 	w.Write([]byte("left\n"))

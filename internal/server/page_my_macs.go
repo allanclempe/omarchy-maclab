@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
@@ -79,6 +80,7 @@ type macCard struct {
 	// hold yet ("none" for no window).
 	Schedule, Zone, Window string
 	Rules                  []string
+	HasAlways              bool
 	Pending                string
 	// PausedHere and Limited are what the site took and can give back.
 	PausedHere, Limited bool
@@ -279,6 +281,7 @@ func (s *Server) macCard(v *dev, p Person) macCard {
 	}
 	c.Schedule, c.Zone, c.Window, c.PausedHere = s.cardWindow(v)
 	c.Rules, c.Pending = cardRules(d.Device)
+	c.HasAlways = slices.Contains(c.Rules, "always")
 
 	jobs, err := s.store.jobs(d.Name, 1000, false)
 	if err != nil {

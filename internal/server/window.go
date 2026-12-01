@@ -129,6 +129,10 @@ func (v *dev) windowChangedLocked(was, is window.Settings) {
 // enforces its window itself, with labd down too, so labd only hands it
 // over. Said in the Mac's record and to the Lab group now.
 func (s *Server) changeWindow(v *dev, by Person, add bool, r window.Rule) error {
+	return s.changeWindowWith(v, by, add, false, r)
+}
+
+func (s *Server) changeWindowWith(v *dev, by Person, add, replaceAlways bool, r window.Rule) error {
 	if err := s.lends(v, by); err != nil {
 		return err
 	}
@@ -139,6 +143,9 @@ func (s *Server) changeWindow(v *dev, by Person, add bool, r window.Rule) error 
 		rules = slices.Clone(v.d.WindowWanted.Rules)
 	case v.d.Window != nil:
 		rules = slices.Clone(v.d.Window.Rules)
+	}
+	if add && replaceAlways && r != window.Always {
+		rules = slices.DeleteFunc(rules, func(x window.Rule) bool { return x == window.Always })
 	}
 	i := slices.Index(rules, r)
 	switch {

@@ -184,6 +184,7 @@ type linkLab struct {
 	s      *Server
 	h      http.Handler
 	cancel context.CancelFunc
+	proofs map[string]*api.SignInProof
 }
 
 const (
@@ -206,12 +207,12 @@ func newLinkLab(t *testing.T, dir string) *linkLab {
 		}
 		return nil, fmt.Errorf("no match for IP")
 	}
-	s, err := newWith("ada", adminTok, ctx, Config{DataDir: dir, Person: personAt(whois)},
+	s, err := newWith("ada", adminTok, ctx, Config{DataDir: dir, Person: personAt(whois), MachineIDKey: testMachineIDKey()},
 		log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &linkLab{t: t, s: s, h: s.Handler(), cancel: cancel}
+	return &linkLab{t: t, s: s, h: s.Handler(), cancel: cancel, proofs: map[string]*api.SignInProof{}}
 }
 
 // stop ends this labd, as a restart would.
@@ -235,7 +236,7 @@ func (l *linkLab) do(method, path, remote, token, body string) *httptest.Respons
 
 func (l *linkLab) enroll(token string) {
 	l.t.Helper()
-	if w := l.do("POST", "/api/agent/enroll", otherAt, "", enrollJSON(token)); w.Code != 200 {
+	if w := l.do("POST", "/api/agent/enroll", otherAt, "", enrollJSONWithProof(token, l.proofs[token])); w.Code != 200 {
 		l.t.Fatalf("enroll: %d %s", w.Code, w.Body)
 	}
 }
@@ -256,9 +257,7 @@ func (l *linkLab) linkedToken(name, login string) string {
 		}
 	}
 	tok := "enr_linked_" + name + "_" + randHex(4)
-	if err := l.s.store.addToken(hashSecret(tok), api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, VolunteerName: "Visitor", Contact: "v@example.org", VolunteerLogin: login}, time.Now().Add(time.Hour)); err != nil {
-		l.t.Fatal(err)
-	}
+	l.proofs[tok] = seedVolunteerTokenAndProof(l.t, l.s, tok, api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, VolunteerName: "Visitor", Contact: "v@example.org", VolunteerLogin: login}, 0, "")
 	return tok
 }
 
@@ -267,9 +266,7 @@ func (l *linkLab) linkedToken(name, login string) string {
 func (l *linkLab) volunteered(name, by string) {
 	l.t.Helper()
 	tok := "enr_own_" + name + "_" + randHex(4)
-	if err := l.s.store.addToken(hashSecret(tok), api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteeredBy: by, VolunteerName: by, Contact: by}, time.Now().Add(time.Hour)); err != nil {
-		l.t.Fatal(err)
-	}
+	l.proofs[tok] = seedVolunteerTokenAndProof(l.t, l.s, tok, api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteeredBy: by, VolunteerName: by, Contact: by}, 0, "")
 	l.enroll(tok)
 }
 
@@ -421,9 +418,11 @@ func TestLinkSurvivesARestart(t *testing.T) {
 		t.Fatalf("link: %d %s", w.Code, w.Body)
 	}
 	tok := l.linkedToken("pending", "visitor@github")
+	proof := l.proofs[tok]
 	l.stop()
 
 	l = newLinkLab(t, dir)
+	l.proofs[tok] = proof
 	if got := l.s.dev("later").d.LinkedLogin; got != "visitor@github" {
 		t.Errorf("after a restart later is linked to %q", got)
 	}

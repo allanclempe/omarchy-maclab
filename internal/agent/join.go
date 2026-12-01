@@ -377,7 +377,7 @@ func checkJoin(ctx context.Context, server, token, key string, signIn *api.SignI
 func joinRefused(err error, server string) error {
 	var se *statusError
 	if errors.As(err, &se) && se.Code == http.StatusUnauthorized {
-		return fmt.Errorf("this Join command has expired or was used: make a new one on Lend a Mac (%s/lend). Nothing was changed", strings.TrimRight(server, "/"))
+		return fmt.Errorf("this enrollment token has expired or was used: run lab lend again on this Mac (or lab enroll for a Lab-owned Mac; see %s/lend). Nothing was changed", strings.TrimRight(server, "/"))
 	}
 	return fmt.Errorf("the lab did not take this Mac: %w. Nothing was changed", err)
 }
@@ -495,7 +495,11 @@ func arrive(work string, cfg *Config, now time.Time) error {
 		if err := os.MkdirAll(work, 0o755); err != nil {
 			return err
 		}
-		if existing, _, err := readWindow(work); err != nil || len(existing.Rules) == 0 {
+		_, set, err := readWindow(work)
+		if err != nil {
+			return fmt.Errorf("reading existing Availability window: %w", err)
+		}
+		if !set {
 			always, err := window.ParseRule("always")
 			if err != nil {
 				return err

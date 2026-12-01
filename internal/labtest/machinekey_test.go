@@ -68,3 +68,40 @@ func TestEnsureMachineKeyCreatesAndReuses(t *testing.T) {
 		t.Errorf("got (%q, %q), want (%q, %q)", path3, pub3, oldPath, pub1)
 	}
 }
+
+func TestEnsureMachineKeyRejectsBroadPermissionsAndAncestorSymlinks(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "HOME" {
+			return home
+		}
+		return ""
+	}
+	path, _, _, err := EnsureMachineKey(getenv)
+	if err != nil {
+		t.Fatalf("EnsureMachineKey: %v", err)
+	}
+	// Group/other readable key must be rejected.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := EnsureMachineKey(getenv); err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("expected broad permission rejection, got %v", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ancestor symlink under HOME must be rejected for both reading and creating.
+	homeSym := t.TempDir()
+	target := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeSym, ".local"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(homeSym, ".local", "state")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := EnsureHomeMachineKey(homeSym); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("expected ancestor symlink rejection, got %v", err)
+	}
+}

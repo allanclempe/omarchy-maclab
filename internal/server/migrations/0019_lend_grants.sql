@@ -1,5 +1,6 @@
 -- Persisted `lab lend` grants bound 1:1 to Volunteer enrollment tokens so
--- Machine-key proof and replacement consent survive labd restarts.
+-- Machine-key proof, replacement consent, and crash-atomic commit state
+-- survive labd restarts.
 CREATE TABLE lend_grants (
   token_hash      TEXT PRIMARY KEY,
   challenge       TEXT NOT NULL,
@@ -11,5 +12,8 @@ CREATE TABLE lend_grants (
   was_account_id  INTEGER NOT NULL DEFAULT 0,
   was_handle      TEXT NOT NULL DEFAULT '',
   was_signed_at   INTEGER NOT NULL DEFAULT 0,
-  expires         INTEGER NOT NULL
+  expires         INTEGER NOT NULL,
+  device_id       TEXT NOT NULL DEFAULT '',
+  device_key      TEXT NOT NULL DEFAULT '',
+  committed       INTEGER NOT NULL DEFAULT 0
 );
