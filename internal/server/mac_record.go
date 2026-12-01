@@ -153,6 +153,9 @@ ON CONFLICT(id) DO UPDATE SET retired = excluded.retired, how = excluded.how, da
 	if _, err := tx.Exec(dropGrantOrphans); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM lend_enrolled WHERE device_id = ?`, d.ID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM devices WHERE id = ?`, d.ID); err != nil {
 		return err
 	}

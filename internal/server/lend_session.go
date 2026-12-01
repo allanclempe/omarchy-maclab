@@ -81,13 +81,15 @@ type lendSession struct {
 	proofDeadline time.Time
 	expires       time.Time
 
-	mu      sync.Mutex
-	proved  bool
-	busy    bool
-	ended   bool
-	endedAt time.Time
-	status  api.LendStatus
-	done    chan struct{}
+	mu         sync.Mutex
+	proved     bool
+	busy       bool
+	ended      bool
+	endedAt    time.Time
+	approvedBy int64
+	tokenHash  string
+	status     api.LendStatus
+	done       chan struct{}
 }
 
 func (ls *lendSession) markProved(now time.Time) bool {
@@ -189,11 +191,12 @@ func (ls *lendSession) current(now time.Time) api.LendStatus {
 }
 
 type lendSessions struct {
-	mu      sync.Mutex
-	byID    map[string]*lendSession
-	byCode  map[string]*lendSession
-	starts  map[string][]time.Time // per-IP start timestamps
-	guesses map[int64][]time.Time  // per-account bad code attempts
+	mu             sync.Mutex
+	byID           map[string]*lendSession
+	byCode         map[string]*lendSession
+	starts         map[string][]time.Time // per-IP start timestamps
+	lastStartSweep time.Time
+	guesses        map[int64][]time.Time // per-account bad code attempts
 }
 
 func (p *lendSessions) allowStart(addr string, now time.Time) bool {
@@ -203,17 +206,31 @@ func (p *lendSessions) allowStart(addr string, now time.Time) bool {
 		p.starts = map[string][]time.Time{}
 	}
 	cut := now.Add(-time.Hour)
-	for k, ts := range p.starts {
+	prune := func(ts []time.Time) []time.Time {
 		var live []time.Time
 		for _, t := range ts {
 			if t.After(cut) {
 				live = append(live, t)
 			}
 		}
-		if len(live) == 0 {
-			delete(p.starts, k)
+		return live
+	}
+	// Amortize full-map cleanup so each start stays O(1) unless the table is
+	// at capacity or a sweep interval has elapsed.
+	if len(p.starts) >= maxTrackedStartAddrs || p.lastStartSweep.IsZero() || now.Sub(p.lastStartSweep) >= time.Minute {
+		for k, ts := range p.starts {
+			if live := prune(ts); len(live) == 0 {
+				delete(p.starts, k)
+			} else {
+				p.starts[k] = live
+			}
+		}
+		p.lastStartSweep = now
+	} else if ts, ok := p.starts[addr]; ok {
+		if live := prune(ts); len(live) == 0 {
+			delete(p.starts, addr)
 		} else {
-			p.starts[k] = live
+			p.starts[addr] = live
 		}
 	}
 	if len(p.starts[addr]) >= lendStartsPerHour {
@@ -284,7 +301,7 @@ func (p *lendSessions) refundGuess(accountID int64, stamp time.Time) {
 	}
 }
 
-func (p *lendSessions) gcLocked(now time.Time) (provedActive, unprovedActive int) {
+func (p *lendSessions) gcLocked(now time.Time) (provedActive, unprovedActive, approvedActive int) {
 	type endedEntry struct {
 		h  string
 		at time.Time
@@ -305,9 +322,12 @@ func (p *lendSessions) gcLocked(now time.Time) (provedActive, unprovedActive int
 			delete(p.byID, h)
 			delete(p.byCode, hashSecret(ls.code))
 		case ended:
-			// Never evict an unexpired Approved result before its enrollment
-			// token expires; only cap refused/cancelled/request-needed entries.
-			if state != api.LendStateApproved || (!stExp.IsZero() && now.After(stExp)) {
+			// Never capacity-evict an unexpired Approved result before its
+			// enrollment token expires, and count live Approved results toward
+			// the session admission cap so retention stays strictly bounded.
+			if state == api.LendStateApproved && (stExp.IsZero() || !now.After(stExp)) {
+				approvedActive++
+			} else {
 				endedRefused = append(endedRefused, endedEntry{h: h, at: endedAt})
 			}
 		case !proved:
@@ -328,7 +348,7 @@ func (p *lendSessions) gcLocked(now time.Time) (provedActive, unprovedActive int
 		delete(p.byID, endedRefused[oldest].h)
 		endedRefused = append(endedRefused[:oldest], endedRefused[oldest+1:]...)
 	}
-	return provedActive, unprovedActive
+	return provedActive, unprovedActive, approvedActive
 }
 
 func (p *lendSessions) add(ls *lendSession, now time.Time) bool {
@@ -338,8 +358,8 @@ func (p *lendSessions) add(ls *lendSession, now time.Time) bool {
 		p.byID = map[string]*lendSession{}
 		p.byCode = map[string]*lendSession{}
 	}
-	provedActive, unprovedActive := p.gcLocked(now)
-	if unprovedActive >= maxUnprovedSessions || provedActive >= maxLendSessions {
+	provedActive, unprovedActive, approvedActive := p.gcLocked(now)
+	if unprovedActive >= maxUnprovedSessions || provedActive+approvedActive >= maxLendSessions {
 		return false
 	}
 	for i := 0; i < 8; i++ {
@@ -358,14 +378,52 @@ func (p *lendSessions) add(ls *lendSession, now time.Time) bool {
 func (p *lendSessions) promoteProved(ls *lendSession, now time.Time) (ok, full bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	provedActive, _ := p.gcLocked(now)
+	provedActive, _, approvedActive := p.gcLocked(now)
 	if p.byID[hashSecret(ls.id)] != ls {
 		return false, false
 	}
-	if !ls.isProved() && provedActive >= maxLendSessions {
+	if !ls.isProved() && provedActive+approvedActive >= maxLendSessions {
 		return false, true
 	}
 	return ls.markProved(now), false
+}
+
+// dropApprovedForAccount releases any Approved lend session belonging to
+// accountID whose token was superseded or revoked (excluding exceptTokenHash).
+func (p *lendSessions) dropApprovedForAccount(accountID int64, exceptTokenHash string) {
+	if accountID == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for h, ls := range p.byID {
+		ls.mu.Lock()
+		match := ls.ended && ls.status.State == api.LendStateApproved && ls.approvedBy == accountID && (exceptTokenHash == "" || ls.tokenHash != exceptTokenHash)
+		ls.mu.Unlock()
+		if match {
+			delete(p.byID, h)
+			delete(p.byCode, hashSecret(ls.code))
+		}
+	}
+}
+
+// dropByTokenHash releases an Approved lend session once its enrollment token
+// has been activated/spent.
+func (p *lendSessions) dropByTokenHash(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for h, ls := range p.byID {
+		ls.mu.Lock()
+		match := ls.ended && ls.tokenHash == tokenHash
+		ls.mu.Unlock()
+		if match {
+			delete(p.byID, h)
+			delete(p.byCode, hashSecret(ls.code))
+		}
+	}
 }
 
 func (p *lendSessions) bySessionID(id string, now time.Time) *lendSession {
@@ -467,15 +525,13 @@ type lendGrant struct {
 	WasHandle    string
 	WasSignedAt  int64 // UnixMicro of the existing sign-in shown to the browser
 	Expires      time.Time
-	DeviceID     string
-	DeviceKey    string
-	Committed    bool
 }
 
 // ---- API handlers ----
 
 // hLendStart is POST /api/lend/start: opens a short-lived `lab lend` session.
 func (s *Server) hLendStart(w http.ResponseWriter, r *http.Request) {
+	readBodyBy(w, r.Context(), time.Now().Add(enrollBodyTimeout))
 	switch {
 	case s.Preview():
 		httpErr(w, http.StatusForbidden, "Omarchy Mac Lab is not open yet and lends no Mac.")
@@ -828,7 +884,13 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := PersonOf(r)
+	// Serialize reading an existing Mac sign-in and persisting lend_grants
+	// against Forget (which holds s.forgetting.Lock across reports.Forget and
+	// store.forget), so a concurrent Forget never races a replacement handle
+	// into lend_grants after the sweep.
+	s.forgetting.RLock()
 	if s.asksToBeForgotten(p.AccountID) {
+		s.forgetting.RUnlock()
 		msg := "You asked to be forgotten: you cannot lend a Mac."
 		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
 			claimed = false
@@ -837,6 +899,7 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !p.MayLend() {
+		s.forgetting.RUnlock()
 		if s.renderConfirmForSession(w, r, ls, rawName, http.StatusForbidden, "", true) {
 			claimed = false
 		}
@@ -846,12 +909,14 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 	var wasHandle string
 	replace := false
 	if si, err := s.reports.SignInOf(ls.machineID); err != nil {
+		s.forgetting.RUnlock()
 		s.pageFailed(w, err)
 		return
 	} else if si != nil && si.AccountID != p.AccountID {
 		gotAcct, _ := strconv.ParseInt(r.PostFormValue("replace_account_id"), 10, 64)
 		gotSignedAt, _ := strconv.ParseInt(r.PostFormValue("replace_signed_at"), 10, 64)
 		if r.PostFormValue("replace_signin") != "yes" || gotAcct != si.AccountID || gotSignedAt != si.At.UnixMicro() {
+			s.forgetting.RUnlock()
 			if s.renderConfirmForSession(w, r, ls, rawName, http.StatusUnprocessableEntity, fmt.Sprintf("Confirm replacing this Mac's current sign-in (@%s) with @%s.", si.Handle, p.Handle), true) {
 				claimed = false
 			}
@@ -860,9 +925,11 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		replace, wasAccountID, wasHandle, wasSignedAt = true, si.AccountID, si.Handle, si.At.UnixMicro()
 	}
 	if free, err := s.reports.MachineKeyFree("", ls.machineID); err != nil {
+		s.forgetting.RUnlock()
 		s.pageFailed(w, err)
 		return
 	} else if !free {
+		s.forgetting.RUnlock()
 		msg := "This Mac's Machine key already belongs to another enrolled Mac in this lab."
 		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
 			claimed = false
@@ -871,6 +938,7 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.now().After(ls.expires) {
+		s.forgetting.RUnlock()
 		msg := "Nobody confirmed lending in time. Nothing was changed: run lab lend again."
 		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
 			claimed = false
@@ -891,6 +959,7 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		WasSignedAt:  wasSignedAt,
 	}
 	token, name, exp, err := s.makeLendToken(r, ls.model, rawName, grant, ls.expires)
+	s.forgetting.RUnlock()
 	if errors.Is(err, errLendExpired) {
 		msg := "Nobody confirmed lending in time. Nothing was changed: run lab lend again."
 		if s.resolveSession(ls, api.LendStatus{ID: ls.id, Expires: ls.expires, State: api.LendStateRefused, Message: msg}, true) {
@@ -916,6 +985,10 @@ func (s *Server) pLendConfirmApprove(w http.ResponseWriter, r *http.Request) {
 		s.pageFailed(w, err)
 		return
 	}
+	ls.mu.Lock()
+	ls.approvedBy = p.AccountID
+	ls.tokenHash = hashSecret(token)
+	ls.mu.Unlock()
 	st := api.LendStatus{
 		ID:          ls.id,
 		Expires:     exp,

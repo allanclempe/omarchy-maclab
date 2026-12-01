@@ -503,12 +503,9 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 	if o.GUIUser != "" {
 		cfg.GUIUser = o.GUIUser
 	}
-	if err := cfg.Save(ConfigPath); err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(l.WorkDir, leftFile)); err != nil && !os.IsNotExist(err) { // enrolling again after leaving
-		return err
-	}
+	// Publish (or clear) the wait-for-test gate BEFORE writing agent.json so
+	// an existing lab-agent restarting in that window sees the gate as soon as
+	// it reads the new DeviceID and cannot check in before `lab test` ends.
 	if o.WaitPID > 0 {
 		uid := -1
 		if s := os.Getenv("SUDO_UID"); s != "" {
@@ -519,6 +516,14 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 		if err := recordWaitPID(waitPIDFile, cfg.DeviceID, o.WaitPID, uid, time.Now()); err != nil {
 			return err
 		}
+	} else {
+		_ = os.Remove(waitPIDFile)
+	}
+	if err := cfg.Save(ConfigPath); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(l.WorkDir, leftFile)); err != nil && !os.IsNotExist(err) { // enrolling again after leaving
+		return err
 	}
 
 	if err := installBinary(verifiedSelf); err != nil {

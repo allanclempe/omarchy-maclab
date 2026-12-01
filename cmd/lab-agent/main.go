@@ -74,10 +74,19 @@ const usage = `lab-agent: the Mac side of Omarchy Mac Lab
   lab-agent version               its own number, the Lab release it came from and the release key it trusts
 `
 
+// agentLendCapability is embedded in the lab-agent ELF so labd and `lab lend`
+// can verify the served artifact is an arm64 lab-agent with lend-stdin,
+// expected-sha256, and wait-pid support (never a stale agent or the lab CLI).
+const agentLendCapability = "omarchy-maclab-agent-capability:lend-v1"
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Print(usage)
 		os.Exit(2)
+	}
+	if os.Args[1] == "--capabilities" {
+		fmt.Println(agentLendCapability)
+		return
 	}
 	ctx, stop := signalContext()
 	defer stop()

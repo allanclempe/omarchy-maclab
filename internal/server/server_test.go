@@ -338,7 +338,7 @@ func newLabWith(t *testing.T, c labConfig) *lab {
 			Expires:   exp,
 		}
 		req := api.EnrollTokenRequest{Name: name, Model: api.ModelLaptop, Volunteer: true, VolunteerID: c.lender}
-		if _, err := s.store.addJoinCommandAndGrant(hashSecret(tok), req, c.lender, asker{}, clock.Now(), exp, grant); err != nil {
+		if _, _, err := s.store.addJoinCommandAndGrant(hashSecret(tok), req, c.lender, asker{}, clock.Now, time.Time{}, exp, grant); err != nil {
 			t.Fatal(err)
 		}
 		sig := sshsig.Sign(privKey, api.SignInNamespace, []byte(challenge))

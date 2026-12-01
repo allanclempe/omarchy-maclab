@@ -347,7 +347,7 @@ func leaveOtherLab(ctx context.Context, cfg *Config, remove func() error) error 
 	rec := &left{Server: cfg.Server, ServerCA: cfg.ServerCA, AllowPlainHTTP: cfg.AllowPlainHTTP, Secret: cfg.Secret}
 	res, err := rec.tellLabdResult(ctx)
 	if res == leaveRefused {
-		return fmt.Errorf("the lab at %s refused to let %s leave (%v); nothing was changed", cfg.Server, cfg.Name, err)
+		return fmt.Errorf("the lab at %s refused to let %s leave (%v); nothing was changed (if that lab is down or returning a gateway error, run `sudo lab-agent leave` first)", cfg.Server, cfg.Name, err)
 	}
 	if err := remove(); err != nil {
 		return err
@@ -528,7 +528,11 @@ func arrive(work string, cfg *Config, now time.Time) error {
 func sayWindow(work string, cfg *Config, say func(string, ...any)) {
 	myMacs := strings.TrimRight(cfg.Server, "/") + "/my-macs"
 	if s, _, err := readWindow(work); err == nil && len(s.Rules) > 0 {
-		say("Availability window is open (%s). You can change it on My Macs: %s", s.Schedule(), myMacs)
+		if s.Schedule() == "always" {
+			say("Availability window is open (always). You can change it on My Macs: %s", myMacs)
+		} else {
+			say("Keeping your saved Availability window (%s). You can change it on My Macs: %s", s.Schedule(), myMacs)
+		}
 		return
 	}
 	say("This Mac takes nothing from the lab until it has an Availability window. Set when the lab may use this Mac on My Macs: %s", myMacs)

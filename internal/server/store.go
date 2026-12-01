@@ -256,7 +256,8 @@ func (s *store) activateAndSave(hash, keyHash string, now time.Time, d *api.Devi
 		return false, err
 	}
 	if t != nil && t.Volunteer {
-		gres, err := tx.Exec(`UPDATE lend_grants SET device_id=?, device_key=?, committed=0 WHERE token_hash=?`, d.ID, d.DeviceKey, hash)
+		gres, err := tx.Exec(`INSERT INTO lend_pending(device_id, token_hash, device_key, machine_id, account_id)
+			SELECT ?, token_hash, ?, machine_id, account_id FROM lend_grants WHERE token_hash=?`, d.ID, d.DeviceKey, hash)
 		if err != nil {
 			return false, err
 		}
@@ -266,27 +267,25 @@ func (s *store) activateAndSave(hash, keyHash string, now time.Time, d *api.Devi
 			}
 			return false, refuse(http.StatusForbidden, "This Volunteer lend token has no valid Machine-key grant (it expired or was revoked). Run lab lend again.")
 		}
-		if _, err := tx.Exec(`INSERT INTO lend_pending(device_id, token_hash, device_key, machine_id, account_id)
-			SELECT ?, token_hash, ?, machine_id, account_id FROM lend_grants WHERE token_hash=?`, d.ID, d.DeviceKey, hash); err != nil {
-			return false, err
-		}
 	}
 	return true, tx.Commit()
 }
 
-// markLendGrantCommitted marks a Volunteer lend enrollment complete after
-// reports.db has committed the matching Mac sign-in and removes its pending
-// recovery record. The lend_grants row stays until spendTokens cleans it up on
-// first check-in (or periodic expiry) so enrollAgain can still verify the
-// Machine key's signature over the grant challenge.
+// markLendGrantCommitted records that a Volunteer lend enrollment completed
+// its Mac sign-in in reports.db and clears its pending recovery row. The
+// lend_grants and lend_enrolled rows stay until spendTokens cleans them up on
+// first check-in (or periodic expiry) so enrollAgain keeps working across
+// labd restarts.
 func (s *store) markLendGrantCommitted(hash, deviceID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE lend_grants SET committed=1 WHERE token_hash=?`, hash); err != nil {
-		return err
+	if hash != "" && deviceID != "" {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO lend_enrolled(device_id, token_hash) VALUES(?, ?)`, deviceID, hash); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
 		return err
@@ -327,7 +326,7 @@ func (s *store) pendingLendGrants() ([]pendingLendGrant, error) {
 func (s *store) enrolledTokenFor(deviceID, name string) string {
 	var hash string
 	if deviceID != "" {
-		if err := s.db.QueryRow(`SELECT token_hash FROM lend_grants WHERE device_id=? AND committed=1 LIMIT 1`, deviceID).Scan(&hash); err == nil && hash != "" {
+		if err := s.db.QueryRow(`SELECT token_hash FROM lend_enrolled WHERE device_id=? LIMIT 1`, deviceID).Scan(&hash); err == nil && hash != "" {
 			return hash
 		}
 	}
@@ -353,10 +352,10 @@ func (s *store) rollbackActivation(hash, keyHash, deviceID string) error {
 	if _, err := tx.Exec(`UPDATE tokens SET activated_by='' WHERE token_hash=? AND activated_by=?`, hash, keyHash); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE lend_grants SET device_id='', device_key='', committed=0 WHERE token_hash=?`, hash); err != nil {
+	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM lend_enrolled WHERE device_id=?`, deviceID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -376,10 +375,10 @@ func (s *store) rollbackPendingLend(hash, deviceID string) error {
 	if _, err := tx.Exec(`UPDATE tokens SET activated_by='' WHERE token_hash=?`, hash); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE lend_grants SET device_id='', device_key='', committed=0 WHERE token_hash=?`, hash); err != nil {
+	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM lend_pending WHERE device_id=?`, deviceID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM lend_enrolled WHERE device_id=?`, deviceID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -388,9 +387,9 @@ func (s *store) rollbackPendingLend(hash, deviceID string) error {
 func (s *store) lendGrant(hash string, now time.Time) (*lendGrant, error) {
 	var g lendGrant
 	var exp int64
-	err := s.db.QueryRow(`SELECT challenge,pub_key,machine_id,account_id,handle,replace_signin,was_account_id,was_handle,was_signed_at,expires,device_id,device_key,committed
+	err := s.db.QueryRow(`SELECT challenge,pub_key,machine_id,account_id,handle,replace_signin,was_account_id,was_handle,was_signed_at,expires
 		FROM lend_grants WHERE token_hash=?`, hash).
-		Scan(&g.Challenge, &g.PubKey, &g.MachineID, &g.AccountID, &g.Handle, &g.Replace, &g.WasAccountID, &g.WasHandle, &g.WasSignedAt, &exp, &g.DeviceID, &g.DeviceKey, &g.Committed)
+		Scan(&g.Challenge, &g.PubKey, &g.MachineID, &g.AccountID, &g.Handle, &g.Replace, &g.WasAccountID, &g.WasHandle, &g.WasSignedAt, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -437,6 +436,9 @@ func (s *store) dropTokens(name string) (int64, error) {
 			return 0, err
 		}
 		if _, err := tx.Exec(dropGrantOrphans); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM lend_enrolled WHERE token_hash NOT IN (SELECT token_hash FROM tokens)`); err != nil {
 			return 0, err
 		}
 	}

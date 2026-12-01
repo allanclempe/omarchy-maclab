@@ -29,6 +29,29 @@ const (
 	lendSuggested = "macbook-pro-14-m1-pro-2021"
 )
 
+// fakeAgentELF builds a minimal valid 64-byte little-endian ELF64 header with
+// the requested e_machine (0xb7 = EM_AARCH64, 0x3e = EM_X86_64) and optionally
+// appends lab-agent's explicit lend-v1 capability marker.
+func fakeAgentELF(machine uint16, withCap bool) []byte {
+	hdr := make([]byte, 64)
+	copy(hdr[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	hdr[4] = 2  // ELFCLASS64
+	hdr[5] = 1  // ELFDATA2LSB
+	hdr[6] = 1  // EV_CURRENT
+	hdr[16] = 2 // ET_EXEC
+	hdr[18] = byte(machine)
+	hdr[19] = byte(machine >> 8)
+	hdr[20] = 1  // EV_CURRENT
+	hdr[52] = 64 // e_ehsize
+	if withCap {
+		hdr = append(hdr, []byte("omarchy-maclab-agent-capability:")...)
+		hdr = append(hdr, []byte("lend-v1")...)
+	}
+	return hdr
+}
+
+func fakeArm64AgentELF(withCap bool) []byte { return fakeAgentELF(0xb7, withCap) }
+
 // lendLab is rolesLab with a lab-agent to hand out and a machine-id key, so
 // `lab lend` works end-to-end, and its log.
 func lendLab(t *testing.T) (*signInLab, *lockedBuffer) {
@@ -36,7 +59,7 @@ func lendLab(t *testing.T) (*signInLab, *lockedBuffer) {
 	logs := &lockedBuffer{b: &bytes.Buffer{}}
 	l := rolesLab(t, func(c *Config) {
 		bin := filepath.Join(t.TempDir(), "lab-agent")
-		if err := os.WriteFile(bin, []byte("\x7fELF lab-agent for the test lend-stdin expected-sha256 wait-pid"), 0o755); err != nil {
+		if err := os.WriteFile(bin, fakeArm64AgentELF(true), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		c.AgentBinary = bin

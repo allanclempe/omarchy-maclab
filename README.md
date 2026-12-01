@@ -853,8 +853,8 @@ Mac checks in again, and a job on it ends `incomplete` and is not retried. The V
 is told on the Mac's own ntfy topic and, at its next check-in, on the desktop,
 which Maintainer ended it. At that check-in lab-agent does what `leave` does
 and appends the Maintainer to the Audit log. To enroll the Mac again it Joins
-again: a Volunteer's with a new Join command from the site, a Lab-owned one
-with `lab enroll`.
+again: a Volunteer's with `lab lend` (confirming in the browser at
+`/lend/confirm`), a Lab-owned one with `lab enroll`.
 
 This is not `lab-agent uninstall` (see [Setup](#setup) above), which stays as
 it was: the full teardown of a Mac set up for the lab. labd lists the Mac as
@@ -905,9 +905,8 @@ report published so far and not deleted since.
 `/my-macs` is an External volunteer's page: one card per Mac they lend, and
 nobody else's Mac anywhere on it. An M team member or a Maintainer who lends
 a Mac has the same cards under "Mine" on Macs (`/macs?show=mine`), where
-`/my-macs` leads them. Above the cards: an unused Join command with its
-expiry and Cancel (its line is shown only once, when it is made), and "Lend
-another Mac, n of 5".
+`/my-macs` leads them. Above the cards: "Lend another Mac, n of 5", which
+leads to `/lend` with the single install and `lab lend` command.
 
 A card has the Mac's name, Configuration and state in plain words, with the
 steps, the reason and the last log line when it Needs hands; its Availability

@@ -26,6 +26,7 @@ package server
 import (
 	"bytes"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/hex"
 	"io"
 	"net/http"
@@ -163,28 +164,27 @@ func (s *Server) agentMeta() (sum string, lendCap bool) {
 		return "", false
 	}
 	h := sha256.Sum256(b)
-	capOK := true
-	if isExecutableBinary(b) {
-		capOK = bytes.Contains(b, []byte("lend-stdin")) &&
-			bytes.Contains(b, []byte("expected-sha256")) &&
-			bytes.Contains(b, []byte("wait-pid"))
-	}
+	capOK := hasArm64AgentLendCap(b)
 	agentSums.path, agentSums.size, agentSums.mod = s.cfg.AgentBinary, st.Size(), st.ModTime()
 	agentSums.sum, agentSums.lendCap = hex.EncodeToString(h[:]), capOK
 	return agentSums.sum, agentSums.lendCap
 }
 
-func isExecutableBinary(b []byte) bool {
-	if len(b) < 4 {
+// hasArm64AgentLendCap verifies that b is a Linux AArch64 ELF binary carrying
+// lab-agent's explicit lend-v1 capability marker. Unrecognized formats, wrong
+// architectures, older lab-agent builds, and non-agent binaries (such as the
+// lab CLI itself) fail closed.
+func hasArm64AgentLendCap(b []byte) bool {
+	ef, err := elf.NewFile(bytes.NewReader(b))
+	if err != nil {
 		return false
 	}
-	// ELF or Mach-O (32/64/fat) magic.
-	return bytes.HasPrefix(b, []byte{0x7f, 'E', 'L', 'F'}) ||
-		bytes.HasPrefix(b, []byte{0xfe, 0xed, 0xfa, 0xce}) ||
-		bytes.HasPrefix(b, []byte{0xfe, 0xed, 0xfa, 0xcf}) ||
-		bytes.HasPrefix(b, []byte{0xce, 0xfa, 0xed, 0xfe}) ||
-		bytes.HasPrefix(b, []byte{0xcf, 0xfa, 0xed, 0xfe}) ||
-		bytes.HasPrefix(b, []byte{0xca, 0xfe, 0xba, 0xbe})
+	defer ef.Close()
+	if ef.Machine != elf.EM_AARCH64 {
+		return false
+	}
+	marker := append([]byte("omarchy-maclab-agent-capability:"), "lend-v1"...)
+	return bytes.Contains(b, marker)
 }
 
 // agentSHA256 is the sha256 of the lab-agent labd hands out, "" when it has

@@ -429,7 +429,7 @@ func TestAMacArrivesAtQualificationWithPublishingOffAndOpenWindow(t *testing.T) 
 	if s, set, err := readWindow(sim.WorkDir); err != nil || !set || s.Schedule() != "mon-fri 19:00-07:00" {
 		t.Errorf("an existing window should be preserved on migration, got %+v (set %v, %v)", s, set, err)
 	}
-	if strings.Contains(run.tty, "When may the lab use this Mac") || !strings.Contains(run.said, "Availability window is open (mon-fri 19:00-07:00)") {
+	if strings.Contains(run.tty, "When may the lab use this Mac") || !strings.Contains(run.said, "Keeping your saved Availability window (mon-fri 19:00-07:00)") {
 		t.Errorf("expected preserved window note without prompt:\n%s\n%s", run.tty, run.said)
 	}
 	if !strings.Contains(run.said, "Qualification") || !strings.Contains(run.said, "publishing is off") {

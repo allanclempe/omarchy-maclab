@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -80,7 +81,11 @@ func defaultLendEnv() lendEnv {
 			if _, err := exec.LookPath("python3"); err != nil {
 				return errors.New(testNoPython)
 			}
-			if _, err := labtest.Dir(os.Getenv); err != nil {
+			dir, err := labtest.Dir(os.Getenv)
+			if err != nil {
+				return err
+			}
+			if _, err := labtest.Unpack(labtest.Engine, dir); err != nil {
 				return err
 			}
 			return nil
@@ -115,18 +120,35 @@ func defaultLendStateDir(getenv func(string) string) string {
 	return ""
 }
 
+// trustedSudoPath locates sudo only in trusted system directories, never from
+// the caller's PATH.
+func trustedSudoPath() (string, error) {
+	for _, p := range []string{"/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"} {
+		st, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		if st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", errors.New("sudo was not found in /usr/bin, /bin, or /usr/local/bin")
+}
+
 func checkLendInteractive(needTTY bool) error {
 	if f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
 		f.Close()
 		return nil
 	}
 	if needTTY {
-		return errors.New("moving this Mac from another lab needs an interactive terminal to confirm (over SSH, connect with ssh -t)")
+		return errors.New("this operation needs an interactive terminal (over SSH, connect with ssh -t)")
 	}
 	// Non-PTY SSH can still succeed if passwordless sudo is configured and
 	// this Mac is not moving from another lab.
-	if err := exec.Command("sudo", "-n", "true").Run(); err == nil {
-		return nil
+	if sudoPath, err := trustedSudoPath(); err == nil {
+		if err := exec.Command(sudoPath, "-n", "true").Run(); err == nil {
+			return nil
+		}
 	}
 	return errors.New("lab lend needs an interactive terminal for sudo (over SSH, connect with ssh -t)")
 }
@@ -141,7 +163,7 @@ type pendingLendRecord struct {
 	Expires     time.Time       `json:"expires"`
 }
 
-func pendingLendPath(env lendEnv) string {
+func pendingLendPath(env lendEnv, server string) string {
 	if env.stateDir == nil {
 		return ""
 	}
@@ -149,7 +171,8 @@ func pendingLendPath(env lendEnv) string {
 	if dir == "" {
 		return ""
 	}
-	return filepath.Join(dir, "pending-lend.json")
+	sum := sha256.Sum256([]byte(strings.TrimRight(server, "/")))
+	return filepath.Join(dir, "pending-lend-"+hex.EncodeToString(sum[:6])+".json")
 }
 
 func loadPendingLend(path, server, pubKey string, now time.Time) *pendingLendRecord {
@@ -293,10 +316,10 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	for _, w := range pre.Warnings {
 		fmt.Fprintf(env.out, "Warning: %s\n", w)
 	}
-	pendingFile := pendingLendPath(env)
+	pendingFile := pendingLendPath(env, server)
 	if len(pre.Stops) > 0 {
-		// If setup already finished (same-lab marker present), drop any stale
-		// pending-lend.json left over from an earlier interruption.
+		// If setup for this exact lab already finished (same-lab marker present),
+		// drop only this lab's stale pending receipt.
 		if pendingFile != "" && slices.ContainsFunc(pre.Stops, func(s string) bool { return strings.Contains(s, "already in this lab") }) {
 			_ = os.Remove(pendingFile)
 		}
@@ -329,7 +352,11 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		return fmt.Errorf("Machine key: %w", err)
 	}
 	if u, err := user.Current(); err == nil && u.Username != "" {
-		fmt.Fprintf(env.out, "Lending for desktop account %s (Machine key %s)\n", u.Username, keyPath)
+		if env.getenv("SSH_CONNECTION") != "" || env.getenv("SSH_TTY") != "" {
+			fmt.Fprintf(env.out, "Lending as account %s (Machine key %s; SSH session — make sure this is the desktop account on this Mac)\n", u.Username, keyPath)
+		} else {
+			fmt.Fprintf(env.out, "Lending as account %s (Machine key %s)\n", u.Username, keyPath)
+		}
 	}
 
 	httpClient, err := policy.Client(60 * time.Second)
@@ -432,7 +459,7 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 		SignIn:      proof,
 		Expires:     st.Expires,
 	}); err != nil {
-		fmt.Fprintf(env.errw, "Warning: could not save resume receipt (%v); if setup is interrupted, run lab lend again.\n", err)
+		return fmt.Errorf("saving resume receipt before setup (%s): %w (nothing was changed; fix permissions and run lab lend again)", pendingFile, err)
 	}
 	if err := finishLendSetup(ctx, httpClient, server, st, proof, *caFile, *allowPlain, *andTest, env); err != nil {
 		if errors.Is(err, errLendTokenDead) && pendingFile != "" {
@@ -487,6 +514,9 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	if verr != nil {
 		return fmt.Errorf("the lab-agent downloaded from %s is not signed by the release key of Omarchy Mac Lab (%v); nothing was run", server, verr)
 	}
+	if err := verifyDownloadedArm64Agent(agentPath); err != nil {
+		return fmt.Errorf("the lab-agent downloaded from %s failed artifact verification (%v); nothing was run", server, err)
+	}
 	expectedSHA := hex.EncodeToString(hasher.Sum(nil))
 	if err := os.Chmod(agentPath, 0o500); err != nil {
 		return err
@@ -538,10 +568,40 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	})
 }
 
+// verifyDownloadedArm64Agent ensures the signed file downloaded from
+// /api/join/lab-agent is actually a Linux AArch64 lab-agent binary carrying
+// the lend-v1 capability marker (refusing older agents, wrong architectures,
+// or a signed lab CLI binary).
+func verifyDownloadedArm64Agent(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 128<<20))
+	if err != nil {
+		return err
+	}
+	ef, err := elf.NewFile(bytes.NewReader(b))
+	if err != nil {
+		return fmt.Errorf("not an ELF binary: %w", err)
+	}
+	defer ef.Close()
+	if ef.Machine != elf.EM_AARCH64 {
+		return fmt.Errorf("unexpected ELF architecture %s (want AArch64)", ef.Machine)
+	}
+	marker := append([]byte("omarchy-maclab-agent-capability:"), "lend-v1"...)
+	if !bytes.Contains(b, marker) {
+		return errors.New("binary lacks lab-agent lend-v1 capability marker")
+	}
+	return nil
+}
+
 // rootStageScript runs as root under sudo BEFORE executing a single byte of
-// lab-agent: it copies lab-agent, its signature, and the lend secret payload
-// into a root-owned 0700 directory under /run (rejecting symlinks and oversize
-// inputs), verifies BOTH the exact SHA-256 digest and the OpenSSH release
+// lab-agent: it verifies ownership of the staged inputs and copies lab-agent,
+// its signature, and the lend secret payload into a root-owned 0700 directory
+// under /run using non-blocking no-follow bounded dd (failing closed if
+// unavailable), verifies BOTH the exact SHA-256 digest and the OpenSSH release
 // signature on the root-owned copy using ssh-keygen -Y verify against the
 // compiled-in release key, and only then runs the root-owned lab-agent reading
 // the secret payload directly from the root-owned 0600 file (keeping secrets
@@ -553,25 +613,37 @@ umask 077
 agent_src=$1; sig_src=$2; payload_src=$3
 signer=$4; ns=$5; pubkey=$6; want_sha=$7
 shift 7
+if ! dd if=/dev/null of=/dev/null iflag=nofollow,nonblock status=none 2>/dev/null; then
+  echo "refused: dd does not support iflag=nofollow,nonblock" >&2
+  exit 1
+fi
+want_uid=${SUDO_UID:-0}
 stage=$(mktemp -d /run/lab-agent-stage.XXXXXX)
 trap 'rm -rf "$stage"' EXIT INT TERM
 chmod 700 "$stage"
-has_dd_nofollow=0
-if dd if=/dev/null of=/dev/null iflag=nofollow,nonblock status=none 2>/dev/null; then
-  has_dd_nofollow=1
-fi
+check_owner() {
+  p=$1
+  u=$(stat -c '%u' "$p" 2>/dev/null) || { echo "refused: cannot stat staged input" >&2; exit 1; }
+  if [ "$u" != "$want_uid" ] && [ "$u" != "0" ]; then
+    echo "refused: staged input owner mismatch" >&2
+    exit 1
+  fi
+}
 copy_reg() {
   src=$1; dst=$2; mode=$3; max=$4
+  parent=$(dirname "$src")
+  if [ -L "$parent" ] || [ ! -d "$parent" ]; then
+    echo "refused: staged input directory is not a real directory" >&2
+    exit 1
+  fi
+  check_owner "$parent"
   if [ -L "$src" ] || [ ! -f "$src" ]; then
     echo "refused: staged input is not a regular file" >&2
     exit 1
   fi
-  if [ "$has_dd_nofollow" -eq 1 ]; then
-    blocks=$(( (max / 65536) + 2 ))
-    dd if="$src" of="$dst" bs=65536 count="$blocks" iflag=nofollow,nonblock status=none
-  else
-    head -c "$((max + 1))" "$src" > "$dst"
-  fi
+  check_owner "$src"
+  blocks=$(( (max / 65536) + 2 ))
+  dd if="$src" of="$dst" bs=65536 count="$blocks" iflag=nofollow,nonblock status=none
   if [ -L "$dst" ] || [ ! -f "$dst" ]; then
     echo "refused: copied input is not a regular file" >&2
     exit 1
@@ -601,13 +673,17 @@ fi
 `
 
 func runSudoSetup(ctx context.Context, req sudoSetupRequest) error {
+	sudoPath, err := trustedSudoPath()
+	if err != nil {
+		return err
+	}
 	cmdArgs := []string{
 		"--", "/bin/sh", "-c", rootStageScript, "lab-lend-stage",
 		req.AgentPath, req.SigPath, req.PayloadPath,
 		req.ReleaseSigner, req.ReleaseNamespace, req.ReleaseKey, req.ExpectedSHA256,
 	}
 	cmdArgs = append(cmdArgs, req.Args...)
-	cmd := exec.CommandContext(ctx, "sudo", cmdArgs...)
+	cmd := exec.CommandContext(ctx, sudoPath, cmdArgs...)
 	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -668,12 +744,19 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 	// a transient tunnel drop can still retrieve an approval submitted right
 	// before the deadline.
 	retryUntil := time.Time{}
+	pollCtx := ctx
+	var cancel context.CancelFunc
 	if !expires.IsZero() {
 		retryUntil = expires.Add(15 * time.Second)
+		pollCtx, cancel = context.WithDeadline(ctx, retryUntil)
+		defer cancel()
 	}
 	backoff := lendRetryBase
 	for {
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if !retryUntil.IsZero() && time.Now().After(retryUntil) {
+			return api.LendStatus{}, errors.New("Nobody confirmed lending in time. Nothing was changed: run lab lend again.")
+		}
+		httpReq, err := http.NewRequestWithContext(pollCtx, http.MethodGet, u, nil)
 		if err != nil {
 			return api.LendStatus{}, err
 		}
@@ -685,11 +768,14 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 			if ctx.Err() != nil {
 				return api.LendStatus{}, ctx.Err()
 			}
-			if !retryUntil.IsZero() && time.Now().After(retryUntil) {
+			if pollCtx.Err() != nil || (!retryUntil.IsZero() && time.Now().After(retryUntil)) {
 				return api.LendStatus{}, fmt.Errorf("waiting for confirmation at %s: %w", server, err)
 			}
-			if !sleepLendRetry(ctx, backoff) {
-				return api.LendStatus{}, ctx.Err()
+			if !sleepLendRetry(pollCtx, backoff) {
+				if ctx.Err() != nil {
+					return api.LendStatus{}, ctx.Err()
+				}
+				return api.LendStatus{}, errors.New("Nobody confirmed lending in time. Nothing was changed: run lab lend again.")
 			}
 			backoff = min(backoff*2, 5*time.Second)
 			continue
@@ -699,8 +785,11 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 			msg := readLendError(resp)
 			resp.Body.Close()
 			if isTransientHTTPStatus(code) && (retryUntil.IsZero() || !time.Now().After(retryUntil)) {
-				if !sleepLendRetry(ctx, backoff) {
-					return api.LendStatus{}, ctx.Err()
+				if !sleepLendRetry(pollCtx, backoff) {
+					if ctx.Err() != nil {
+						return api.LendStatus{}, ctx.Err()
+					}
+					return api.LendStatus{}, errors.New("Nobody confirmed lending in time. Nothing was changed: run lab lend again.")
 				}
 				backoff = min(backoff*2, 5*time.Second)
 				continue
@@ -711,8 +800,11 @@ func waitForLendSession(ctx context.Context, c *http.Client, server, id string, 
 		resp.Body.Close()
 		if err != nil {
 			if errors.Is(err, errTransientLendPoll) && (retryUntil.IsZero() || !time.Now().After(retryUntil)) {
-				if !sleepLendRetry(ctx, backoff) {
-					return api.LendStatus{}, ctx.Err()
+				if !sleepLendRetry(pollCtx, backoff) {
+					if ctx.Err() != nil {
+						return api.LendStatus{}, ctx.Err()
+					}
+					return api.LendStatus{}, errors.New("Nobody confirmed lending in time. Nothing was changed: run lab lend again.")
 				}
 				backoff = min(backoff*2, 5*time.Second)
 				continue

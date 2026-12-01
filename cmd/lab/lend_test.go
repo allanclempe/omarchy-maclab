@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -143,10 +144,27 @@ func TestLabLendPreChecksOtherLabTTYAndTestEngineBeforePairing(t *testing.T) {
 	}
 }
 
+func fakeArm64AgentBytes(withCap bool) []byte {
+	hdr := make([]byte, 64)
+	copy(hdr[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	hdr[4] = 2     // ELFCLASS64
+	hdr[5] = 1     // ELFDATA2LSB
+	hdr[6] = 1     // EV_CURRENT
+	hdr[16] = 2    // ET_EXEC
+	hdr[18] = 0xb7 // EM_AARCH64
+	hdr[20] = 1    // EV_CURRENT
+	hdr[52] = 64   // e_ehsize
+	if withCap {
+		hdr = append(hdr, []byte("omarchy-maclab-agent-capability:")...)
+		hdr = append(hdr, []byte("lend-v1")...)
+	}
+	return hdr
+}
+
 func TestLabLendVerifiesAgentSignatureStagesPayloadAndPinsTestKey(t *testing.T) {
 	releasePriv, releasePub := testKeyPair(t)
 	macPriv, macPub := testKeyPair(t)
-	agentBytes := []byte("#!/bin/sh\necho fake-agent\n")
+	agentBytes := fakeArm64AgentBytes(true)
 	agentSum := sha256.Sum256(agentBytes)
 	wantSHA := hex.EncodeToString(agentSum[:])
 	agentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, agentBytes)
@@ -337,7 +355,7 @@ func TestLabLendVerifiesAgentSignatureStagesPayloadAndPinsTestKey(t *testing.T) 
 func TestLabLendResumesInterruptedSetupWithoutRePairing(t *testing.T) {
 	releasePriv, releasePub := testKeyPair(t)
 	macPriv, macPub := testKeyPair(t)
-	agentBytes := []byte("#!/bin/sh\necho fake-agent\n")
+	agentBytes := fakeArm64AgentBytes(true)
 	agentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, agentBytes)
 	const (
 		challenge   = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -398,14 +416,23 @@ func TestLabLendResumesInterruptedSetupWithoutRePairing(t *testing.T) {
 		errw:       io.Discard,
 	}
 
-	// First run approves in browser, persists pending-lend.json, then sudo fails.
+	// First run approves in browser, persists per-lab pending receipt, then sudo fails.
 	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil {
 		t.Fatal("expected first run to fail on interrupted sudo")
 	}
-	pendingPath := filepath.Join(stateDir, "pending-lend.json")
+	pendingPath := pendingLendPath(env, srv.URL)
 	st, err := os.Stat(pendingPath)
 	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("pending-lend.json stat = %v (%v), want 0600", st, err)
+		t.Fatalf("pending-lend receipt stat = %v (%v), want 0600", st, err)
+	}
+	// A same-lab pre-check stop for a DIFFERENT lab must NOT remove this receipt.
+	otherEnv := env
+	otherEnv.precheck = func(string) agent.UnprivilegedCheck {
+		return agent.UnprivilegedCheck{Stops: []string{"this Mac is already in this lab"}}
+	}
+	_ = runLabLend(context.Background(), []string{"--server", "https://other.example.org"}, otherEnv)
+	if _, err := os.Stat(pendingPath); err != nil {
+		t.Fatalf("same-lab stop for another server deleted unrelated pending receipt: %v", err)
 	}
 	if starts != 1 {
 		t.Fatalf("starts = %d, want 1", starts)
@@ -574,7 +601,20 @@ func TestRootStageScriptVerifiesBeforeExecAndRejectsTampering(t *testing.T) {
 	run := func(ap, sp, pp, sha string) ([]byte, error) {
 		cmd := exec.Command("/bin/sh", "-c", script, "lab-lend-stage",
 			ap, sp, pp, agent.ReleaseSigner, agent.ReleaseNamespace, releasePub, sha, "--arg1")
+		cmd.Env = append(os.Environ(), fmt.Sprintf("SUDO_UID=%d", os.Getuid()))
 		return cmd.CombinedOutput()
+	}
+
+	// On non-Linux hosts without GNU dd iflag=nofollow,nonblock (e.g. macOS BSD dd),
+	// rootStageScript must fail closed without executing a single byte.
+	if err := exec.Command("dd", "if=/dev/null", "of=/dev/null", "iflag=nofollow,nonblock", "status=none").Run(); err != nil {
+		if out, rerr := run(agentPath, sigPath, payloadPath, wantSHA); rerr == nil {
+			t.Fatalf("rootStageScript succeeded without GNU dd nofollow/nonblock:\n%s", out)
+		}
+		if _, serr := os.Stat(marker); !os.IsNotExist(serr) {
+			t.Fatal("rootStageScript executed binary despite lacking dd nofollow/nonblock")
+		}
+		return
 	}
 
 	// 1. Valid signed binary executes and receives payload on stdin.
@@ -618,5 +658,39 @@ func TestRootStageScriptVerifiesBeforeExecAndRejectsTampering(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("symlink agent executed!")
+	}
+}
+
+func TestLabLendRejectsSignedBinaryWithoutAgentCapabilityMarker(t *testing.T) {
+	releasePriv, releasePub := testKeyPair(t)
+	macPriv, macPub := testKeyPair(t)
+	// Signed valid arm64 ELF WITHOUT lab-agent's lend-v1 capability marker (e.g. lab CLI or older lab-agent).
+	wrongAgent := fakeArm64AgentBytes(false)
+	wrongSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, wrongAgent)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/join/lab-agent":
+			w.Write(wrongAgent)
+		case "/api/join/lab-agent.sig":
+			w.Write(wrongSig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ran := false
+	env := lendEnv{
+		releaseKey: releasePub,
+		runSetup:   func(context.Context, sudoSetupRequest) error { ran = true; return nil },
+	}
+	proof := api.SignInProof{PublicKey: macPub, Signature: string(sshsig.Sign(macPriv, api.SignInNamespace, []byte("c")))}
+	st := api.LendStatus{State: api.LendStateApproved, Token: "enr_tok", TermsSHA256: strings.Repeat("a", 64)}
+	if err := finishLendSetup(context.Background(), srv.Client(), srv.URL, st, proof, "", false, false, env); err == nil {
+		t.Fatal("expected finishLendSetup to reject signed binary missing lend-v1 capability marker")
+	}
+	if ran {
+		t.Fatal("runSetup called for binary missing lend-v1 capability marker")
 	}
 }

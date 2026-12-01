@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/omacom/omarchy-maclab/internal/labtest"
 )
 
@@ -60,10 +62,18 @@ func labTest(args []string) error {
 
 // labTestWithKey runs the suite using keyPath as LAB_MACHINE_KEY (when non-empty),
 // preserving the exact enrolled Machine key across custom XDG_STATE_HOME settings.
+// If stdin is not a terminal (e.g. `lab lend --and-test` started with redirected
+// stdin), it attaches /dev/tty to stdin so interactive prompts still work.
 func labTestWithKey(args []string, keyPath string) error {
 	argv, env, err := labTestCommandWithKey(runtime.GOOS, labtest.Engine, os.Getenv, os.Environ(), exec.LookPath, keyPath, args)
 	if err != nil {
 		return err
+	}
+	if st, err := os.Stdin.Stat(); err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+			_ = unix.Dup2(int(tty.Fd()), int(os.Stdin.Fd()))
+			_ = tty.Close()
+		}
 	}
 	return syscall.Exec(argv[0], argv, env)
 }

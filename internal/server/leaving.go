@@ -95,6 +95,8 @@ func (s *Server) endEnrollment(v *dev, l leaving) error {
 	v.mu.Unlock()
 	v.oobCallMu.Lock()
 	v.oobCallMu.Unlock()
+	unlockName := s.lockName(name)
+	defer unlockName()
 	if s.dev(name) != v {
 		return errMacGone
 	}
@@ -215,13 +217,14 @@ func (s *Server) afterRetiring(d *api.Device, l leaving) {
 	s.macSaid(d.Name, d.ID, macLeft, line)
 	s.handleRetired(d)
 	s.leftOnPeopleRecord(d, l)
-	if s.dev(d.Name) == nil {
-		if _, err := s.macOS().revoke(d.Name); err != nil {
-			s.log.Printf("retire %s: its macOS runner: %v", d.Name, err)
-		}
-		s.cancelDroppedMacOSRuns()
-		s.dropNamedState(d.Name)
+	// Caller holds lockName(d.Name), so no replacement Mac with d.Name can
+	// enroll until all name-keyed state (macOS runner, screenshots, serial log,
+	// baselines) from the retiring Mac has been removed.
+	if _, err := s.macOS().revoke(d.Name); err != nil {
+		s.log.Printf("retire %s: its macOS runner: %v", d.Name, err)
 	}
+	s.cancelDroppedMacOSRuns()
+	s.dropNamedState(d.Name)
 }
 
 // leftOnPeopleRecord writes a Mac's leaving in the People record, which is

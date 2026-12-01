@@ -90,10 +90,11 @@ func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
 	if h.Handle != "edith" || h.State != reports.HandleValidated {
 		t.Fatalf("Mac handle = %+v, want validated @edith", h)
 	}
-	// Grant stays committed through the pre-check-in retry window so enrollAgain
-	// verifies the full signature, and is cleaned up on first check-in.
-	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ? AND committed = 1`, hashSecret(st.Token)); n != 1 {
-		t.Errorf("expected committed lend_grant during retry window, got %d", n)
+	// Grant stays committed in lend_enrolled through the pre-check-in retry
+	// window so enrollAgain verifies the full signature, and is cleaned up on
+	// first check-in.
+	if n := l.count(`SELECT count(*) FROM lend_enrolled WHERE device_id = ? AND token_hash = ?`, er.DeviceID, hashSecret(st.Token)); n != 1 {
+		t.Errorf("expected committed lend_enrolled row during retry window, got %d", n)
 	}
 	// Retry with tampered signature must be refused, while valid signature succeeds.
 	badRetry, _ := json.Marshal(api.EnrollRequest{
@@ -378,8 +379,8 @@ func TestLabLendCrashReconciliationAndWithdrawnRequest(t *testing.T) {
 	if n := l.count(`SELECT count(*) FROM devices WHERE id = 'd-crashb'`); n != 1 {
 		t.Errorf("committed device was wrongly rolled back (count=%d)", n)
 	}
-	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ? AND committed = 1`, tokHashB); n != 1 {
-		t.Errorf("committed grant was not marked committed=1")
+	if n := l.count(`SELECT count(*) FROM lend_enrolled WHERE device_id = 'd-crashb' AND token_hash = ?`, tokHashB); n != 1 {
+		t.Errorf("committed grant was not recorded in lend_enrolled")
 	}
 	if n := l.count(`SELECT count(*) FROM lend_pending WHERE device_id = 'd-crashb'`); n != 0 {
 		t.Errorf("lend_pending row was not deleted after commit reconciliation")
@@ -390,37 +391,52 @@ func TestLabLendCrashReconciliationAndWithdrawnRequest(t *testing.T) {
 }
 
 func TestLabLendMigration19To20Upgrade(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "labd.db")
-	db, err := sqlitedb.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
+	// Verify BOTH the original 11-column v19 lend_grants schema (1551c0a4) AND
+	// the intermediate 14-column v19 variant (026e88cc) upgrade cleanly to v20
+	// without duplicate-column errors.
+	schemas := map[string]string{
+		"orig-11col": `CREATE TABLE lend_grants (
+			token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
+			machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
+			replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
+			was_handle TEXT NOT NULL DEFAULT '', was_signed_at INTEGER NOT NULL DEFAULT 0,
+			expires INTEGER NOT NULL
+		); PRAGMA user_version = 19;`,
+		"extended-14col": `CREATE TABLE lend_grants (
+			token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
+			machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
+			replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
+			was_handle TEXT NOT NULL DEFAULT '', was_signed_at INTEGER NOT NULL DEFAULT 0,
+			expires INTEGER NOT NULL, device_id TEXT NOT NULL DEFAULT '',
+			device_key TEXT NOT NULL DEFAULT '', committed INTEGER NOT NULL DEFAULT 0
+		); PRAGMA user_version = 19;`,
 	}
-	// Seed schema at exact version 19 (original 0019_lend_grants without
-	// device_id/device_key/committed/lend_pending).
-	if _, err := db.Exec(`CREATE TABLE lend_grants (
-		token_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, pub_key TEXT NOT NULL,
-		machine_id TEXT NOT NULL, account_id INTEGER NOT NULL, handle TEXT NOT NULL,
-		replace_signin INTEGER NOT NULL DEFAULT 0, was_account_id INTEGER NOT NULL DEFAULT 0,
-		was_handle TEXT NOT NULL DEFAULT '', was_signed_at INTEGER NOT NULL DEFAULT 0,
-		expires INTEGER NOT NULL
-	); PRAGMA user_version = 19;`); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st, err := openStore(dbPath)
-	if err != nil {
-		t.Fatalf("openStore upgrading v19 -> v20: %v", err)
-	}
-	defer st.db.Close()
-	if pending, err := st.pendingLendGrants(); err != nil || len(pending) != 0 {
-		t.Fatalf("pendingLendGrants after v19->v20 upgrade: %v %v", pending, err)
-	}
-	if g, err := st.lendGrant("none", time.Now()); err != nil || g != nil {
-		t.Fatalf("lendGrant after v19->v20 upgrade: %v %v", g, err)
+	for name, ddl := range schemas {
+		t.Run(name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "labd.db")
+			db, err := sqlitedb.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(ddl); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			st, err := openStore(dbPath)
+			if err != nil {
+				t.Fatalf("openStore upgrading v19 (%s) -> v20: %v", name, err)
+			}
+			defer st.db.Close()
+			if pending, err := st.pendingLendGrants(); err != nil || len(pending) != 0 {
+				t.Fatalf("pendingLendGrants after v19->v20 upgrade: %v %v", pending, err)
+			}
+			if g, err := st.lendGrant("none", time.Now()); err != nil || g != nil {
+				t.Fatalf("lendGrant after v19->v20 upgrade: %v %v", g, err)
+			}
+		})
 	}
 }
 
@@ -434,15 +450,21 @@ func TestLabLendOldAgentVersionUnprovedTTLAndValidPollUnderRefusals(t *testing.T
 		t.Fatalf("old agent version start: %d %s", w.Code, w.Body)
 	}
 
-	// 1b. Stale signed ELF binary missing lend-stdin flag is also refused at /api/lend/start.
-	staleELF := filepath.Join(t.TempDir(), "lab-agent-old")
-	if err := os.WriteFile(staleELF, []byte("\x7fELFold-agent-0.12.0-without-lend-flags"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// 1b. Stale arm64 ELF, wrong-arch x86_64 ELF, and non-ELF text all fail closed.
 	oldLab.s.cfg.LabAgent = "0.13.0"
-	oldLab.s.cfg.AgentBinary = staleELF
-	if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("stale ELF binary start: %d %s, want 503", w.Code, w.Body)
+	for name, content := range map[string][]byte{
+		"arm64-no-cap":   fakeArm64AgentELF(false),
+		"amd64-with-cap": fakeAgentELF(0x3e, true),
+		"plain-text":     []byte("#!/bin/sh\necho omarchy-maclab-agent-capability:lend-v1\n"),
+	} {
+		f := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(f, content, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oldLab.s.cfg.AgentBinary = f
+		if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s binary start: %d %s, want 503", name, w.Code, w.Body)
+		}
 	}
 
 	// 2. Unproved sessions expire after unprovedSessionTTL (30s) rather than 10m.
@@ -518,5 +540,68 @@ func TestMyMacsReplaceAlwaysWindow(t *testing.T) {
 	d2 := v.snapshot()
 	if d2.WindowWanted == nil || len(d2.WindowWanted.Rules) != 1 || d2.WindowWanted.Rules[0] != monFri {
 		t.Fatalf("WindowWanted with existing rule = %+v, want only mon-fri", d2.WindowWanted)
+	}
+}
+
+func TestLabLendCrashSafeBlockRetirementOnStartupAndNameReuseCleanup(t *testing.T) {
+	l, _ := lendLab(t)
+	l.signedIn(maintainerID).did("/people/mark", "handle", "edith", "as", "invite")
+	v, secret := l.signedIn(edithID).lent("edith-block")
+	if v == nil || secret == "" {
+		t.Fatal("failed to lend edith-block")
+	}
+	sdir := l.s.screenDir("edith-block")
+	if err := os.MkdirAll(sdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shot := filepath.Join(sdir, "old.png")
+	if err := os.WriteFile(shot, []byte("old-secret-screen"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an interrupted Block: write Block policy to labd.db WITHOUT
+	// calling endEnrollmentsOf, then run startup reconcileBlockedDevices().
+	if err := l.s.store.block(edithID, maintainerID, "policy violation", l.clock.Now()); err != nil {
+		t.Fatalf("store.block: %v", err)
+	}
+	if err := l.s.reconcileBlockedDevices(); err != nil {
+		t.Fatalf("reconcileBlockedDevices: %v", err)
+	}
+	if n := l.count(`SELECT count(*) FROM devices WHERE name = 'edith-block'`); n != 0 {
+		t.Fatalf("Blocked account's Mac still in devices after startup reconciliation (%d)", n)
+	}
+	if n := l.count(`SELECT count(*) FROM ended WHERE name = 'edith-block'`); n != 1 {
+		t.Fatalf("Blocked account's Mac missing ended secret record (%d)", n)
+	}
+	if _, err := os.Stat(shot); !os.IsNotExist(err) {
+		t.Fatalf("screenshot from retired Mac was not deleted on Block reconciliation")
+	}
+}
+
+func TestLabLendApprovedSessionAdmissionBoundAndSupersede(t *testing.T) {
+	l, _ := lendLab(t)
+	l.signedIn(maintainerID).did("/people/mark", "handle", "edith", "as", "invite")
+	edith := l.signedIn(edithID)
+
+	// First approval occupies one approved slot; second approval by the same
+	// Volunteer supersedes and immediately frees the first Approved session.
+	s1, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	r1 := edith.post("/lend/confirm/approve", "code", s1.Code, "name", "edith-first", "accept_terms", termsSum())
+	if r1.Code != http.StatusOK || !strings.Contains(r1.Body.String(), `id="lend-done"`) {
+		t.Fatalf("approve 1: %d %s", r1.Code, refusalIn(r1.Body.String()))
+	}
+	s2, _ := l.startLend([]string{"apple," + lendModelID}, true)
+	r2 := edith.post("/lend/confirm/approve", "code", s2.Code, "name", "edith-second", "accept_terms", termsSum())
+	if r2.Code != http.StatusOK || !strings.Contains(r2.Body.String(), `id="lend-done"`) {
+		t.Fatalf("approve 2: %d %s", r2.Code, refusalIn(r2.Body.String()))
+	}
+	if got := l.s.lendSessions.bySessionID(s1.ID, l.clock.Now()); got != nil {
+		t.Fatalf("superseded Approved session s1 was not dropped")
+	}
+	l.s.lendSessions.mu.Lock()
+	_, _, approved := l.s.lendSessions.gcLocked(l.clock.Now())
+	l.s.lendSessions.mu.Unlock()
+	if approved != 1 {
+		t.Fatalf("approvedActive = %d, want 1", approved)
 	}
 }

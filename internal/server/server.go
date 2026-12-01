@@ -266,6 +266,10 @@ type Server struct {
 	// handleChangeMu has an assignment of a Mac's handle and a sign-in from
 	// the lab (lab_signin.go) change it one at a time.
 	handleChangeMu sync.Mutex
+	// nameLocks serializes enrollment and retirement (including named-state
+	// cleanup) per Mac name so a replacement Mac cannot publish under a name
+	// while the previous Mac's screenshots, logs, or runner are still on disk.
+	nameLocks map[string]*nameLockEntry
 	// retiredAudit is where labd's copy of each Mac retired since it started
 	// keeps its Audit log, under mu (access.go).
 	retiredAudit map[*dev]string
@@ -285,6 +289,90 @@ type Server struct {
 	// execRecorded, which only a test sets, runs once a lab exec's line is
 	// in the Exec record and before its command is queued for the Mac.
 	execRecorded func()
+}
+
+type nameLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockName serializes retirement (including named-state cleanup) and new
+// enrollment for name without holding s.mu across I/O. Lock order relative to
+// other server mutexes: forgetting -> handleChangeMu -> lockName.
+func (s *Server) lockName(name string) func() {
+	s.mu.Lock()
+	if s.nameLocks == nil {
+		s.nameLocks = map[string]*nameLockEntry{}
+	}
+	e := s.nameLocks[name]
+	if e == nil {
+		e = &nameLockEntry{}
+		s.nameLocks[name] = e
+	}
+	e.refs++
+	s.mu.Unlock()
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		s.mu.Lock()
+		e.refs--
+		if e.refs == 0 && s.nameLocks[name] == e {
+			delete(s.nameLocks, name)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// reconcileBlockedDevices finishes retiring any Volunteer Mac whose owner was
+// Blocked before an unexpected stop prevented endEnrollmentsOf from completing,
+// before devices are loaded or secrets accepted.
+func (s *Server) reconcileBlockedDevices() error {
+	people, err := s.store.knownPeople()
+	if err != nil {
+		return err
+	}
+	handles := make(map[int64]string, len(people))
+	for _, k := range people {
+		handles[k.AccountID] = k.Handle
+	}
+	blockedBy := map[int64]string{}
+	for _, k := range people {
+		if k.Blocked {
+			by := handles[k.BlockedBy]
+			if by == "" {
+				by = "a Maintainer"
+			}
+			blockedBy[k.AccountID] = by
+		}
+	}
+	if len(blockedBy) == 0 {
+		return nil
+	}
+	rows, err := s.store.devices()
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.d.VolunteerID == 0 {
+			continue
+		}
+		by, ok := blockedBy[row.d.VolunteerID]
+		if !ok {
+			continue
+		}
+		d := row.d
+		ended := &endedRow{secretHash: row.secretHash, name: d.Name, by: by}
+		if err := s.store.retire(&d, leftBlocked, s.now(), ended); err != nil {
+			return fmt.Errorf("reconciling blocked Mac %s: %w", d.Name, err)
+		}
+		s.handleRetired(&d)
+		if _, err := s.macOS().revoke(d.Name); err != nil {
+			s.log.Printf("reconcile blocked %s: macOS runner: %v", d.Name, err)
+		}
+		s.dropNamedState(d.Name)
+		s.log.Printf("startup: retired %s belonging to Blocked account %d", d.Name, d.VolunteerID)
+	}
+	return nil
 }
 
 // clock is where labd reads time: Config.Clock, or the wall clock when unset.
@@ -467,6 +555,9 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		logger.Printf("%s is ignored: the admin token is retired, and the file can be deleted", filepath.Join(cfg.DataDir, "admin.token"))
 	}
 	if err := s.reconcilePendingLends(); err != nil {
+		return nil, err
+	}
+	if err := s.reconcileBlockedDevices(); err != nil {
 		return nil, err
 	}
 	rows, err := st.devices()
@@ -1221,6 +1312,8 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 		s.handleChangeMu.Lock()
 		defer s.handleChangeMu.Unlock()
 	}
+	unlockName := s.lockName(t.Name)
+	defer unlockName()
 	var deviceKey string
 	if grant != nil {
 		if err := s.precheckLendSignIn(grant, machineID); err != nil {
@@ -1271,6 +1364,7 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.devs[d.Name] = v
 	s.mu.Unlock()
+	s.lendSessions.dropByTokenHash(tokHash)
 	go s.deviceLoop(v)
 	s.log.Printf("enrolled %s (%s, %s); terms %s accepted", d.Name, d.Kind, req.Facts.DTModel, short(req.TermsSHA256))
 	s.joined(v)
