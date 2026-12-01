@@ -217,22 +217,21 @@ type Server struct {
 	// drain holds queued jobs back before a Deploy or a Maintenance run.
 	drain drain
 
-	mu          sync.Mutex
-	devs        map[string]*dev // by name
-	cancels     map[string]context.CancelFunc
-	cancelWhy   map[string]string // why a job in cancels was canceled, when whoever did said
-	inFlight    jobsInFlight      // under jobMu; see forgetting.go
-	hub         hub
-	builds      *buildMgr
-	notifyHooks []func(Notification)
-	conns       maintainerConns
-	bconns      maintainerConns // named builders' open requests, by generation
-	serialMu    sync.Mutex
+	mu           sync.Mutex
+	devs         map[string]*dev // by name
+	cancels      map[string]context.CancelFunc
+	cancelWhy    map[string]string // why a job in cancels was canceled, when whoever did said
+	inFlight     jobsInFlight      // under jobMu; see forgetting.go
+	hub          hub
+	builds       *buildMgr
+	notifyHooks  []func(Notification)
+	conns        maintainerConns
+	bconns       maintainerConns // named builders' open requests, by generation
+	serialMu     sync.Mutex
 	callers      *callerLog
 	signIns      signInStates
 	labSignIns   labSignIns
 	lendSessions lendSessions
-	lendGrants   lendGrants
 	site         *web.Site
 	// lines is the record of what the two Signal groups are told; labGroup
 	// and agents hold a function for each event (lines_lab.go, lines_agents.go).
@@ -613,11 +612,15 @@ func (s *Server) monitor() {
 func (s *Server) allDevs() []*dev {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]*dev, 0, len(s.devs))
-	for _, v := range s.devs {
-		out = append(out, v)
+	names := make([]string, 0, len(s.devs))
+	for name := range s.devs {
+		names = append(names, name)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].d.Name < out[j].d.Name })
+	sort.Strings(names)
+	out := make([]*dev, 0, len(names))
+	for _, name := range names {
+		out = append(out, s.devs[name])
+	}
 	return out
 }
 
@@ -786,10 +789,11 @@ func (s *Server) routes() []route {
 		// `lab sign-in <mac>` (lab_signin.go): the person's browser signs
 		// in with GitHub at the address the first gives.
 		{"GET /sign-in/mac/{id}", anyone, s.hLabSignInBrowser},
-		// `lab lend` (lend_session.go): starts a short-lived lend session and
-		// waits for browser confirmation at /lend/confirm.
+		// `lab lend` (lend_session.go): starts a short-lived lend session,
+		// proves the Machine key, and waits for browser confirmation at /lend/confirm.
 		{"POST /api/lend/start", anyone, s.hLendStart},
-		{"GET /api/lend/sessions/{id}", anyone, s.hLendSessionWait},
+		{"POST /api/lend/session/proof", anyone, s.hLendSessionProof},
+		{"GET /api/lend/session", anyone, s.hLendSessionWait},
 		{"POST /sign-out", anyone, s.hSignOut},
 		// Reports from omarchy-m-test, and the two links each is answered
 		// with (reports.go): the deletion link's secret is its credential.
@@ -1180,7 +1184,14 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	secret := "dev_" + randHex(24)
 	if t.ActivatedBy != "" {
-		s.enrollAgain(w, r, &t.EnrollTokenRequest, tokHash, keyHash, t.ActivatedBy, secret)
+		s.enrollAgain(w, r, &t.EnrollTokenRequest, tokHash, keyHash, t.ActivatedBy, secret, req.SignIn)
+		return
+	}
+	// Verify the Machine-key proof BEFORE binding the token so an invalid or
+	// missing proof can never bind a Volunteer token.
+	grant, machineID, err := s.verifyLendEnrollment(t, tokHash, req.SignIn)
+	if err != nil {
+		s.refusedEnrollment(w, t.Name, err)
 		return
 	}
 	if keyHash == "" { // an older lab-agent: no enrolling again with this token
@@ -1193,28 +1204,25 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 		s.refusedToken(w, r, 403, tokenOtherMacs)
 		return
 	}
-	if err := s.mayEnroll(t); err != nil {
-		s.refusedEnrollment(w, t.Name, err)
-		return
-	}
-	grant, machineID, err := s.verifyLendEnrollment(tokHash, req)
-	if err != nil {
-		s.refusedEnrollment(w, t.Name, err)
-		return
-	}
+	// Hold forgetting.RLock -> handleChangeMu -> mu across commit-time
+	// eligibility checks, labd.db activation, and reports.db Mac sign-in so
+	// Block/Forget/Cap/SignIn changes cannot race in and neither store is
+	// exposed without the other succeeding.
+	s.forgetting.RLock()
+	defer s.forgetting.RUnlock()
 	if grant != nil {
-		s.forgetting.RLock()
-		defer s.forgetting.RUnlock()
 		s.handleChangeMu.Lock()
 		defer s.handleChangeMu.Unlock()
-		if err := s.precheckLendSignIn(grant, machineID); err != nil {
-			s.refusedEnrollment(w, t.Name, err)
-			return
-		}
+	}
+	var deviceKey string
+	if grant != nil {
+		s.handlesMu.Lock()
+		deviceKey = s.resolveLendDeviceKey(machineID)
+		s.handlesMu.Unlock()
 	}
 	d := api.Device{ID: "d-" + randHex(6), Name: t.Name, Label: t.Label, Model: t.Model, VolunteeredBy: t.VolunteeredBy, LinkedLogin: t.VolunteerLogin,
 		State: api.StateNew, StateReason: "enrolled; run a baseline job", Facts: req.Facts, Enrollment: enrollment(&t.EnrollTokenRequest, api.Enrollment{}),
-		MachineID: machineID, TermsSHA256: req.TermsSHA256, TermsAccepted: s.now()}
+		MachineID: machineID, DeviceKey: deviceKey, TermsSHA256: req.TermsSHA256, TermsAccepted: s.now()}
 	d.Volunteer = d.IsVolunteer()
 	d.FirstBaseline = &api.FirstBaseline{}
 	if d.IsVolunteer() {
@@ -1223,10 +1231,17 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	v := newDev(s, d, hashSecret(secret))
 	v.enrolledWith = tokHash
 	s.mu.Lock()
-	if _, dup := s.devs[d.Name]; dup {
+	if err := s.mayEnrollLocked(t); err != nil {
 		s.mu.Unlock()
-		s.refusedEnrollment(w, d.Name, s.mayEnroll(t))
+		s.refusedEnrollment(w, d.Name, err)
 		return
+	}
+	if grant != nil {
+		if err := s.precheckLendSignInLocked(grant, machineID); err != nil {
+			s.mu.Unlock()
+			s.refusedEnrollment(w, d.Name, err)
+			return
+		}
 	}
 	// Used up here, under s.mu, in one transaction with the device's row: of
 	// two enrollments racing with one token, one gets the Mac and the other
@@ -1236,16 +1251,40 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 		s.refusedToken(w, r, 403, tokenRefused)
 		return
 	}
+	var macHandle *reports.MacHandle
+	var replacedHandle string
+	if grant != nil {
+		var serr error
+		macHandle, replacedHandle, serr = s.commitLendSignIn(deviceKey, grant, machineID)
+		if serr != nil {
+			if rbErr := s.store.rollbackActivation(tokHash, keyHash, d.ID); rbErr != nil {
+				s.log.Printf("enrolling %s: rollback activation after sign-in error (%v): %v", d.Name, serr, rbErr)
+			}
+			s.mu.Unlock()
+			s.refusedEnrollment(w, d.Name, serr)
+			return
+		}
+		_ = s.store.deleteLendGrant(tokHash)
+	}
 	s.devs[d.Name] = v
 	s.mu.Unlock()
 	go s.deviceLoop(v)
 	s.log.Printf("enrolled %s (%s, %s); terms %s accepted", d.Name, d.Kind, req.Facts.DTModel, short(req.TermsSHA256))
 	s.joined(v)
-	resp := api.EnrollResponse{DeviceID: d.ID, Name: d.Name, Secret: secret, AgentEnrollment: s.agentEnrollment(d.Enrollment)}
-	if grant != nil {
-		if h := s.completeLendSignIn(v, grant, machineID); h != nil {
-			resp.Handle, resp.HandleState = h.Handle, h.State
+	if grant != nil && replacedHandle != "" {
+		line := recordLine{
+			At:      s.now(),
+			ActorID: grant.AccountID,
+			Actor:   grant.Handle,
+			What:    fmt.Sprintf("signed %s in while lending, replacing its Mac handle @%s", d.Name, replacedHandle),
 		}
+		if err := s.store.addRecord(line); err != nil {
+			s.log.Printf("lend sign-in of %s: People record: %v", d.Name, err)
+		}
+	}
+	resp := api.EnrollResponse{DeviceID: d.ID, Name: d.Name, Secret: secret, AgentEnrollment: s.agentEnrollment(d.Enrollment)}
+	if macHandle != nil && macHandle.Handle != "" {
+		resp.Handle, resp.HandleState = macHandle.Handle, macHandle.State()
 	}
 	writeJSON(w, resp)
 }
@@ -1266,11 +1305,22 @@ func (s *Server) refusedEnrollment(w http.ResponseWriter, name string, err error
 // enrolling again before its Mac's first check-in, because the first answer
 // never reached it. The Mac keeps its enrollment and gets a new secret.
 // Anything else is refused as an unknown token would be.
-func (s *Server) enrollAgain(w http.ResponseWriter, r *http.Request, t *api.EnrollTokenRequest, tokHash, keyHash, activatedBy, secret string) {
+func (s *Server) enrollAgain(w http.ResponseWriter, r *http.Request, t *api.EnrollTokenRequest, tokHash, keyHash, activatedBy, secret string, proof *api.SignInProof) {
 	v := s.dev(t.Name)
 	if keyHash == "" || subtle.ConstantTimeCompare([]byte(keyHash), []byte(activatedBy)) != 1 || v == nil {
 		s.refusedToken(w, r, 403, tokenRefused)
 		return
+	}
+	if t.Volunteer {
+		if proof == nil || s.macSignIns == nil {
+			s.refusedToken(w, r, 403, tokenRefused)
+			return
+		}
+		mid, err := s.macSignIns.MachineIDOf(proof.PublicKey)
+		if err != nil || mid != v.snapshot().MachineID {
+			s.refusedToken(w, r, 403, tokenRefused)
+			return
+		}
 	}
 	v.mu.Lock()
 	ok := !v.forgotten && v.d.BootID == "" && v.enrolledWith == tokHash

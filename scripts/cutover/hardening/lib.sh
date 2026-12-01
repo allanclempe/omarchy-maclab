@@ -531,13 +531,16 @@ with open(sys.argv[2], encoding="utf-8") as f:
 with open(sys.argv[3], "w", encoding="utf-8") as f:
     json.dump({"public_key": sys.argv[1], "signature": sig}, f)
 PY
+  curl -fsS -X POST "$ADDRESS/api/lend/session/proof" -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $id" --data-binary "@$WORK/sim-signin-$name.json" >/dev/null \
+    || fail "POST /api/lend/session/proof for $name failed"
   form "lookup-$name" --session "$WORK/lender.session" --page /lend/confirm \
     /lend/confirm "code=$code"
   terms_sha="$(sed -n 's/.*name="accept_terms" value="\([0-9a-f]\{64\}\)".*/\1/p' "$WORK/lookup-$name.body" | head -n 1)"
   [[ -n $terms_sha ]] || fail "confirm page for $name had no terms sha256: $(status_of "lookup-$name") $(said_of "lookup-$name")"
   form "join-$name" --session "$WORK/lender.session" --page /lend/confirm \
     /lend/confirm/approve "code=$code" "name=$name" "accept_terms=$terms_sha"
-  token="$(curl -fsS "$ADDRESS/api/lend/sessions/$id?wait=1" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')"
+  token="$(curl -fsS -H "Authorization: Bearer $id" "$ADDRESS/api/lend/session?wait=1" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')"
   rm -f "$WORK/join-$name.body" "$WORK/lookup-$name.body"
   [[ -n $token ]] || fail "lend session for $name returned no token: $(status_of "join-$name") $(said_of "join-$name")"
   sim_mac "$name" "$token" "$WORK/sim-signin-$name.json"

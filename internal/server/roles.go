@@ -82,12 +82,39 @@ func (s *Server) person(accountID int64) (Person, error) {
 	return k.Person, nil
 }
 
+// personLocked is person with s.mu already held.
+func (s *Server) personLocked(accountID int64) (Person, error) {
+	k, err := s.store.knownPerson(accountID)
+	if err != nil {
+		return Person{}, err
+	}
+	k.Person.Admin = slices.Contains(s.cfg.Admins, k.Person.AccountID)
+	k.Person.Volunteer = len(s.macsLentByLocked(k.Person.AccountID)) > 0
+	return k.Person, nil
+}
+
 // macsLentBy names the enrolled Macs the person lends, in order.
 func (s *Server) macsLentBy(accountID int64) []string {
 	var names []string
 	for _, v := range s.allDevs() {
 		v.mu.Lock()
 		if v.d.VolunteerID == accountID && accountID != 0 && !v.forgotten && v.d.State != api.StateLeft {
+			names = append(names, v.d.Name)
+		}
+		v.mu.Unlock()
+	}
+	return names
+}
+
+// macsLentByLocked is macsLentBy with s.mu already held.
+func (s *Server) macsLentByLocked(accountID int64) []string {
+	if accountID == 0 {
+		return nil
+	}
+	var names []string
+	for _, v := range s.devs {
+		v.mu.Lock()
+		if v.d.VolunteerID == accountID && !v.forgotten && v.d.State != api.StateLeft {
 			names = append(names, v.d.Name)
 		}
 		v.mu.Unlock()

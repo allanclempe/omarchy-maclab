@@ -46,9 +46,9 @@ import (
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/githubtest"
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
-	"github.com/omacom/omarchy-maclab/internal/sshsig"
 	"github.com/omacom/omarchy-maclab/internal/oob"
 	"github.com/omacom/omarchy-maclab/internal/oobd"
+	"github.com/omacom/omarchy-maclab/internal/sshsig"
 )
 
 // Product ids the real mini read on the M1 Pro and the M2 Max.
@@ -217,8 +217,8 @@ func (n named) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 var (
-	csrfField   = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
-	termsField  = regexp.MustCompile(`name="accept_terms" value="([0-9a-f]{64})"`)
+	csrfField  = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+	termsField = regexp.MustCompile(`name="accept_terms" value="([0-9a-f]{64})"`)
 )
 
 // volunteer has the account sign in at the lab as a browser would, confirm a
@@ -263,6 +263,15 @@ func (m *mini) volunteer(lab, name, account string) error {
 	if err := json.Unmarshal([]byte(startResp), &start); err != nil {
 		return err
 	}
+	sig := sshsig.Sign(priv, api.SignInNamespace, []byte(start.Challenge))
+	proof := &api.SignInProof{PublicKey: pubStr, Signature: string(sig)}
+	proofBody, _ := json.Marshal(proof)
+	proofReq, _ := http.NewRequest("POST", lab+"/api/lend/session/proof", bytes.NewReader(proofBody))
+	proofReq.Header.Set("Content-Type", "application/json")
+	proofReq.Header.Set("Authorization", "Bearer "+start.ID)
+	if _, err := page(c.Do(proofReq)); err != nil {
+		return err
+	}
 	if _, err := page(c.Get(lab + "/sign-in")); err != nil {
 		return err
 	}
@@ -294,7 +303,9 @@ func (m *mini) volunteer(lab, name, account string) error {
 	if _, err := page(c.Do(req2)); err != nil {
 		return err
 	}
-	statusBody, err := page(c.Get(lab + "/api/lend/sessions/" + start.ID + "?wait=1"))
+	pollReq, _ := http.NewRequest("GET", lab+"/api/lend/session?wait=1", nil)
+	pollReq.Header.Set("Authorization", "Bearer "+start.ID)
+	statusBody, err := page(c.Do(pollReq))
 	if err != nil {
 		return err
 	}
@@ -305,8 +316,7 @@ func (m *mini) volunteer(lab, name, account string) error {
 	if st.Token == "" {
 		return fmt.Errorf("the lab handed out no token for %s (%s: %s)", name, st.State, st.Message)
 	}
-	sig := sshsig.Sign(priv, api.SignInNamespace, []byte(start.Challenge))
-	return m.joinWithSignIn(lab, name, st.Token, &api.SignInProof{PublicKey: pubStr, Signature: string(sig)})
+	return m.joinWithSignIn(lab, name, st.Token, proof)
 }
 
 func ridOf(r *http.Request) (int, error) {

@@ -16,17 +16,34 @@ import (
 
 // waitPIDFile holds the PID of a `lab lend --and-test` process while `lab test`
 // runs right after enrollment: lab-agent holds off checking in until that
-// exact process exits (or expires), so the lab's automatic first baseline never
-// reboots the Mac mid-test. Lives under /run so a reboot always clears it.
+// exact process exits, so the lab's automatic first baseline never reboots the
+// Mac mid-test. Lives under /run so a reboot always clears it.
 const (
 	waitPIDFile = "/run/lab-agent/wait-for-test.json"
-	waitPIDMax  = 2 * time.Hour
+	waitPIDWarn = 2 * time.Hour
 )
 
 type waitPIDRecord struct {
 	PID       int       `json:"pid"`
 	StartTime string    `json:"start_time"`
 	Expires   time.Time `json:"expires"`
+}
+
+func ensureRootDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is not a real directory", dir)
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s is not owned by uid %d", dir, os.Geteuid())
+	}
+	return os.Chmod(dir, 0o700)
 }
 
 func recordWaitPID(path string, pid, uid int, now time.Time) error {
@@ -40,11 +57,11 @@ func recordWaitPID(path string, pid, uid int, now time.Time) error {
 	if err != nil {
 		return fmt.Errorf("wait-pid %d: %w", pid, err)
 	}
-	rec := waitPIDRecord{PID: pid, StartTime: start, Expires: now.Add(waitPIDMax)}
-	b, _ := json.Marshal(rec)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := ensureRootDir(filepath.Dir(path)); err != nil {
 		return err
 	}
+	rec := waitPIDRecord{PID: pid, StartTime: start, Expires: now.Add(waitPIDWarn)}
+	b, _ := json.Marshal(rec)
 	return writeAtomicSecret(path, append(b, '\n'))
 }
 
@@ -76,8 +93,23 @@ func writeAtomicSecret(path string, data []byte) error {
 }
 
 func waitForTestPID(ctx context.Context, path string, clk Clock, logf func(string, ...any)) {
-	b, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
+		return
+	}
+	st, serr := f.Stat()
+	if serr != nil || !st.Mode().IsRegular() || st.Size() > 4096 {
+		f.Close()
+		return
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		f.Close()
+		return
+	}
+	b := make([]byte, st.Size())
+	_, rerr := f.Read(b)
+	f.Close()
+	if rerr != nil {
 		return
 	}
 	var rec waitPIDRecord
@@ -92,13 +124,22 @@ func waitForTestPID(ctx context.Context, path string, clk Clock, logf func(strin
 	if logf != nil {
 		logf("waiting for local lab test (pid %d) to finish before checking in", rec.PID)
 	}
+	warnedLong := false
 	for ctx.Err() == nil {
-		if clk.Now().After(rec.Expires) || !procStillAlive(rec.PID, rec.StartTime) {
-			break
+		if !procStillAlive(rec.PID, rec.StartTime) {
+			os.Remove(path)
+			return
+		}
+		if !warnedLong && !rec.Expires.IsZero() && clk.Now().After(rec.Expires) {
+			warnedLong = true
+			if logf != nil {
+				logf("local lab test (pid %d) is still running past %s; continuing to wait before checking in", rec.PID, waitPIDWarn)
+			}
 		}
 		sleepCtx(ctx, clk, time.Second)
 	}
-	os.Remove(path)
+	// ctx was cancelled (e.g. lab-agent restart) while the test is still
+	// running: preserve waitPIDFile so the restarted agent keeps holding off.
 }
 
 func procStillAlive(pid int, wantStart string) bool {

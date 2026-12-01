@@ -339,29 +339,35 @@ var errOtherLabUnreachable = errors.New("the other lab did not answer")
 
 // leaveOtherLab leaves the lab cfg names: it tells that lab best-effort with
 // the Mac's device secret there, then removes that lab's setup locally. If the
-// old lab does not answer, local removal still proceeds and
-// errOtherLabUnreachable is returned so setup warns the owner.
+// old lab is reachable and explicitly refuses (4xx, e.g. Lab-owned in that
+// lab), setup stops without removing it locally. If the old lab cannot be
+// reached, local removal still proceeds and errOtherLabUnreachable is returned
+// so setup warns the owner.
 func leaveOtherLab(ctx context.Context, cfg *Config, remove func() error) error {
 	rec := &left{Server: cfg.Server, ServerCA: cfg.ServerCA, AllowPlainHTTP: cfg.AllowPlainHTTP, Secret: cfg.Secret}
-	told := rec.tellLabd(ctx)
+	res, err := rec.tellLabdResult(ctx)
+	if res == leaveRefused {
+		return fmt.Errorf("the lab at %s refused to let %s leave (%v); nothing was changed", cfg.Server, cfg.Name, err)
+	}
 	if err := remove(); err != nil {
 		return err
 	}
-	if !told {
+	if res == leaveUnreachable {
 		return errOtherLabUnreachable
 	}
 	return nil
 }
 
 // checkJoin has the lab test the Join command's token and bind it to this
-// Mac's activation key. What would refuse the enrollment is said here.
-func checkJoin(ctx context.Context, server, token, key string, p labhttp.Policy) (*api.JoinCheck, error) {
+// Mac's activation key. What would refuse the enrollment (including Machine-key
+// proof and sign-in checks for Volunteer lends) is said here.
+func checkJoin(ctx context.Context, server, token, key string, signIn *api.SignInProof, p labhttp.Policy) (*api.JoinCheck, error) {
 	c, err := p.Client(0)
 	if err != nil {
 		return nil, err
 	}
 	var check api.JoinCheck
-	req, _ := json.Marshal(api.JoinCheckRequest{ActivationKey: key})
+	req, _ := json.Marshal(api.JoinCheckRequest{ActivationKey: key, SignIn: signIn})
 	r, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(server, "/")+"/api/join/check", strings.NewReader(string(req)))
 	r.Header.Set("Content-Type", "application/json")
 	return &check, doJSON(c, r, token, &check)
@@ -409,7 +415,7 @@ func join(ctx context.Context, o SetupOptions, m SetupMac, f JoinFacts, policy l
 	if err != nil {
 		return nil, err
 	}
-	check, err := checkJoin(ctx, o.Server, o.Token, key, policy)
+	check, err := checkJoin(ctx, o.Server, o.Token, key, o.SignIn, policy)
 	if err != nil {
 		// Refused by the lab: the Mac is left as it was found. With no
 		// answer the key stays, since the lab may have bound it.
@@ -477,9 +483,10 @@ func join(ctx context.Context, o SetupOptions, m SetupMac, f JoinFacts, policy l
 
 // arrive puts what an earlier enrollment left in the work directory in the
 // state a Mac arrives in. A Volunteer's Mac arrives at Qualification with
-// publishing off and its Availability window open (always). The Audit log of
-// an earlier enrollment is set aside, still the owner's to read: lab-agent
-// copies the Audit log to the lab, and no history follows a Mac.
+// publishing off. A brand-new Mac arrives with its Availability window open
+// (always); a Mac that already has an Availability window schedule (from
+// another lab or an earlier enrollment) keeps its existing schedule so joining
+// never widens access unexpectedly.
 func arrive(work string, cfg *Config, now time.Time) error {
 	if cfg.Enrollment.IsVolunteer() {
 		if err := os.Remove(filepath.Join(work, accessFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -488,13 +495,15 @@ func arrive(work string, cfg *Config, now time.Time) error {
 		if err := os.MkdirAll(work, 0o755); err != nil {
 			return err
 		}
-		always, err := window.ParseRule("always")
-		if err != nil {
-			return err
-		}
-		b, _ := json.MarshalIndent(window.Settings{Rules: []window.Rule{always}, RulesAt: now}, "", "  ")
-		if err := writeAtomic(filepath.Join(work, windowFile), append(b, '\n')); err != nil {
-			return err
+		if existing, _, err := readWindow(work); err != nil || len(existing.Rules) == 0 {
+			always, err := window.ParseRule("always")
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(window.Settings{Rules: []window.Rule{always}, RulesAt: now}, "", "  ")
+			if err := writeAtomic(filepath.Join(work, windowFile), append(b, '\n')); err != nil {
+				return err
+			}
 		}
 	}
 	old := filepath.Join(work, auditFile)

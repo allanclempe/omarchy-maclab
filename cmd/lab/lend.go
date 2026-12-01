@@ -5,13 +5,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -34,39 +35,60 @@ const defaultLendServer = "https://lab.omarchy-mac.org"
 // lendPollWait is how long one held poll asks labd to wait before answering.
 var lendPollWait = 25 * time.Second
 
-// lendEnv hooks make labLend testable without touching a real Mac or sudo.
+// lendRetryBase is the initial backoff on a transient poll/tunnel error.
+var lendRetryBase = time.Second
+
 type lendEnv struct {
 	getenv     func(string) string
 	precheck   func(server string) agent.UnprivilegedCheck
-	ensureKey  func(func(string) string) (string, ed25519.PrivateKey, string, error)
-	runSetup   func(ctx context.Context, agentBin string, args []string, token string) error
-	runLabTest func([]string) error
+	checkTTY   func() error
+	checkPy    func() error
+	ensureKey  func(getenv func(string) string) (string, ed25519.PrivateKey, string, error)
+	runSetup   func(ctx context.Context, agentBin string, args []string, stdinPayload string) error
+	runLabTest func(args []string) error
 	releaseKey string
 	pid        int
-	guiUser    string
 	out        io.Writer
 	errw       io.Writer
 }
 
 func defaultLendEnv() lendEnv {
-	gui := os.Getenv("USER")
-	if gui == "" {
-		if u, err := user.Current(); err == nil {
-			gui = u.Username
-		}
-	}
 	return lendEnv{
-		getenv:     os.Getenv,
-		precheck:   agent.UnprivilegedPrecheck,
-		ensureKey:  labtest.EnsureMachineKey,
+		getenv:   os.Getenv,
+		precheck: agent.UnprivilegedPrecheck,
+		checkTTY: checkLendInteractive,
+		checkPy: func() error {
+			if _, err := exec.LookPath("python3"); err != nil {
+				return errors.New("lab test needs python3, which isn't installed. Install it with: sudo pacman -S python")
+			}
+			return nil
+		},
+		ensureKey: func(getenv func(string) string) (string, ed25519.PrivateKey, string, error) {
+			if u, err := user.Current(); err == nil && u.HomeDir != "" {
+				return labtest.EnsureHomeMachineKey(u.HomeDir)
+			}
+			return labtest.EnsureMachineKey(getenv)
+		},
 		runSetup:   runSudoSetup,
 		runLabTest: labTest,
 		releaseKey: agent.ReleaseKey,
 		pid:        os.Getpid(),
-		guiUser:    gui,
 		out:        os.Stdout,
 		errw:       os.Stderr,
 	}
+}
+
+func checkLendInteractive() error {
+	if f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		f.Close()
+		return nil
+	}
+	// Non-PTY SSH can still succeed if passwordless sudo is configured and
+	// this Mac is not moving from another lab.
+	if err := exec.Command("sudo", "-n", "true").Run(); err == nil {
+		return nil
+	}
+	return errors.New("lab lend needs an interactive terminal for sudo (over SSH, connect with ssh -t)")
 }
 
 func labLend(ctx context.Context, args []string) error {
@@ -79,21 +101,26 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	serverFlag := fs.String("server", "", "the Lab address (default "+defaultLendServer+")")
 	caFile := fs.String("ca-file", "", "PEM file of CA certificates for labd's https certificate")
 	allowPlain := fs.Bool("allow-plain-http", false, "allow an http:// labd on another machine")
-	andTest := fs.Bool("and-test", false, "run lab test right after lending (deferring lab-agent's first check-in until the test finishes)")
+	andTest := fs.Bool("and-test", false, "run lab test right after lending finishes (holding off lab-agent check-in until the test exits)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: lab lend [--server URL] [--ca-file PEM] [--allow-plain-http] [--and-test]")
+	if fs.NArg() > 0 {
+		return fmt.Errorf("usage: lab lend [--server URL] [--and-test]")
 	}
-	server := strings.TrimRight(*serverFlag, "/")
+
+	server := strings.TrimSpace(*serverFlag)
 	if server == "" {
-		if s := strings.TrimSpace(env.getenv("MACLAB_URL")); s != "" {
-			server = strings.TrimRight(s, "/")
-		} else {
-			server = defaultLendServer
-		}
+		server = strings.TrimSpace(env.getenv("MACLAB_URL"))
 	}
+	if server == "" {
+		server = defaultLendServer
+	}
+	server = strings.TrimRight(server, "/")
+
 	var caPEM []byte
 	if *caFile != "" {
 		var err error
@@ -101,30 +128,49 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 			return err
 		}
 	}
+	policy := labhttp.Policy{CAPEM: caPEM, AllowPlainHTTP: *allowPlain}
 	if err := labhttp.CheckServer(server, *allowPlain); err != nil {
 		return err
 	}
+	// Fail closed: never download and run a privileged lab-agent without a
+	// compiled-in release key pin.
+	if strings.TrimSpace(env.releaseKey) == "" {
+		return errors.New("this lab binary has no pinned release key of Omarchy Mac Lab, so it refuses to download and run lab-agent as root; install an official release from https://lab.omarchy-mac.org/install/lab")
+	}
 
+	// Unprivileged pre-checks run first, before touching GitHub or sudo.
 	pre := env.precheck(server)
 	for _, w := range pre.Warnings {
-		fmt.Fprintf(env.out, "warning: %s\n", w)
+		fmt.Fprintf(env.out, "Warning: %s\n", w)
 	}
 	if len(pre.Stops) > 0 {
-		msg := fmt.Sprintf("this Mac cannot join the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.", strings.Join(pre.Stops, "\n  - "))
+		fmt.Fprintf(env.errw, "This Mac cannot be lent to the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.\n", strings.Join(pre.Stops, "\n  - "))
 		if *andTest {
-			fmt.Fprintln(env.out, msg)
-			fmt.Fprintln(env.out, "Continuing to lab test...")
+			fmt.Fprintln(env.out, "\nContinuing to lab test...")
 			return env.runLabTest(nil)
 		}
-		return errors.New(msg)
+		return errors.New("pre-check failed")
+	}
+	if env.checkTTY != nil {
+		if err := env.checkTTY(); err != nil {
+			if *andTest {
+				fmt.Fprintf(env.errw, "%v\nContinuing to lab test...\n", err)
+				return env.runLabTest(nil)
+			}
+			return err
+		}
+	}
+	if *andTest && env.checkPy != nil {
+		if err := env.checkPy(); err != nil {
+			return err
+		}
 	}
 
-	_, priv, pub, err := env.ensureKey(env.getenv)
+	_, privKey, pubKey, err := env.ensureKey(env.getenv)
 	if err != nil {
-		return err
+		return fmt.Errorf("Machine key: %w", err)
 	}
 
-	policy := labhttp.Policy{CAPEM: caPEM, AllowPlainHTTP: *allowPlain}
 	httpClient, err := policy.Client(60 * time.Second)
 	if err != nil {
 		return err
@@ -132,24 +178,30 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 
 	start, err := lendStartSession(ctx, httpClient, server, api.LendStartRequest{
 		Compatible:       pre.Compatible,
-		MachinePublicKey: pub,
+		MachinePublicKey: pubKey,
 		Portable:         pre.Portable,
 	})
 	if err != nil {
 		return err
 	}
-	sig := sshsig.Sign(priv, api.SignInNamespace, []byte(start.Challenge))
-	proof := api.SignInProof{PublicKey: pub, Signature: string(sig)}
 
-	fmt.Fprintln(env.out)
+	sig := sshsig.Sign(privKey, api.SignInNamespace, []byte(start.Challenge))
+	proof := api.SignInProof{PublicKey: pubKey, Signature: string(sig)}
+	if err := submitLendProof(ctx, httpClient, server, start.ID, proof); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(env.out, "")
+	fmt.Fprintln(env.out, "Open this address in a browser (on this Mac, another computer, or your phone):")
+	fmt.Fprintf(env.out, "  %s\n\n", start.ConfirmURL)
+	fmt.Fprintf(env.out, "Sign in with GitHub and enter this code:\n  %s\n\n", start.Code)
 	if qrText, err := renderTerminalQR(start.ConfirmURL); err == nil {
 		fmt.Fprint(env.out, qrText)
-		fmt.Fprintln(env.out)
+		fmt.Fprintln(env.out, "")
 	}
-	fmt.Fprintf(env.out, "Open this page in your browser (on this Mac, your phone, or another computer),\nsign in with GitHub, and enter the code below:\n\n  %s\n  Code: %s\n\nWaiting for confirmation until %s...\n",
-		start.ConfirmURL, start.Code, start.Expires.Local().Format("15:04"))
+	fmt.Fprintf(env.out, "Waiting for confirmation (expires in %d minutes; Ctrl-C cancels)...\n", max(int(time.Until(start.Expires).Minutes())+1, 1))
 
-	st, err := waitForLendSession(ctx, httpClient, server, start.ID)
+	st, err := waitForLendSession(ctx, httpClient, server, start.ID, start.Expires)
 	if err != nil {
 		return err
 	}
@@ -187,56 +239,64 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 }
 
 func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.LendStatus, proof api.SignInProof, caFile string, allowPlain, andTest bool, env lendEnv) error {
+	if strings.TrimSpace(env.releaseKey) == "" {
+		return errors.New("refusing to run lab-agent without a pinned release key")
+	}
 	dir, err := os.MkdirTemp("", "lab-lend-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
 
 	agentPath := filepath.Join(dir, "lab-agent")
 	if err := downloadWithToken(ctx, c, server+"/api/join/lab-agent", st.Token, agentPath); err != nil {
 		return fmt.Errorf("downloading lab-agent: %w", err)
 	}
-	if env.releaseKey != "" {
-		sigPath := filepath.Join(dir, "lab-agent.sig")
-		if err := downloadWithToken(ctx, c, server+"/api/join/lab-agent.sig", st.Token, sigPath); err != nil {
-			return fmt.Errorf("downloading lab-agent signature: %w", err)
-		}
-		sigBytes, err := os.ReadFile(sigPath)
-		if err != nil {
-			return err
-		}
-		f, err := os.Open(agentPath)
-		if err != nil {
-			return err
-		}
-		verr := sshsig.Verify(env.releaseKey, agent.ReleaseNamespace, f, sigBytes)
-		f.Close()
-		if verr != nil {
-			return fmt.Errorf("the lab-agent downloaded from %s is not signed by the release key of Omarchy Mac Lab (%v); nothing was run", server, verr)
-		}
+	sigPath := filepath.Join(dir, "lab-agent.sig")
+	if err := downloadWithToken(ctx, c, server+"/api/join/lab-agent.sig", st.Token, sigPath); err != nil {
+		return fmt.Errorf("downloading lab-agent signature: %w", err)
 	}
-	if err := os.Chmod(agentPath, 0o755); err != nil {
+	sigBytes, err := os.ReadFile(sigPath)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(agentPath)
+	if err != nil {
+		return err
+	}
+	hasher := sha256.New()
+	verr := sshsig.Verify(env.releaseKey, agent.ReleaseNamespace, io.TeeReader(f, hasher), sigBytes)
+	f.Close()
+	if verr != nil {
+		return fmt.Errorf("the lab-agent downloaded from %s is not signed by the release key of Omarchy Mac Lab (%v); nothing was run", server, verr)
+	}
+	expectedSHA := hex.EncodeToString(hasher.Sum(nil))
+	if err := os.Chmod(agentPath, 0o500); err != nil {
 		return err
 	}
 
-	proofPath := filepath.Join(dir, "signin.json")
-	proofBytes, _ := json.Marshal(proof)
-	if err := os.WriteFile(proofPath, proofBytes, 0o600); err != nil {
+	stdinPayload, err := json.Marshal(struct {
+		Token  string          `json:"token"`
+		SignIn api.SignInProof `json:"sign_in"`
+	}{
+		Token:  st.Token,
+		SignIn: proof,
+	})
+	if err != nil {
 		return err
 	}
 
 	setupArgs := []string{
 		"setup",
 		"--server", server,
-		"--token-stdin",
+		"--lend-stdin",
+		"--expected-sha256", expectedSHA,
 		"--accept-terms", st.TermsSHA256,
 		"--prompt-tty",
 		"--no-qr",
-		"--sign-in-file", proofPath,
-	}
-	if env.guiUser != "" {
-		setupArgs = append(setupArgs, "--gui-user", env.guiUser)
 	}
 	if caFile != "" {
 		setupArgs = append(setupArgs, "--ca-file", caFile)
@@ -247,12 +307,12 @@ func finishLendSetup(ctx context.Context, c *http.Client, server string, st api.
 	if andTest && env.pid > 0 {
 		setupArgs = append(setupArgs, "--wait-pid", strconv.Itoa(env.pid))
 	}
-	return env.runSetup(ctx, agentPath, setupArgs, st.Token)
+	return env.runSetup(ctx, agentPath, setupArgs, string(stdinPayload))
 }
 
-func runSudoSetup(ctx context.Context, agentBin string, args []string, token string) error {
+func runSudoSetup(ctx context.Context, agentBin string, args []string, stdinPayload string) error {
 	cmd := exec.CommandContext(ctx, "sudo", append([]string{agentBin}, args...)...)
-	cmd.Stdin = strings.NewReader(token + "\n")
+	cmd.Stdin = strings.NewReader(stdinPayload + "\n")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -281,35 +341,104 @@ func lendStartSession(ctx context.Context, c *http.Client, server string, req ap
 	return &out, nil
 }
 
+func submitLendProof(ctx context.Context, c *http.Client, server, id string, proof api.SignInProof) error {
+	body, _ := json.Marshal(proof)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, server+"/api/lend/session/proof", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+id)
+	httpReq.Header.Set("User-Agent", "lab/"+version)
+	resp, err := c.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("proving Machine key at %s: %w", server, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errors.New(readLendError(resp))
+	}
+	return nil
+}
+
 const lendHeldType = "application/x-ndjson"
 
-func waitForLendSession(ctx context.Context, c *http.Client, server, id string) (api.LendStatus, error) {
+var errTransientLendPoll = errors.New("connection lost while waiting for confirmation")
+
+func waitForLendSession(ctx context.Context, c *http.Client, server, id string, expires time.Time) (api.LendStatus, error) {
 	waitSec := max(int(lendPollWait.Seconds()), 1)
-	u := fmt.Sprintf("%s/api/lend/sessions/%s?wait=%d", server, url.PathEscape(id), waitSec)
+	u := fmt.Sprintf("%s/api/lend/session?wait=%d", server, waitSec)
+	backoff := lendRetryBase
 	for {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return api.LendStatus{}, err
 		}
+		httpReq.Header.Set("Authorization", "Bearer "+id)
 		httpReq.Header.Set("User-Agent", "lab/"+version)
 		httpReq.Header.Set("Accept", lendHeldType+", application/json")
 		resp, err := c.Do(httpReq)
 		if err != nil {
-			return api.LendStatus{}, fmt.Errorf("waiting for confirmation: %w", err)
+			if ctx.Err() != nil {
+				return api.LendStatus{}, ctx.Err()
+			}
+			if !expires.IsZero() && time.Now().After(expires) {
+				return api.LendStatus{}, fmt.Errorf("waiting for confirmation at %s: %w", server, err)
+			}
+			if !sleepLendRetry(ctx, backoff) {
+				return api.LendStatus{}, ctx.Err()
+			}
+			backoff = min(backoff*2, 5*time.Second)
+			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
 			msg := readLendError(resp)
 			resp.Body.Close()
+			if isTransientHTTPStatus(code) && (expires.IsZero() || !time.Now().After(expires)) {
+				if !sleepLendRetry(ctx, backoff) {
+					return api.LendStatus{}, ctx.Err()
+				}
+				backoff = min(backoff*2, 5*time.Second)
+				continue
+			}
 			return api.LendStatus{}, errors.New(msg)
 		}
 		st, err := decodeLendStatus(resp)
 		resp.Body.Close()
 		if err != nil {
+			if errors.Is(err, errTransientLendPoll) && (expires.IsZero() || !time.Now().After(expires)) {
+				if !sleepLendRetry(ctx, backoff) {
+					return api.LendStatus{}, ctx.Err()
+				}
+				backoff = min(backoff*2, 5*time.Second)
+				continue
+			}
 			return api.LendStatus{}, err
 		}
+		backoff = lendRetryBase
 		if st.State != api.LendStateWaiting {
 			return st, nil
 		}
+	}
+}
+
+func isTransientHTTPStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout || (code >= 520 && code <= 530)
+}
+
+func sleepLendRetry(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -328,7 +457,7 @@ func decodeLendStatus(resp *http.Response) (api.LendStatus, error) {
 		}
 		var hl api.HeldLine
 		if last == nil || json.Unmarshal(last, &hl) != nil || (hl.Error == "" && hl.Result == nil) {
-			return api.LendStatus{}, errors.New("connection lost while waiting for confirmation")
+			return api.LendStatus{}, errTransientLendPoll
 		}
 		if hl.Error != "" {
 			return api.LendStatus{}, errors.New(hl.Error)
@@ -341,7 +470,7 @@ func decodeLendStatus(resp *http.Response) (api.LendStatus, error) {
 	}
 	var st api.LendStatus
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&st); err != nil {
-		return api.LendStatus{}, fmt.Errorf("labd's answer: %w", err)
+		return api.LendStatus{}, errTransientLendPoll
 	}
 	return st, nil
 }
@@ -374,6 +503,14 @@ func downloadWithToken(ctx context.Context, c *http.Client, target, token, dst s
 
 func readLendError(resp *http.Response) string {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if (resp.StatusCode >= 520 && resp.StatusCode <= 530) || strings.HasPrefix(ct, "text/html") || strings.HasPrefix(http.DetectContentType(b), "text/html") {
+		where := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		if ray := resp.Header.Get("CF-Ray"); ray != "" && len(ray) <= 64 && !strings.ContainsAny(ray, "<> \t\r\n") {
+			where += ", ray " + ray
+		}
+		return fmt.Sprintf("Omarchy Mac Lab cannot be reached right now (%s). Try again in a moment.", where)
+	}
 	msg := strings.TrimSpace(string(b))
 	var j struct {
 		Error string `json:"error"`

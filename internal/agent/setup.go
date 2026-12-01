@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	osuser "os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -87,10 +90,91 @@ type SetupOptions struct {
 	// exits (used by `lab lend --and-test` so baseline reboots cannot interrupt
 	// `lab test`).
 	WaitPID int
-	TTY     io.ReadWriter
+	// ExpectedSHA256, when set by `lab lend`, causes setup to read its own
+	// running binary once, verify its SHA-256 against ExpectedSHA256 before
+	// making any changes, and install those exact bytes without reopening a
+	// user-controlled path.
+	ExpectedSHA256 string
+	TTY            io.ReadWriter
 	// Mac is the Mac to set up; nil is this one.
 	Mac SetupMac
 	Log func(format string, args ...any)
+}
+
+var reLinuxUsername = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
+func validLinuxUser(name string) bool {
+	return reLinuxUsername.MatchString(name)
+}
+
+// resolveDesktopUser resolves and validates the desktop account on the
+// privileged side: explicit GUIUser if given, otherwise the invoking non-root
+// account from SUDO_UID (fallback SUDO_USER). Rejects malformed usernames or
+// root so caller-controlled environment variables can never inject systemd
+// directives.
+func resolveDesktopUser(explicit string) (string, error) {
+	if explicit != "" {
+		if !validLinuxUser(explicit) {
+			return "", fmt.Errorf("invalid --gui-user %q", explicit)
+		}
+		if runtime.GOOS == "linux" {
+			u, err := osuser.Lookup(explicit)
+			if err != nil {
+				return "", fmt.Errorf("--gui-user %q: %w", explicit, err)
+			}
+			if u.Uid == "0" {
+				return "", errors.New("--gui-user must not be root")
+			}
+		}
+		return explicit, nil
+	}
+	if runtime.GOOS != "linux" {
+		return "", nil
+	}
+	if suid := strings.TrimSpace(os.Getenv("SUDO_UID")); suid != "" && suid != "0" {
+		if u, err := osuser.LookupId(suid); err == nil && u.Uid != "0" && validLinuxUser(u.Username) {
+			return u.Username, nil
+		}
+	}
+	if suser := strings.TrimSpace(os.Getenv("SUDO_USER")); suser != "" && suser != "root" && validLinuxUser(suser) {
+		if u, err := osuser.Lookup(suser); err == nil && u.Uid != "0" {
+			return u.Username, nil
+		}
+	}
+	return "", nil
+}
+
+const maxSelfBinaryBytes = 128 << 20
+
+// readVerifiedSelf reads the currently executing binary once (via /proc/self/exe
+// on Linux) and checks its SHA-256 against expectedHex when non-empty.
+func readVerifiedSelf(expectedHex string) ([]byte, error) {
+	path := "/proc/self/exe"
+	if runtime.GOOS != "linux" {
+		var err error
+		if path, err = os.Executable(); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxSelfBinaryBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxSelfBinaryBytes {
+		return nil, fmt.Errorf("lab-agent binary exceeds %d bytes", maxSelfBinaryBytes)
+	}
+	if expectedHex != "" {
+		sum := sha256.Sum256(b)
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), strings.TrimSpace(expectedHex)) {
+			return nil, errors.New("running lab-agent binary does not match the verified signature digest; nothing was changed")
+		}
+	}
+	return b, nil
 }
 
 // Setup makes this Mac a lab device. With a token it is the Join command:
@@ -105,7 +189,14 @@ func Setup(ctx context.Context, o SetupOptions) error {
 	say := o.Log
 	m := o.Mac
 	if m == nil {
+		guiUser, err := resolveDesktopUser(o.GUIUser)
+		if err != nil {
+			return err
+		}
+		o.GUIUser = guiUser
 		m = &Linux{WorkDir: workDir, GUIUser: o.GUIUser}
+	} else if o.GUIUser != "" && !validLinuxUser(o.GUIUser) {
+		return fmt.Errorf("invalid --gui-user %q", o.GUIUser)
 	}
 	_, work := m.Home()
 	f := m.JoinFacts(o.Token)
@@ -372,13 +463,17 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 		say("desktop autologin for %s", o.GUIUser)
 	}
 
+	var verifiedSelf []byte
+	if o.ExpectedSHA256 != "" {
+		var err error
+		if verifiedSelf, err = readVerifiedSelf(o.ExpectedSHA256); err != nil {
+			return err
+		}
+	}
 	if o.GUIUser != "" {
 		cfg.GUIUser = o.GUIUser
 	}
 	if err := cfg.Save(ConfigPath); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(l.WorkDir, serverFile), []byte(strings.TrimRight(cfg.Server, "/")+"\n"), 0o644); err != nil {
 		return err
 	}
 	if err := os.Remove(filepath.Join(l.WorkDir, leftFile)); err != nil && !os.IsNotExist(err) { // enrolling again after leaving
@@ -396,7 +491,7 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 		}
 	}
 
-	if err := installBinary(); err != nil {
+	if err := installBinary(verifiedSelf); err != nil {
 		return err
 	}
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
@@ -421,6 +516,11 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 		if out, err := exec.Command("systemctl", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl %s: %v: %s", strings.Join(args, " "), err, out)
 		}
+	}
+	// Write the non-secret server marker only after systemd has enabled and
+	// started lab-agent.service, so an interrupted setup never blocks retry.
+	if err := writeAtomic(filepath.Join(l.WorkDir, serverFile), []byte(strings.TrimRight(cfg.Server, "/")+"\n")); err != nil {
+		return err
 	}
 	say("lab-agent.service enabled and running")
 	say("%s and %s enabled: a Lab boot of a Volunteer's Mac logs the GUI user in, locked at once", labBootSessionUnitName, labBootLockUnitName)
@@ -700,7 +800,9 @@ func installedVersion() string {
 }
 
 // installBinary puts this program at binPath, never over a newer lab-agent.
-func installBinary() error {
+// When verifiedBytes is non-empty, those exact already-verified bytes are
+// written without reopening a user-controlled path.
+func installBinary(verifiedBytes []byte) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -711,21 +813,36 @@ func installBinary() error {
 	if have := installedVersion(); have != "" && !api.VersionAtLeast(Version, have) {
 		return fmt.Errorf("lab-agent %s is installed, and this one is %s, older: an older lab-agent is never installed over a newer one", have, Version)
 	}
-	src, err := os.Open(self)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
 	tmp := binPath + ".new"
 	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(dst, src); err != nil {
-		dst.Close()
+	if len(verifiedBytes) > 0 {
+		if _, err := dst.Write(verifiedBytes); err != nil {
+			dst.Close()
+			os.Remove(tmp)
+			return err
+		}
+	} else {
+		src, err := os.Open(self)
+		if err != nil {
+			dst.Close()
+			os.Remove(tmp)
+			return err
+		}
+		_, err = io.Copy(dst, src)
+		src.Close()
+		if err != nil {
+			dst.Close()
+			os.Remove(tmp)
+			return err
+		}
+	}
+	if err := dst.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	dst.Close()
 	return os.Rename(tmp, binPath)
 }
 
@@ -739,6 +856,9 @@ func serialGetty(user string) error {
 	}
 	login := ""
 	if user != "" {
+		if !validLinuxUser(user) {
+			return fmt.Errorf("invalid desktop username %q", user)
+		}
 		login = "--autologin " + user + " "
 	}
 	// Uninstall disables the getty again, unless it was enabled before the lab's first setup.

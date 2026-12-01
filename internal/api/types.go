@@ -1530,7 +1530,8 @@ type JoinTerms struct {
 // header). ActivationKey is the key the Mac will enroll with: the first Mac
 // to ask binds the token, and no other Mac uses it after that.
 type JoinCheckRequest struct {
-	ActivationKey string `json:"activation_key"`
+	ActivationKey string       `json:"activation_key"`
+	SignIn        *SignInProof `json:"sign_in,omitempty"`
 }
 
 // JoinCheck is the lab's answer to a token it takes: the name the Mac

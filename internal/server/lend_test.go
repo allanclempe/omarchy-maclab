@@ -106,14 +106,19 @@ func (l *signInLab) startLendWithKey(compatible []string, portable bool, priv ed
 		l.t.Fatalf("decode LendStart: %v", err)
 	}
 	sig := sshsig.Sign(priv, api.SignInNamespace, []byte(start.Challenge))
-	return start, &api.SignInProof{PublicKey: pub, Signature: string(sig)}
+	proof := &api.SignInProof{PublicKey: pub, Signature: string(sig)}
+	pb, _ := json.Marshal(proof)
+	if pw := l.asMac("POST", "/api/lend/session/proof", start.ID, string(pb)); pw.Code != http.StatusOK {
+		l.t.Fatalf("POST /api/lend/session/proof: %d %s", pw.Code, pw.Body)
+	}
+	return start, proof
 }
 
 func (l *signInLab) pollLend(id string) api.LendStatus {
 	l.t.Helper()
-	w := l.asMac("GET", "/api/lend/sessions/"+id+"?wait=1", "", "")
+	w := l.asMac("GET", "/api/lend/session?wait=1", id, "")
 	if w.Code != http.StatusOK {
-		l.t.Fatalf("GET /api/lend/sessions/%s: %d %s", id, w.Code, w.Body)
+		l.t.Fatalf("GET /api/lend/session: %d %s", w.Code, w.Body)
 	}
 	var st api.LendStatus
 	if strings.HasPrefix(w.Header().Get("Content-Type"), heldType) {
@@ -162,7 +167,7 @@ func (l *signInLab) asMac(method, target, bearer, body string) *httptest.Respons
 }
 
 func (l *signInLab) joinCheck(token, key string) *httptest.ResponseRecorder {
-	b, _ := json.Marshal(api.JoinCheckRequest{ActivationKey: key})
+	b, _ := json.Marshal(api.JoinCheckRequest{ActivationKey: key, SignIn: l.lendProofs[token]})
 	return l.asMac("POST", "/api/join/check", token, string(b))
 }
 
@@ -768,7 +773,7 @@ func TestTheJoinCommandNamesWhyItWasRefused(t *testing.T) {
 	line, _ := ravi.makeJoin("shelf-mac")
 	run := newJoinRun(t, l.asMac("GET", "/join", "", "").Body.Bytes(), []byte("not the agent"), nil)
 	for _, c := range []struct{ answer, says string }{
-		{"401", "expired or was used: make a new one on Lend a Mac"},
+		{"401", "expired or was used: make a new one with lab enroll"},
 		{"429", "Too many refused attempts from this network: wait 15 minutes"},
 		{"403challenge", "challenged this request"},
 		{"503", "did not answer as expected (503)"},

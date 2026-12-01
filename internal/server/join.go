@@ -94,11 +94,28 @@ func (s *Server) hJoinCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	// What would refuse the enrollment is asked before the token is bound,
 	// so that the same line runs again once the cap is raised or the name
-	// is free: setup forgets its key on a refusal.
+	// is free, and a Mac never leaves another lab for a lab that will refuse
+	// its Machine-key proof or eligibility.
 	if t.ActivatedBy == "" {
 		if err := s.mayEnroll(t); err != nil {
 			s.refusedEnrollment(w, t.Name, err)
 			return
+		}
+		grant, machineID, err := s.verifyLendEnrollment(t, tokHash, req.SignIn)
+		if err != nil {
+			s.refusedEnrollment(w, t.Name, err)
+			return
+		}
+		if grant != nil {
+			s.forgetting.RLock()
+			s.handleChangeMu.Lock()
+			err := s.precheckLendSignIn(grant, machineID)
+			s.handleChangeMu.Unlock()
+			s.forgetting.RUnlock()
+			if err != nil {
+				s.refusedEnrollment(w, t.Name, err)
+				return
+			}
 		}
 	}
 	if mine, err := s.store.bindToken(tokHash, keyHash); err != nil || !mine {
@@ -170,8 +187,8 @@ var (
 // What the Join command says, once, when the lab does not hand it the
 // agent: the case, and what to do.
 const (
-	joinSaysNoToken    = "LAB_JOIN holds no enrollment token: copy the Join command from Lend a Mac and run it as it is."
-	joinSaysUsed       = "This Join command has expired or was used: make a new one on Lend a Mac."
+	joinSaysNoToken    = "LAB_JOIN holds no enrollment token: copy the Join command from lab enroll and run it as it is."
+	joinSaysUsed       = "This Join command has expired or was used: make a new one with lab enroll (or run lab lend for a Volunteer Mac)."
 	joinSaysTooMany    = "Too many refused attempts from this network: wait 15 minutes, then make a new Join command."
 	joinSaysChallenged = "The front door of the lab challenged this request instead of answering it: try again later or from another network."
 	joinSaysOther      = "The lab did not answer as expected"

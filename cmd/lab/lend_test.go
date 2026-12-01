@@ -5,11 +5,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -29,7 +30,35 @@ func testKeyPair(t *testing.T) (ed25519.PrivateKey, string) {
 	return priv, sshsig.PublicKey(pub)
 }
 
+func TestLabLendFailsClosedWithoutReleaseKey(t *testing.T) {
+	calledServer := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calledServer = true
+		http.Error(w, "should not be reached", 500)
+	}))
+	defer srv.Close()
+
+	var out, errw bytes.Buffer
+	env := lendEnv{
+		getenv: func(string) string { return "" },
+		precheck: func(string) agent.UnprivilegedCheck {
+			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}}
+		},
+		runLabTest: func([]string) error { return nil },
+		releaseKey: "",
+		out:        &out,
+		errw:       &errw,
+	}
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil || !strings.Contains(err.Error(), "no pinned release key") {
+		t.Fatalf("expected fail-closed release key error, got %v", err)
+	}
+	if calledServer {
+		t.Fatal("server reached despite missing release key")
+	}
+}
+
 func TestLabLendStopsOnPrecheckBeforeServerAndContinuesWithAndTest(t *testing.T) {
+	_, releasePub := testKeyPair(t)
 	calledServer := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calledServer = true
@@ -45,15 +74,16 @@ func TestLabLendStopsOnPrecheckBeforeServerAndContinuesWithAndTest(t *testing.T)
 			return agent.UnprivilegedCheck{Stops: []string{"the disk waits for a passphrase"}}
 		},
 		runLabTest: func([]string) error { tested = true; return nil },
+		releaseKey: releasePub,
 		out:        &out,
 		errw:       &errw,
 	}
 
-	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil || !strings.Contains(err.Error(), "passphrase") {
-		t.Fatalf("expected passphrase stop, got %v", err)
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL}, env); err == nil || !strings.Contains(err.Error(), "pre-check failed") {
+		t.Fatalf("expected pre-check stop, got %v", err)
 	}
-	if calledServer || tested {
-		t.Fatalf("server called=%v tested=%v, want false/false", calledServer, tested)
+	if calledServer || tested || !strings.Contains(errw.String(), "passphrase") {
+		t.Fatalf("server called=%v tested=%v errw=%q", calledServer, tested, errw.String())
 	}
 
 	// With --and-test, a precheck stop still continues into lab test.
@@ -69,6 +99,8 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 	releasePriv, releasePub := testKeyPair(t)
 	macPriv, macPub := testKeyPair(t)
 	agentBytes := []byte("#!/bin/sh\necho fake-agent\n")
+	agentSum := sha256.Sum256(agentBytes)
+	wantSHA := hex.EncodeToString(agentSum[:])
 	agentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, agentBytes)
 	const (
 		challenge   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -76,6 +108,7 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 		termsSHA    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	)
 
+	proved := false
 	polls := 0
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +130,27 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 				Challenge:  challenge,
 				Expires:    time.Now().Add(10 * time.Minute),
 			})
-		case r.Method == "GET" && r.URL.Path == "/api/lend/sessions/sess-secret-id":
+		case r.Method == "POST" && r.URL.Path == "/api/lend/session/proof":
+			if r.Header.Get("Authorization") != "Bearer sess-secret-id" {
+				http.Error(w, "missing bearer", 401)
+				return
+			}
+			var proof api.SignInProof
+			if err := json.NewDecoder(r.Body).Decode(&proof); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			if err := sshsig.Verify(macPub, api.SignInNamespace, strings.NewReader(challenge), []byte(proof.Signature)); err != nil {
+				http.Error(w, "bad proof", 403)
+				return
+			}
+			proved = true
+			json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case r.Method == "GET" && r.URL.Path == "/api/lend/session":
+			if r.Header.Get("Authorization") != "Bearer sess-secret-id" {
+				http.Error(w, "missing bearer", 401)
+				return
+			}
 			polls++
 			if polls == 1 {
 				json.NewEncoder(w).Encode(api.LendStatus{ID: "sess-secret-id", State: api.LendStateWaiting})
@@ -106,22 +159,22 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 			json.NewEncoder(w).Encode(api.LendStatus{
 				ID:          "sess-secret-id",
 				State:       api.LendStateApproved,
-				Name:        "macbook-pro-14-m1-pro",
+				Name:        "m1-pro",
 				Token:       enrollToken,
 				TermsSHA256: termsSHA,
-				Handle:      "maralcbr",
+				Handle:      "edith",
 				Verified:    true,
-				Message:     "Confirmed for macbook-pro-14-m1-pro as @maralcbr.",
+				Message:     "Confirmed for m1-pro as @edith.",
 			})
 		case r.Method == "GET" && r.URL.Path == "/api/join/lab-agent":
 			if r.Header.Get("Authorization") != "Bearer "+enrollToken {
-				http.Error(w, "bad token", 401)
+				http.Error(w, "unauthorized", 401)
 				return
 			}
 			w.Write(agentBytes)
 		case r.Method == "GET" && r.URL.Path == "/api/join/lab-agent.sig":
 			if r.Header.Get("Authorization") != "Bearer "+enrollToken {
-				http.Error(w, "bad token", 401)
+				http.Error(w, "unauthorized", 401)
 				return
 			}
 			w.Write(agentSig)
@@ -132,8 +185,7 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 	defer srv.Close()
 
 	var gotArgs []string
-	var gotToken string
-	var gotProof api.SignInProof
+	var gotStdin string
 	tested := false
 	var out, errw bytes.Buffer
 	env := lendEnv{
@@ -141,25 +193,19 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 		precheck: func(string) agent.UnprivilegedCheck {
 			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}, Portable: true}
 		},
+		checkTTY: func() error { return nil },
+		checkPy:  func() error { return nil },
 		ensureKey: func(func(string) string) (string, ed25519.PrivateKey, string, error) {
 			return "/tmp/key", macPriv, macPub, nil
 		},
-		runSetup: func(ctx context.Context, agentBin string, args []string, token string) error {
-			gotArgs = slices.Clone(args)
-			gotToken = token
-			if i := slices.Index(args, "--sign-in-file"); i >= 0 && i+1 < len(args) {
-				b, err := os.ReadFile(args[i+1])
-				if err != nil {
-					return err
-				}
-				return json.Unmarshal(b, &gotProof)
-			}
+		runSetup: func(_ context.Context, _ string, args []string, stdinPayload string) error {
+			gotArgs = append([]string(nil), args...)
+			gotStdin = stdinPayload
 			return nil
 		},
 		runLabTest: func([]string) error { tested = true; return nil },
 		releaseKey: releasePub,
 		pid:        4242,
-		guiUser:    "maralc",
 		out:        &out,
 		errw:       &errw,
 	}
@@ -167,21 +213,34 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 	if err := runLabLend(context.Background(), []string{"--server", srv.URL, "--and-test"}, env); err != nil {
 		t.Fatalf("runLabLend: %v", err)
 	}
-	if !strings.Contains(out.String(), "ABCD-2345") || !strings.Contains(out.String(), "/lend/confirm") || !strings.Contains(out.String(), "█") {
-		t.Errorf("missing code/url/QR in output:\n%s", out.String())
+	if !proved {
+		t.Fatal("session proof was not submitted before polling")
 	}
-	if gotToken != enrollToken {
-		t.Errorf("token = %q, want %q", gotToken, enrollToken)
+	if !strings.Contains(out.String(), "ABCD-2345") || !strings.Contains(out.String(), srv.URL+"/lend/confirm") {
+		t.Errorf("terminal output missing code/url:\n%s", out.String())
 	}
-	for _, want := range []string{"--token-stdin", "--accept-terms", termsSHA, "--prompt-tty", "--no-qr", "--gui-user", "maralc", "--wait-pid", "4242"} {
+	if strings.Contains(out.String(), enrollToken) {
+		t.Error("enrollment token leaked into terminal output")
+	}
+	for _, want := range []string{"--lend-stdin", "--expected-sha256", wantSHA, "--no-qr", "--prompt-tty", "--wait-pid", "4242", "--accept-terms", termsSHA} {
 		if !slices.Contains(gotArgs, want) {
-			t.Errorf("missing setup arg %q in %v", want, gotArgs)
+			t.Errorf("setup args missing %q: %v", want, gotArgs)
 		}
 	}
-	if gotProof.PublicKey != macPub {
-		t.Errorf("proof public key mismatch")
+	if slices.Contains(gotArgs, "--gui-user") || slices.Contains(gotArgs, "--sign-in-file") {
+		t.Errorf("setup args must not pass caller-controlled --gui-user or --sign-in-file: %v", gotArgs)
 	}
-	if err := sshsig.Verify(macPub, api.SignInNamespace, strings.NewReader(challenge), []byte(gotProof.Signature)); err != nil {
+	var payload struct {
+		Token  string          `json:"token"`
+		SignIn api.SignInProof `json:"sign_in"`
+	}
+	if err := json.Unmarshal([]byte(gotStdin), &payload); err != nil {
+		t.Fatalf("parse stdin payload: %v", err)
+	}
+	if payload.Token != enrollToken || payload.SignIn.PublicKey != macPub {
+		t.Errorf("stdin payload mismatch: %+v", payload)
+	}
+	if err := sshsig.Verify(macPub, api.SignInNamespace, strings.NewReader(challenge), []byte(payload.SignIn.Signature)); err != nil {
 		t.Errorf("proof signature invalid: %v", err)
 	}
 	if !tested {
@@ -189,8 +248,7 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 	}
 
 	// Tampered signature must be rejected before setup runs.
-	badPriv, badPub := testKeyPair(t)
-	_ = badPriv
+	_, badPub := testKeyPair(t)
 	env.releaseKey = badPub
 	setupRan := false
 	env.runSetup = func(context.Context, string, []string, string) error { setupRan = true; return nil }
@@ -204,6 +262,7 @@ func TestLabLendVerifiesAgentSignatureAndRunsSetup(t *testing.T) {
 }
 
 func TestLabLendRequestNeededExitsCleanlyWithoutSudo(t *testing.T) {
+	_, releasePub := testKeyPair(t)
 	macPriv, macPub := testKeyPair(t)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -213,7 +272,9 @@ func TestLabLendRequestNeededExitsCleanlyWithoutSudo(t *testing.T) {
 				ID: "s1", Code: "WXYZ-6789", ConfirmURL: srv.URL + "/lend/confirm",
 				Challenge: strings.Repeat("a", 64), Expires: time.Now().Add(10 * time.Minute),
 			})
-		case r.Method == "GET" && r.URL.Path == "/api/lend/sessions/s1":
+		case r.Method == "POST" && r.URL.Path == "/api/lend/session/proof":
+			json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		case r.Method == "GET" && r.URL.Path == "/api/lend/session":
 			json.NewEncoder(w).Encode(api.LendStatus{
 				ID: "s1", State: api.LendStateRequestNeeded,
 				Message: "Lending needs leave from a Maintainer first.",
@@ -227,11 +288,17 @@ func TestLabLendRequestNeededExitsCleanlyWithoutSudo(t *testing.T) {
 	setupRan := false
 	var out bytes.Buffer
 	env := lendEnv{
-		getenv:     func(string) string { return "" },
-		precheck:   func(string) agent.UnprivilegedCheck { return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}} },
-		ensureKey:  func(func(string) string) (string, ed25519.PrivateKey, string, error) { return "/tmp/k", macPriv, macPub, nil },
+		getenv: func(string) string { return "" },
+		precheck: func(string) agent.UnprivilegedCheck {
+			return agent.UnprivilegedCheck{Compatible: []string{"apple,j314s"}}
+		},
+		checkTTY: func() error { return nil },
+		ensureKey: func(func(string) string) (string, ed25519.PrivateKey, string, error) {
+			return "/tmp/k", macPriv, macPub, nil
+		},
 		runSetup:   func(context.Context, string, []string, string) error { setupRan = true; return nil },
 		runLabTest: func([]string) error { return nil },
+		releaseKey: releasePub,
 		out:        &out,
 		errw:       io.Discard,
 	}
@@ -243,32 +310,65 @@ func TestLabLendRequestNeededExitsCleanlyWithoutSudo(t *testing.T) {
 	}
 }
 
-func TestWaitForLendSessionDecodesHeldNDJSONStream(t *testing.T) {
+func TestWaitForLendSessionDecodesHeldNDJSONStreamAndRetriesTransientErrors(t *testing.T) {
+	oldRetry := lendRetryBase
+	lendRetryBase = 5 * time.Millisecond
+	t.Cleanup(func() { lendRetryBase = oldRetry })
+
 	polls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept"), lendHeldType) {
-			http.Error(w, "missing Accept for held stream", 400)
+		if r.Header.Get("Authorization") != "Bearer s1" || !strings.Contains(r.Header.Get("Accept"), lendHeldType) {
+			http.Error(w, "missing auth or accept", 400)
 			return
 		}
 		polls++
-		w.Header().Set("Content-Type", lendHeldType)
-		io.WriteString(w, "\n\n")
-		var st api.LendStatus
-		if polls == 1 {
-			st = api.LendStatus{ID: "s1", State: api.LendStateWaiting}
-		} else {
-			st = api.LendStatus{ID: "s1", State: api.LendStateApproved, Token: "enr_abc", Name: "m1-pro"}
+		switch polls {
+		case 1:
+			// Transient Cloudflare 524 HTML error page.
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("CF-Ray", "abc123-BNE")
+			w.WriteHeader(524)
+			io.WriteString(w, "<html><body>A timeout occurred</body></html>")
+			return
+		case 2:
+			// Truncated NDJSON stream (keepalives only, connection dropped).
+			w.Header().Set("Content-Type", lendHeldType)
+			io.WriteString(w, "\n\n")
+			return
+		case 3:
+			w.Header().Set("Content-Type", lendHeldType)
+			io.WriteString(w, "\n\n")
+			raw, _ := json.Marshal(api.LendStatus{ID: "s1", State: api.LendStateWaiting})
+			json.NewEncoder(w).Encode(api.HeldLine{Result: raw})
+			return
+		default:
+			w.Header().Set("Content-Type", lendHeldType)
+			io.WriteString(w, "\n")
+			raw, _ := json.Marshal(api.LendStatus{ID: "s1", State: api.LendStateApproved, Token: "enr_abc", Name: "m1-pro"})
+			json.NewEncoder(w).Encode(api.HeldLine{Result: raw})
 		}
-		raw, _ := json.Marshal(st)
-		json.NewEncoder(w).Encode(api.HeldLine{Result: raw})
 	}))
 	defer srv.Close()
 
-	st, err := waitForLendSession(context.Background(), srv.Client(), srv.URL, "s1")
+	st, err := waitForLendSession(context.Background(), srv.Client(), srv.URL, "s1", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatalf("waitForLendSession: %v", err)
 	}
-	if polls != 2 || st.State != api.LendStateApproved || st.Token != "enr_abc" {
+	if polls != 4 || st.State != api.LendStateApproved || st.Token != "enr_abc" {
 		t.Fatalf("polls=%d st=%+v", polls, st)
+	}
+
+	// HTML edge errors must be formatted cleanly, never dumping raw HTML.
+	eh := http.Header{}
+	eh.Set("Content-Type", "text/html")
+	eh.Set("CF-Ray", "999-BNE")
+	edgeResp := &http.Response{
+		StatusCode: 524,
+		Header:     eh,
+		Body:       io.NopCloser(strings.NewReader("<html><body>Cloudflare error</body></html>")),
+	}
+	got := readLendError(edgeResp)
+	if strings.Contains(got, "<html") || !strings.Contains(got, "HTTP 524, ray 999-BNE") {
+		t.Errorf("readLendError(HTML) = %q", got)
 	}
 }

@@ -282,7 +282,16 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		})
 	}
-	if _, ok := a.sys.(*Linux); ok {
+	if l, ok := a.sys.(*Linux); ok {
+		// Backfill the non-secret server marker for existing Macs that upgraded
+		// from an older lab-agent before `lab lend` introduced it.
+		if a.cfg.Server != "" && !HasLeft(l.WorkDir) {
+			want := strings.TrimRight(a.cfg.Server, "/") + "\n"
+			marker := filepath.Join(l.WorkDir, serverFile)
+			if cur, err := os.ReadFile(marker); err != nil || string(cur) != want {
+				_ = writeAtomic(marker, []byte(want))
+			}
+		}
 		waitForTestPID(ctx, waitPIDFile, a.clock(), a.log.Printf)
 	}
 	for ctx.Err() == nil {

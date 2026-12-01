@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,8 +28,10 @@ func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
 	if start.ConfirmURL != labAddress+"/lend/confirm" || len(start.Code) != 9 || start.Code[4] != '-' {
 		t.Fatalf("unexpected LendStart: %+v", start)
 	}
-	if w := edith.post("/lend/confirm", "code", strings.ToLower(strings.ReplaceAll(start.Code, "-", ""))); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), lendModelName) {
-		t.Fatalf("code lookup failed: %d %s", w.Code, refusalIn(w.Body.String()))
+	lookupW := edith.post("/lend/confirm", "code", strings.ToLower(strings.ReplaceAll(start.Code, "-", "")))
+	lookupBody := lookupW.Body.String()
+	if lookupW.Code != http.StatusOK || !strings.Contains(lookupBody, lendModelName) || !strings.Contains(lookupBody, "Qualification") || !strings.Contains(lookupBody, "restarts the Mac twice") {
+		t.Fatalf("code lookup missing model/permissions/baseline note: %d %s", lookupW.Code, refusalIn(lookupBody))
 	}
 	// Missing terms checkbox is refused without ending the session.
 	edith.refused("accept the terms", "/lend/confirm/approve", "code", start.Code, "name", "edith-m1")
@@ -39,16 +43,31 @@ func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
 	if st.State != api.LendStateApproved || st.Token == "" || st.TermsSHA256 != termsSum() || !st.Verified || st.Handle != "edith" {
 		t.Fatalf("unexpected LendStatus: %+v", st)
 	}
-	// Tampered signature must be refused before creating any device.
-	badBody, _ := json.Marshal(api.EnrollRequest{
-		Token: st.Token, ActivationKey: keyA, TermsSHA256: termsSum(),
-		SignIn: &api.SignInProof{PublicKey: proof.PublicKey, Signature: "not a sig"},
-	})
-	if w := l.asMac("POST", "/api/agent/enroll", "", string(badBody)); w.Code != http.StatusForbidden {
-		t.Fatalf("bad signature enrolled: %d %s", w.Code, w.Body)
+	// Grant is persisted in SQLite lend_grants alongside the token.
+	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ?`, hashSecret(st.Token)); n != 1 {
+		t.Fatalf("expected 1 persisted lend_grant row, got %d", n)
 	}
-	if l.s.dev("edith-m1") != nil {
-		t.Fatal("device created despite invalid Machine key signature")
+	// Missing or tampered signature must be refused BEFORE binding or creating any device.
+	for name, badProof := range map[string]*api.SignInProof{
+		"nil proof": nil,
+		"bad sig":   {PublicKey: proof.PublicKey, Signature: "not a sig"},
+	} {
+		chkBody, _ := json.Marshal(api.JoinCheckRequest{ActivationKey: keyA, SignIn: badProof})
+		if cw := l.asMac("POST", "/api/join/check", st.Token, string(chkBody)); cw.Code != http.StatusForbidden {
+			t.Fatalf("join/check %s: %d %s", name, cw.Code, cw.Body)
+		}
+		badBody, _ := json.Marshal(api.EnrollRequest{
+			Token: st.Token, ActivationKey: keyA, TermsSHA256: termsSum(), SignIn: badProof,
+		})
+		if ew := l.asMac("POST", "/api/agent/enroll", "", string(badBody)); ew.Code != http.StatusForbidden {
+			t.Fatalf("enroll %s: %d %s", name, ew.Code, ew.Body)
+		}
+		if l.s.dev("edith-m1") != nil {
+			t.Fatalf("device created despite %s", name)
+		}
+		if n := l.count(`SELECT count(*) FROM join_commands WHERE bound_to != ''`); n != 0 {
+			t.Fatalf("token bound despite %s", name)
+		}
 	}
 	// Valid signature enrolls and validates Mac handle atomically.
 	okBody, _ := json.Marshal(api.EnrollRequest{
@@ -66,6 +85,10 @@ func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
 	h := l.s.macHandleOf(v.snapshot().DeviceKey)
 	if h.Handle != "edith" || h.State != reports.HandleValidated {
 		t.Fatalf("Mac handle = %+v, want validated @edith", h)
+	}
+	// Used grant is cleaned up after commit.
+	if n := l.count(`SELECT count(*) FROM lend_grants WHERE token_hash = ?`, hashSecret(st.Token)); n != 0 {
+		t.Errorf("lend_grant not deleted after enrollment (%d)", n)
 	}
 
 	// 2. External volunteer lends a brand-new uncatalogued board: falls back to raw board id, arrives not_on_team.
@@ -92,6 +115,21 @@ func TestLabLendAtomicEnrollmentAndMacSignIn(t *testing.T) {
 	}
 }
 
+func TestLabLendRequiresMachineKeyProofBeforeLookup(t *testing.T) {
+	l, _ := lendLab(t)
+	ravi := l.signedIn(maintainerID)
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	body, _ := json.Marshal(api.LendStartRequest{Compatible: []string{"apple," + lendModelID}, MachinePublicKey: sshsig.PublicKey(pub)})
+	w := l.asMac("POST", "/api/lend/start", "", string(body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	var start api.LendStart
+	json.Unmarshal(w.Body.Bytes(), &start)
+	// Before POST /api/lend/session/proof, code lookup must fail (no handle probing).
+	ravi.refused("unknown, expired or already used", "/lend/confirm", "code", start.Code)
+}
+
 func TestLabLendRequestToLendInlineAndUncataloguedBoard(t *testing.T) {
 	l, _ := lendLab(t)
 	linus := l.signedIn(linusID)
@@ -114,7 +152,7 @@ func TestLabLendRequestToLendInlineAndUncataloguedBoard(t *testing.T) {
 	}
 }
 
-func TestLabLendReplacesExistingMacSignInWithConfirmationAndAudit(t *testing.T) {
+func TestLabLendReplacesExistingMacSignInWithBoundConsentAndRollback(t *testing.T) {
 	l, _ := lendLab(t)
 	ravi := l.signedIn(maintainerID)
 	ravi.did("/people/mark", "handle", "edith", "as", "m-team")
@@ -140,29 +178,72 @@ func TestLabLendReplacesExistingMacSignInWithConfirmationAndAudit(t *testing.T) 
 	if !strings.Contains(lookup, "replace_signin") || !strings.Contains(lookup, "@grace") {
 		t.Fatalf("expected replacement warning/checkbox for @grace:\n%s", lookup)
 	}
-	// Without checking replace_signin, approval is refused.
+	acctMatch := regexp.MustCompile(`name="replace_account_id" value="([0-9]+)"`).FindStringSubmatch(lookup)
+	atMatch := regexp.MustCompile(`name="replace_signed_at" value="([0-9]+)"`).FindStringSubmatch(lookup)
+	if acctMatch == nil || atMatch == nil || acctMatch[1] != strconv.Itoa(graceID) {
+		t.Fatalf("missing bound replacement fields in confirm page:\n%s", lookup)
+	}
+
+	// Without checking replace_signin or with wrong replace_signed_at, approval is refused.
 	edith.refused("replacing this Mac's current sign-in (@grace)", "/lend/confirm/approve", "code", start.Code, "name", "reassigned-mac", "accept_terms", termsSum())
-	// With replace_signin=yes, approval succeeds and enrollment replaces the sign-in and audits it.
-	if w := edith.post("/lend/confirm/approve", "code", start.Code, "name", "reassigned-mac", "accept_terms", termsSum(), "replace_signin", "yes"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `id="lend-done"`) {
+	edith.refused("replacing this Mac's current sign-in (@grace)", "/lend/confirm/approve", "code", start.Code, "name", "reassigned-mac", "accept_terms", termsSum(),
+		"replace_signin", "yes", "replace_account_id", acctMatch[1], "replace_signed_at", "1")
+
+	// With exact bound consent, approval succeeds.
+	if w := edith.post("/lend/confirm/approve", "code", start.Code, "name", "reassigned-mac", "accept_terms", termsSum(),
+		"replace_signin", "yes", "replace_account_id", acctMatch[1], "replace_signed_at", atMatch[1]); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `id="lend-done"`) {
 		t.Fatalf("approve replacement: %d %s", w.Code, refusalIn(w.Body.String()))
 	}
 	st := l.pollLend(start.ID)
+
+	// If another sign-in replaces the Machine key between approval and hEnroll,
+	// hEnroll must refuse AND roll back labd.db cleanly (no device created).
+	l.clock.Advance(time.Second)
+	if _, _, err := l.s.macSignIns.SignInMachine(machineID, linusID, "linus"); err != nil {
+		t.Fatal(err)
+	}
 	body, _ := json.Marshal(api.EnrollRequest{Token: st.Token, ActivationKey: keyA, TermsSHA256: termsSum(), SignIn: proof})
-	ew := l.asMac("POST", "/api/agent/enroll", "", string(body))
+	if ew := l.asMac("POST", "/api/agent/enroll", "", string(body)); ew.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when sign-in changed before enroll, got %d %s", ew.Code, ew.Body)
+	}
+	if l.s.dev("reassigned-mac") != nil || l.count(`SELECT count(*) FROM devices WHERE name = 'reassigned-mac'`) != 0 {
+		t.Fatal("device was persisted despite sign-in mismatch")
+	}
+
+	// Fresh session replacing @linus succeeds and audits the actual replacement.
+	start2, proof2 := l.startLendWithKey([]string{"apple," + lendModelID}, true, priv, pubStr)
+	lookup2 := edith.post("/lend/confirm", "code", start2.Code).Body.String()
+	acct2 := regexp.MustCompile(`name="replace_account_id" value="([0-9]+)"`).FindStringSubmatch(lookup2)
+	at2 := regexp.MustCompile(`name="replace_signed_at" value="([0-9]+)"`).FindStringSubmatch(lookup2)
+	if acct2 == nil || at2 == nil || acct2[1] != strconv.Itoa(linusID) {
+		t.Fatalf("expected bound @linus replacement fields:\n%s", lookup2)
+	}
+	if w := edith.post("/lend/confirm/approve", "code", start2.Code, "name", "reassigned-mac", "accept_terms", termsSum(),
+		"replace_signin", "yes", "replace_account_id", acct2[1], "replace_signed_at", at2[1]); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `id="lend-done"`) {
+		t.Fatalf("approve second replacement: %d %s", w.Code, refusalIn(w.Body.String()))
+	}
+	st2 := l.pollLend(start2.ID)
+	body2, _ := json.Marshal(api.EnrollRequest{Token: st2.Token, ActivationKey: keyB, TermsSHA256: termsSum(), SignIn: proof2})
+	ew := l.asMac("POST", "/api/agent/enroll", "", string(body2))
 	var er api.EnrollResponse
 	if ew.Code != http.StatusOK || json.Unmarshal(ew.Body.Bytes(), &er) != nil || er.Handle != "edith" || er.HandleState != reports.HandleValidated {
 		t.Fatalf("enroll replacement: %d %s %+v", ew.Code, ew.Body, er)
 	}
-	if !strings.Contains(strings.Join(l.recorded(), "\n"), "signed reassigned-mac in while lending, replacing its Mac handle @grace") {
+	if !strings.Contains(strings.Join(l.recorded(), "\n"), "signed reassigned-mac in while lending, replacing its Mac handle @linus") {
 		t.Errorf("missing replacement audit line:\n%s", strings.Join(l.recorded(), "\n"))
 	}
 }
 
-func TestLabLendCancelExpiryPreviewAndSecretScrubbing(t *testing.T) {
+func TestLabLendCancelExpiryPreviewAndNoURLSecret(t *testing.T) {
 	l, _ := lendLab(t)
 	ravi := l.signedIn(maintainerID)
 
-	// Cancel in browser resolves waiting terminal immediately.
+	// GET /lend/confirm never prefills ?code= from URL.
+	if w := ravi.do("GET", "/lend/confirm?code=ABCD-2345", ""); strings.Contains(w.Body.String(), "ABCD-2345") && strings.Contains(w.Body.String(), `value="ABCD-2345"`) {
+		t.Error("GET /lend/confirm must not prefill code from URL query")
+	}
+
+	// Cancel in browser resolves waiting terminal immediately; second cancel fails cleanly.
 	start, _ := l.startLend([]string{"apple," + lendModelID}, true)
 	if w := ravi.post("/lend/confirm/cancel", "code", start.Code); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Cancelled") {
 		t.Fatalf("cancel: %d %s", w.Code, w.Body)
@@ -170,7 +251,7 @@ func TestLabLendCancelExpiryPreviewAndSecretScrubbing(t *testing.T) {
 	if st := l.pollLend(start.ID); st.State != api.LendStateRefused || !strings.Contains(st.Message, "Cancelled") {
 		t.Fatalf("cancelled session state = %+v", st)
 	}
-	// Code cannot be reused after cancel.
+	ravi.refused("unknown, expired or already used", "/lend/confirm/cancel", "code", start.Code)
 	ravi.refused("unknown, expired or already used", "/lend/confirm", "code", start.Code)
 
 	// Expiry after 10 minutes.
@@ -179,11 +260,6 @@ func TestLabLendCancelExpiryPreviewAndSecretScrubbing(t *testing.T) {
 	ravi.refused("unknown, expired or already used", "/lend/confirm", "code", start2.Code)
 	if st := l.pollLend(start2.ID); st.State != api.LendStateRefused || !strings.Contains(st.Message, "in time") {
 		t.Fatalf("expired session state = %+v", st)
-	}
-
-	// secretFreePath scrubs /api/lend/sessions/<secret>.
-	if got := secretFreePath("/api/lend/sessions/" + start.ID); got != "/api/lend/sessions/-" {
-		t.Errorf("secretFreePath = %q, want /api/lend/sessions/-", got)
 	}
 
 	// Preview refuses /api/lend/start.

@@ -57,11 +57,28 @@ func ReadUnprivilegedFacts() UnprivilegedFacts {
 	root, _ := findMount("/")
 	boot, _ := findMount("/boot")
 	_, grubErr := os.Stat("/etc/default/grub")
-	f.Passphrase = encryptedRoot("/", root.Source, boot.Source, grubErr == nil)
+	// If /etc/crypttab.initramfs exists but is unreadable without root (e.g.
+	// 0600 lab-only-autounlock keyfile entries), defer the passphrase check to
+	// root `lab-agent setup` rather than reporting a false positive.
+	if !unreadableFile("/etc/crypttab.initramfs") && !unreadableFile("/etc/crypttab") {
+		f.Passphrase = encryptedRoot("/", root.Source, boot.Source, grubErr == nil)
+	}
 	f.Missing = unprivilegedMissingTools()
 	f.OnBattery = onBattery("/sys/class/power_supply")
 	f.Portable = hasSystemBattery("/sys/class/power_supply")
 	return f
+}
+
+func unreadableFile(path string) bool {
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return os.IsPermission(err)
+	}
+	f.Close()
+	return false
 }
 
 func hasSystemBattery(dir string) bool {

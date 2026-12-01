@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -96,10 +97,36 @@ func main() {
 		volatile := fs.Bool("volatile-journal", false, "leave journald alone: a failed lab boot's journal is lost")
 		noQR := fs.Bool("no-qr", false, "omit the ntfy topic QR code after setup")
 		promptTTY := fs.Bool("prompt-tty", false, "open /dev/tty for prompts even when --accept-terms is given")
-		signInFile := fs.String("sign-in-file", "", "JSON file holding the Machine key's SignInProof for atomic Mac sign-in")
+		lendStdin := fs.Bool("lend-stdin", false, "read JSON {token, sign_in} for `lab lend` from stdin instead of a user-owned file")
+		expectedSHA := fs.String("expected-sha256", "", "expected SHA-256 of this lab-agent binary (verified before any privileged change)")
 		waitPID := fs.Int("wait-pid", 0, "hold off lab-agent's first check-in until this local PID exits")
 		fs.Parse(os.Args[2:])
-		if *tokenStdin {
+		var signIn *api.SignInProof
+		if *lendStdin {
+			if *token != "" || *tokenStdin {
+				err = fmt.Errorf("--lend-stdin goes without --token or --token-stdin")
+				break
+			}
+			var payload struct {
+				Token  string           `json:"token"`
+				SignIn *api.SignInProof `json:"sign_in"`
+			}
+			var b []byte
+			if b, err = io.ReadAll(io.LimitReader(os.Stdin, 16<<10)); err != nil {
+				err = fmt.Errorf("--lend-stdin: %w", err)
+				break
+			}
+			if err = json.Unmarshal(b, &payload); err != nil {
+				err = fmt.Errorf("--lend-stdin: %w", err)
+				break
+			}
+			if strings.TrimSpace(payload.Token) == "" {
+				err = fmt.Errorf("--lend-stdin: missing token")
+				break
+			}
+			*token = strings.TrimSpace(payload.Token)
+			signIn = payload.SignIn
+		} else if *tokenStdin {
 			if *token != "" {
 				err = fmt.Errorf("--token-stdin goes without --token")
 				break
@@ -108,21 +135,8 @@ func main() {
 				break
 			}
 		}
-		var signIn *api.SignInProof
-		if *signInFile != "" {
-			var b []byte
-			if b, err = os.ReadFile(*signInFile); err != nil {
-				err = fmt.Errorf("--sign-in-file: %w", err)
-				break
-			}
-			signIn = new(api.SignInProof)
-			if err = json.Unmarshal(b, signIn); err != nil {
-				err = fmt.Errorf("--sign-in-file: %w", err)
-				break
-			}
-		}
 		err = agent.Setup(ctx, agent.SetupOptions{Server: *server, Token: *token, GUIUser: *gui, Autologin: *auto, StayAwake: *stay, VolatileJournal: *volatile,
-			CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: *acceptTerms, PromptTTY: *promptTTY, NoQR: *noQR, SignIn: signIn, WaitPID: *waitPID,
+			CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: *acceptTerms, PromptTTY: *promptTTY, NoQR: *noQR, SignIn: signIn, WaitPID: *waitPID, ExpectedSHA256: *expectedSHA,
 			Log: func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) }})
 	case "move":
 		server := fs.String("server", "", "the new Lab address")

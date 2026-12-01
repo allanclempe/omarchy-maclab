@@ -191,6 +191,47 @@ func (s *store) activateAndSave(hash, keyHash string, now time.Time, d *api.Devi
 	return true, tx.Commit()
 }
 
+// rollbackActivation undoes activateAndSave if atomic post-activation work
+// (such as Mac sign-in in reports.db) fails before the device is exposed.
+func (s *store) rollbackActivation(hash, keyHash, deviceID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM devices WHERE id=?`, deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tokens SET activated_by='' WHERE token_hash=? AND activated_by=?`, hash, keyHash); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *store) lendGrant(hash string, now time.Time) (*lendGrant, error) {
+	var g lendGrant
+	var exp int64
+	err := s.db.QueryRow(`SELECT challenge,pub_key,machine_id,account_id,handle,replace_signin,was_account_id,was_handle,was_signed_at,expires
+		FROM lend_grants WHERE token_hash=?`, hash).
+		Scan(&g.Challenge, &g.PubKey, &g.MachineID, &g.AccountID, &g.Handle, &g.Replace, &g.WasAccountID, &g.WasHandle, &g.WasSignedAt, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	g.Expires = time.Unix(exp, 0)
+	if now.After(g.Expires) {
+		return nil, nil
+	}
+	return &g, nil
+}
+
+func (s *store) deleteLendGrant(hash string) error {
+	_, err := s.db.Exec(`DELETE FROM lend_grants WHERE token_hash=?`, hash)
+	return err
+}
+
 // revokeTokens deletes the enrollment tokens for a name, used or not, and
 // says how many there were.
 func (s *store) revokeTokens(name string) (int64, error) {
@@ -221,6 +262,9 @@ func (s *store) dropTokens(name string) (int64, error) {
 	}
 	if n > 0 {
 		if _, err := tx.Exec(dropOrphans); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(dropGrantOrphans); err != nil {
 			return 0, err
 		}
 	}

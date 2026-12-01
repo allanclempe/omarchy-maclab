@@ -262,15 +262,42 @@ func writeLeft(workDir string, r *left) error {
 	return os.Rename(tmp, filepath.Join(workDir, leftFile))
 }
 
-// tellLabd tells labd this Mac has left. A refusal of the secret counts as
-// told: labd no longer knows the Mac.
-func (r *left) tellLabd(ctx context.Context) bool {
+type leaveReport int
+
+const (
+	leaveTold leaveReport = iota
+	leaveUnreachable
+	leaveRefused
+)
+
+// tellLabdResult tells labd this Mac has left, distinguishing an explicit
+// refusal by a reachable lab (4xx other than 401, e.g. Lab-owned in that lab)
+// from an unreachable lab (network/timeout/5xx). A 401 counts as told.
+func (r *left) tellLabdResult(ctx context.Context) (leaveReport, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cfg := &Config{Server: r.Server, ServerCA: r.ServerCA, AllowPlainHTTP: r.AllowPlainHTTP}
 	err := postJSON(ctx, cfg.client(0), strings.TrimRight(r.Server, "/")+"/api/agent/left", r.Secret, struct{}{}, nil)
+	if err == nil {
+		return leaveTold, nil
+	}
 	var se *statusError
-	return err == nil || (errors.As(err, &se) && se.Code == http.StatusUnauthorized)
+	if errors.As(err, &se) {
+		if se.Code == http.StatusUnauthorized {
+			return leaveTold, nil
+		}
+		if se.Code >= 400 && se.Code < 500 {
+			return leaveRefused, err
+		}
+	}
+	return leaveUnreachable, err
+}
+
+// tellLabd tells labd this Mac has left. A refusal of the secret counts as
+// told: labd no longer knows the Mac.
+func (r *left) tellLabd(ctx context.Context) bool {
+	res, _ := r.tellLabdResult(ctx)
+	return res == leaveTold
 }
 
 // finishLeaving tells labd of a Mac that left, retrying every few seconds

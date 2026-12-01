@@ -191,6 +191,58 @@ func (s *Store) signInFromLab(deviceKey, machineID string, accountID int64, hand
 	return signIn, tx.Commit()
 }
 
+// signInLend ensures the Mac's handle row, ties machineID as its current key,
+// and signs machineID in as (accountID, handle) in one transaction. When
+// machineID is already signed in as another account, it succeeds only if that
+// sign-in still matches (wasAccount, wasHandle, wasSignedAtMicros) so
+// browser replacement consent is bound to the exact sign-in shown.
+func (s *Store) signInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64, at time.Time) (*SignIn, string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, "", err
+	}
+	defer tx.Rollback()
+	existing, err := scanSignIn(tx.QueryRow(`SELECT `+signInColumns+` FROM mac_sign_ins WHERE machine_id = ?`, machineID))
+	if err != nil {
+		return nil, "", err
+	}
+	replacedHandle := ""
+	if existing != nil && existing.AccountID != accountID {
+		if wasAccount == 0 || existing.AccountID != wasAccount || existing.Handle != wasHandle || existing.At.UnixMicro() != wasSignedAtMicros {
+			return nil, "", ErrHandleChanged
+		}
+		replacedHandle = existing.Handle
+	}
+	account, name := handleArgs(accountID, handle)
+	if _, err := tx.Exec(`INSERT INTO mac_handles (device_key, account_id, handle, retired, updated_at) VALUES (?, ?, ?, 0, ?)
+		ON CONFLICT (device_key) DO UPDATE SET standalone = 0,
+			account_id = coalesce(mac_handles.account_id, excluded.account_id), handle = coalesce(mac_handles.handle, excluded.handle),
+			updated_at = excluded.updated_at
+		WHERE mac_handles.standalone = 1`, deviceKey, account, name, at.UnixMicro()); err != nil {
+		return nil, "", err
+	}
+	ok, err := s.addMachineKeyIn(tx, deviceKey, machineID, at, true)
+	if err != nil {
+		return nil, "", err
+	}
+	if !ok {
+		return nil, "", ErrAnotherMacsKey
+	}
+	signIn, _, err := s.signInIn(tx, machineID, accountID, handle, at)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := tx.Exec(`UPDATE mac_handle_keys SET used_at = 1 + (SELECT max(max(k.used_at, coalesce(s.updated_at, 0)))
+		FROM mac_handle_keys k LEFT JOIN mac_sign_ins s ON s.machine_id = k.machine_id WHERE k.device_key = ?)
+		WHERE machine_id = ?`, deviceKey, machineID); err != nil {
+		return nil, "", err
+	}
+	if _, err := s.settle(tx, deviceKey, at); err != nil {
+		return nil, "", err
+	}
+	return signIn, replacedHandle, tx.Commit()
+}
+
 // SignInOf is the sign-in of the Mac with that machine id, nil for none.
 func (s *Store) SignInOf(machineID string) (*SignIn, error) {
 	return scanSignIn(s.db.QueryRow(`SELECT `+signInColumns+` FROM mac_sign_ins WHERE machine_id = ?`, machineID))
@@ -523,6 +575,33 @@ func (m *MacSignIns) SignInFromLab(deviceKey, machineID string, accountID int64,
 		return false, ErrBlocked
 	}
 	return m.people.OnMTeam(accountID), nil
+}
+
+// SignInLend atomically creates/adopts the Mac handle row for deviceKey, ties
+// machineID, and signs it in as (accountID, handle), enforcing exact
+// replacement consent when machineID is currently signed in as another account.
+func (m *MacSignIns) SignInLend(deviceKey, machineID string, accountID int64, handle string, wasAccount int64, wasHandle string, wasSignedAtMicros int64) (verified bool, replacedHandle string, err error) {
+	blocked, err := m.people.Know(accountID, handle)
+	if err != nil {
+		return false, "", err
+	}
+	if blocked {
+		return false, "", ErrBlocked
+	}
+	signIn, replacedHandle, err := m.store.signInLend(deviceKey, machineID, accountID, handle, wasAccount, wasHandle, wasSignedAtMicros, m.now())
+	if err != nil {
+		return false, "", err
+	}
+	if m.people.Blocked(accountID) {
+		if _, err := m.store.endSignIn(*signIn, m.now()); err != nil {
+			return false, "", err
+		}
+		if _, err := m.store.ClearHandlesOf(accountID, m.now()); err != nil {
+			return false, "", err
+		}
+		return false, "", ErrBlocked
+	}
+	return m.people.OnMTeam(accountID), replacedHandle, nil
 }
 
 // NamespaceLabSignIn is the SSHSIG namespace of what lab-agent signs for

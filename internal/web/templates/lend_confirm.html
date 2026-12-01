@@ -22,7 +22,18 @@
 {{else if .ShowConfirm}}<section class="card attention" id="test-machine">
 <h2 class="card-title">test machines only</h2>
 <p>Confirming lends <b>{{.ModelName}}</b> (code <code>{{.Code}}</code>) as a Volunteer's Mac under <b>@{{$.Viewer.Handle}}</b>. Lend only a Test machine: a Mac with nothing on it, in Omarchy or in macOS, that you cannot afford to lose or to have read.</p>
-<p class="dim">It starts at <b>Qualification</b> with publishing <b>off</b> and its <b>Availability window open</b> (always) so its first check can run right away. You can change the Availability window, pause or leave at any time on My Macs.</p>
+<p class="dim">It starts at <b>Qualification</b> with publishing <b>off</b> and its <b>Availability window open</b> (always) so its first baseline check can run right away (that first check restarts the Mac twice). You can change the Availability window, pause or leave at any time on My Macs.</p>
+</section>
+<section class="card" id="what-the-lab-may-do">
+<h2 class="card-title">what the lab may and may not do</h2>
+<div class="scroll"><table class="list stack">
+<thead><tr><th></th><th>The lab may</th></tr></thead>
+<tbody>
+<tr><td><b>Qualification</b> <span class="dim">(every Mac starts here)</span></td><td data-label="The lab may">Restart the Mac into test kernels, the M team's own included, and back; run its own tests; collect hardware facts, logs and test output; see the screen and the live journal while a job or a Lease holds the Mac. Who: Maintainers, and M team members holding a Lease.</td></tr>
+<tr><td><b>Full</b> <span class="dim">(you choose it, on the Mac)</span></td><td data-label="The lab may">Also a root shell, their own scripts, staged Mesa.</td></tr>
+<tr><td><b>Never</b></td><td data-label="The lab may">A Hard reset: a hung Mac waits for its own watchdog, then for you. Anything outside the Availability window or on battery. Publishing its reports unless you turn that on.</td></tr>
+</tbody>
+</table></div>
 </section>
 <section class="card" id="confirm-lend">
 <h2 class="card-title">terms and mac name</h2>
@@ -33,7 +44,9 @@
 <label class="filter-field"><span>Name</span><input type="text" name="name" maxlength="31" pattern="[a-z0-9][a-z0-9-]{0,30}" value="{{.Name}}" required autocomplete="off" spellcheck="false"></label>
 <p class="dim">Lowercase letters, digits and dashes, up to 31, unique in the lab. No rename later. Shown to Maintainers, the M team, the Lab group on Signal and the notice service; never the public site.</p>
 <label class="filter-check"><input type="checkbox" name="accept_terms" value="{{.Terms.SHA256}}" required> <span>I confirm this is a Test machine and accept these terms.</span></label>
-{{if .ReplacingHandle}}<label class="filter-check"><input type="checkbox" name="replace_signin" value="yes" required> <span>This Mac is currently signed in as <b>@{{.ReplacingHandle}}</b>. Replace its Mac sign-in with <b>@{{$.Viewer.Handle}}</b>.</span></label>
+{{if .ReplacingHandle}}<input type="hidden" name="replace_account_id" value="{{.ReplacingAccountID}}">
+<input type="hidden" name="replace_signed_at" value="{{.ReplacingSignedAt}}">
+<label class="filter-check"><input type="checkbox" name="replace_signin" value="yes" required> <span>This Mac is currently signed in as <b>@{{.ReplacingHandle}}</b>. Replace its Mac sign-in with <b>@{{$.Viewer.Handle}}</b>.</span></label>
 {{end}}<div class="controls">
 <button class="button" type="submit">Accept terms and lend this Mac</button>
 </div>
