@@ -318,15 +318,13 @@ func runLabLend(ctx context.Context, args []string, env lendEnv) error {
 	}
 	pendingFile := pendingLendPath(env, server)
 	if len(pre.Stops) > 0 {
-		// Drop this lab's stale pending receipt only once enrollment is
-		// genuinely complete (same-lab marker present AND lab-agent active).
-		if pendingFile != "" && slices.ContainsFunc(pre.Stops, func(s string) bool { return strings.Contains(s, "already in this lab") }) {
-			if exec.Command("systemctl", "is-active", "--quiet", "lab-agent.service").Run() == nil {
-				_ = os.Remove(pendingFile)
-			}
-		}
+		alreadyInLab := slices.ContainsFunc(pre.Stops, func(s string) bool { return strings.Contains(s, "already in this lab") })
 		fmt.Fprintf(env.errw, "This Mac cannot be lent to the lab yet:\n  - %s\nNothing was changed, and the lab was told nothing.\n", strings.Join(pre.Stops, "\n  - "))
 		if *andTest {
+			if alreadyInLab {
+				fmt.Fprintln(env.errw, "Run `lab test` separately once this Mac's baseline finishes or after pausing it (`sudo lab-agent pause`).")
+				return errors.New("pre-check failed")
+			}
 			fmt.Fprintln(env.out, "\nContinuing to lab test...")
 			return env.runLabTest(nil, "")
 		}

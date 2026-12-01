@@ -370,6 +370,7 @@ func (s *Server) reconcileBlockedDevices() error {
 			return fmt.Errorf("reconciling blocked Mac %s: %w", d.Name, err)
 		}
 		s.handleRetired(&d)
+		s.renameRetiredAudit(d.Name, d.ID)
 		if _, err := s.macOS().revoke(d.Name); err != nil {
 			s.log.Printf("reconcile blocked %s: macOS runner: %v", d.Name, err)
 		}
@@ -379,10 +380,24 @@ func (s *Server) reconcileBlockedDevices() error {
 	return nil
 }
 
-// reconcileRetiredNamedState purges any name-keyed state (screenshots, serial
-// log, baselines, macOS runner) left behind on disk for Retired Macs whose
-// names are not currently enrolled, covering a crash between retire() and
-// afterRetiring().
+// renameRetiredAudit replays the Audit log rename for a retired Mac during
+// startup recovery so a crash between retire() and retireAudit() never leaves
+// an old Mac's Audit log readable under a reused name.
+func (s *Server) renameRetiredAudit(name, id string) {
+	if name == "" || id == "" {
+		return
+	}
+	a := s.auditPath(name)
+	renamed := strings.TrimSuffix(a, ".jsonl") + "." + id + ".jsonl"
+	if err := os.Rename(a, renamed); err != nil && !os.IsNotExist(err) {
+		s.log.Printf("startup retired cleanup %s: audit log: %v", name, err)
+	}
+}
+
+// reconcileRetiredNamedState purges any name-keyed state (Audit log under the
+// bare name, screenshots, serial log, baselines, macOS runner) left behind on
+// disk for Retired Macs whose names are not currently enrolled, covering a
+// crash between retire() and afterRetiring().
 func (s *Server) reconcileRetiredNamedState() error {
 	rows, err := s.store.devices()
 	if err != nil {
@@ -402,6 +417,7 @@ func (s *Server) reconcileRetiredNamedState() error {
 			continue
 		}
 		seen[m.Name] = true
+		s.renameRetiredAudit(m.Name, m.ID)
 		if _, err := s.macOS().revoke(m.Name); err != nil {
 			s.log.Printf("startup retired cleanup %s: macOS runner: %v", m.Name, err)
 		}

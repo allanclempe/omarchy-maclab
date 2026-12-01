@@ -434,6 +434,19 @@ func TestLabLendResumesInterruptedSetupWithoutRePairing(t *testing.T) {
 	if _, err := os.Stat(pendingPath); err != nil {
 		t.Fatalf("same-lab stop for another server deleted unrelated pending receipt: %v", err)
 	}
+	// A same-lab stop with --and-test must NOT discard the receipt or launch an ungated lab test.
+	ungatedRan := false
+	sameLabEnv := otherEnv
+	sameLabEnv.runLabTest = func([]string, string) error { ungatedRan = true; return nil }
+	if err := runLabLend(context.Background(), []string{"--server", srv.URL, "--and-test"}, sameLabEnv); err == nil {
+		t.Fatal("expected same-lab --and-test to refuse instead of running ungated lab test")
+	}
+	if ungatedRan {
+		t.Fatal("same-lab --and-test launched ungated lab test")
+	}
+	if _, err := os.Stat(pendingPath); err != nil {
+		t.Fatalf("same-lab stop prematurely removed pending receipt: %v", err)
+	}
 	if starts != 1 {
 		t.Fatalf("starts = %d, want 1", starts)
 	}

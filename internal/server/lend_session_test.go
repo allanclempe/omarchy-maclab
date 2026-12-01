@@ -674,3 +674,51 @@ func TestLabLendRetiredMacLateScreenUploadRejected(t *testing.T) {
 		t.Fatalf("late hAgentScreen recreated retired screen directory")
 	}
 }
+
+func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T) {
+	l, _ := lendLab(t)
+	l.signedIn(maintainerID).did("/people/mark", "handle", "edith", "as", "invite")
+	v, _ := l.signedIn(edithID).lent("edith-audit")
+	if v == nil {
+		t.Fatal("failed to lend edith-audit")
+	}
+	d := v.snapshot()
+	// Plant an audit log under the bare name and simulate a crash immediately
+	// after store.retire (before retireAudit renamed it).
+	auditBare := l.s.auditPath(d.Name)
+	if err := os.MkdirAll(filepath.Dir(auditBare), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auditBare, []byte("{\"what\":\"old-audit\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.s.store.retire(&d, leftByVolunteer, l.clock.Now(), nil); err != nil {
+		t.Fatalf("store.retire: %v", err)
+	}
+	// Persist a macOS run with a deadline so s.macOS() arms a timer inside
+	// macosOnce.Do on startup (verifying zero sync.Once re-entrancy deadlock).
+	dl := l.clock.Now().Add(time.Hour)
+	m := l.s.macOS()
+	m.mu.Lock()
+	m.st.Runs["other-mac"] = &api.MacOSRun{ID: "r-1", Mac: "other-mac", State: api.MacOSStarted, Deadline: &dl}
+	if err := m.saveLocked(); err != nil {
+		m.mu.Unlock()
+		t.Fatalf("save macos runs: %v", err)
+	}
+	m.mu.Unlock()
+
+	// Fresh Server on the same DataDir must start cleanly without deadlocking
+	// AND rename the orphaned bare audit log away from the reusable name.
+	s2, err := New(t.Context(), Config{DataDir: l.s.cfg.DataDir, Clock: l.clock, MachineIDKey: testMachineIDKey()}, l.s.log)
+	if err != nil {
+		t.Fatalf("restart New(): %v", err)
+	}
+	_ = s2
+	if _, err := os.Stat(auditBare); !os.IsNotExist(err) {
+		t.Fatalf("bare audit log %s was not renamed on startup recovery", auditBare)
+	}
+	renamed := strings.TrimSuffix(auditBare, ".jsonl") + "." + d.ID + ".jsonl"
+	if _, err := os.Stat(renamed); err != nil {
+		t.Fatalf("renamed audit log %s missing after startup recovery: %v", renamed, err)
+	}
+}
