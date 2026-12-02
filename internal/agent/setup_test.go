@@ -612,6 +612,10 @@ func TestEnsureWorkDirAndServerMarkerRepairRestrictiveMode(t *testing.T) {
 	if err := os.WriteFile(topicPath, []byte("https://ntfy.sh/secret-topic\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	legacyTopicTmp := filepath.Join(dir, ntfyTopicFile+".tmp-123456")
+	if err := os.WriteFile(legacyTopicTmp, []byte("https://ntfy.sh/secret-topic\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	marker := filepath.Join(dir, serverFile)
 	if err := os.WriteFile(marker, []byte("https://lab.omarchy-mac.org\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -632,6 +636,13 @@ func TestEnsureWorkDirAndServerMarkerRepairRestrictiveMode(t *testing.T) {
 	}
 	if tstTopic.Mode().Perm() != 0o600 {
 		t.Fatalf("ntfy-topic perm after ensureServerMarker = %04o, want 0600", tstTopic.Mode().Perm())
+	}
+	tstTmp, err := os.Lstat(legacyTopicTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tstTmp.Mode()&fullPermMask != 0o600 {
+		t.Fatalf("legacy ntfy-topic.tmp perm after ensureServerMarker = %04o, want 0600", tstTmp.Mode()&fullPermMask)
 	}
 	got, err := os.ReadFile(marker)
 	if err != nil || string(got) != "https://lab.omarchy-mac.org\n" {

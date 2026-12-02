@@ -637,6 +637,14 @@ on_sig() {
   pid=${child_pid:-${!:-}}
   if [ -z "$child_done" ] && [ -n "$pid" ]; then
     kill -"$sig" "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.1 2>/dev/null || sleep 1
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     child_done=1
   fi

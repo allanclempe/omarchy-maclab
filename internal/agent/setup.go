@@ -917,12 +917,27 @@ func ensureBinaryMode(path string) error {
 	return nil
 }
 
-// tightenWorkDirSecrets ensures secret files inside dirFD are mode 0600 (with
-// no setuid/setgid/sticky bits) before the directory itself is widened to
-// 0755, using openat(dirFD, ..., O_NOFOLLOW|O_NONBLOCK) so ancestor/leaf
-// symlinks are never followed and FIFOs cannot block.
-func tightenWorkDirSecrets(dirFD int) error {
-	for _, name := range []string{ntfyTopicFile, auditFile, leftFile} {
+// tightenWorkDirSecrets ensures secret files (and any interrupted legacy
+// temporary copies of them) inside dirFile are mode 0600 (with no
+// setuid/setgid/sticky bits) before the directory itself is widened to 0755,
+// using openat(dirFD, ..., O_NOFOLLOW|O_NONBLOCK) so ancestor/leaf symlinks
+// are never followed and FIFOs cannot block.
+func tightenWorkDirSecrets(dirFile *os.File) error {
+	dirFD := int(dirFile.Fd())
+	targets := []string{ntfyTopicFile, auditFile, leftFile}
+	if _, err := dirFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	names, err := dirFile.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if strings.HasPrefix(name, ntfyTopicFile+".tmp-") || strings.HasPrefix(name, leftFile+".tmp") {
+			targets = append(targets, name)
+		}
+	}
+	for _, name := range targets {
 		fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
@@ -973,7 +988,7 @@ func ensureWorkDir(dir string) error {
 		return err
 	}
 	defer f.Close()
-	if err := tightenWorkDirSecrets(int(f.Fd())); err != nil {
+	if err := tightenWorkDirSecrets(f); err != nil {
 		return err
 	}
 	if st.Mode()&fullPermMask != 0o755 {
@@ -1023,7 +1038,7 @@ func ensureServerMarker(workDir, server string) {
 	}
 	defer f.Close()
 	dirFD := int(f.Fd())
-	if err := tightenWorkDirSecrets(dirFD); err != nil {
+	if err := tightenWorkDirSecrets(f); err != nil {
 		return
 	}
 	if st.Mode()&fullPermMask != 0o755 {
