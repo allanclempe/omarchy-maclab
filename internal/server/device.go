@@ -50,6 +50,7 @@ type dev struct {
 	restore       api.DeviceState
 	queue         chan string
 	parked        []parkedJob   // queued jobs someone else's lease holds back (see park)
+	endingLease   int           // endLease calls still recording events on parked jobs before unpark
 	leaseCut      string        // why the Mac's Volunteer or its window cut the Lease short, "" when nothing did
 	siteCut       siteCut       // the running job its Volunteer stopped from the site, and why (see cutJobLocked)
 	coresLooked   bool          // the Mac's jobs were looked through for its core counts (see configuration)
