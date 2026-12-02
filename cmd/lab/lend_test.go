@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -588,12 +589,79 @@ func TestRootStageScriptVerifiesBeforeExecAndRejectsTampering(t *testing.T) {
 		t.Skip("ssh-keygen unavailable")
 	}
 	releasePriv, releasePub := testKeyPair(t)
-	stageParent := t.TempDir()
-	script := strings.Replace(rootStageScript, "/run/lab-agent-stage.XXXXXX", filepath.Join(stageParent, "stage.XXXXXX"), 1)
+	trustBase := t.TempDir()
+	if err := os.Chmod(trustBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symTarget := filepath.Join(trustBase, "sym-target")
+	if err := os.MkdirAll(symTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symRoot := filepath.Join(trustBase, "sym-root")
+	if err := os.Symlink(symTarget, symRoot); err != nil {
+		t.Fatal(err)
+	}
+	worldWritable := filepath.Join(trustBase, "world-writable")
+	if err := os.MkdirAll(worldWritable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(worldWritable, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	// Root-owned/self-owned 0700 leaf beneath a world-writable ancestor must be rejected.
+	leafUnderWritable := filepath.Join(worldWritable, "safe-leaf")
+	if err := os.MkdirAll(leafUnderWritable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(leafUnderWritable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Safe-looking leaf beneath a symlinked ancestor must also be rejected.
+	leafUnderSymTarget := filepath.Join(symTarget, "leaf")
+	if err := os.MkdirAll(leafUnderSymTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leafUnderSym := filepath.Join(symRoot, "leaf")
+	missingRoot := filepath.Join(trustBase, "does-not-exist")
+	// Setgid parent directory must still produce exact 0700 stage (not 2700).
+	stageParent := filepath.Join(trustBase, "trusted", "stage-parent")
+	if err := os.MkdirAll(stageParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(stageParent), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stageParent, os.ModeSetgid|0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const defaultTrustStop = `trust_stop="/"`
+	const defaultRoots = `stage_roots="/run /var/lib /usr/local/lib /usr/local/bin"`
+	if !strings.Contains(rootStageScript, defaultTrustStop) || !strings.Contains(rootStageScript, defaultRoots) {
+		t.Fatalf("rootStageScript missing expected trust_stop/stage_roots markers")
+	}
+	withRoots := func(roots ...string) string {
+		s := strings.Replace(rootStageScript, defaultTrustStop, fmt.Sprintf(`trust_stop="%s"`, trustBase), 1)
+		return strings.Replace(s, defaultRoots, fmt.Sprintf(`stage_roots="%s"`, strings.Join(roots, " ")), 1)
+	}
+	script := withRoots(symRoot, worldWritable, leafUnderWritable, leafUnderSym, missingRoot, stageParent)
 
 	srcDir := t.TempDir()
 	marker := filepath.Join(srcDir, "ran.txt")
-	agentBytes := []byte("#!/bin/sh\ncat > " + marker + "\n")
+	meta := filepath.Join(srcDir, "meta.txt")
+	createdDir := filepath.Join(srcDir, "created-dir")
+	agentBytes := []byte(fmt.Sprintf(`#!/bin/sh
+cat > %s
+stage_dir=$(dirname "$0")
+mkdir %s
+printf 'umask=%%s\nstage=%%s\nbin=%%s\npayload=%%s\ndir=%%s\nparent=%%s\n' \
+  "$(umask)" \
+  "$(stat -c '%%a' "$stage_dir")" \
+  "$(stat -c '%%a' "$0")" \
+  "$(stat -c '%%a' "$stage_dir/payload.json")" \
+  "$(stat -c '%%a' %s)" \
+  "$(dirname "$stage_dir")" > %s
+`, marker, createdDir, createdDir, meta))
 	agentSum := sha256.Sum256(agentBytes)
 	wantSHA := hex.EncodeToString(agentSum[:])
 	agentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, agentBytes)
@@ -611,17 +679,22 @@ func TestRootStageScriptVerifiesBeforeExecAndRejectsTampering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run := func(ap, sp, pp, sha string) ([]byte, error) {
-		cmd := exec.Command("/bin/sh", "-c", script, "lab-lend-stage",
+	runWithShell := func(sh, sc, ap, sp, pp, sha string) ([]byte, error) {
+		cmd := exec.Command(sh, "-c", sc, "lab-lend-stage",
 			ap, sp, pp, agent.ReleaseSigner, agent.ReleaseNamespace, releasePub, sha, "--arg1")
 		cmd.Env = append(os.Environ(), fmt.Sprintf("SUDO_UID=%d", os.Getuid()))
 		return cmd.CombinedOutput()
 	}
+	run := func(sc, ap, sp, pp, sha string) ([]byte, error) {
+		return runWithShell("/bin/sh", sc, ap, sp, pp, sha)
+	}
 
-	// On non-Linux hosts without GNU dd iflag=nofollow,nonblock (e.g. macOS BSD dd),
-	// rootStageScript must fail closed without executing a single byte.
-	if err := exec.Command("dd", "if=/dev/null", "of=/dev/null", "iflag=nofollow,nonblock", "status=none").Run(); err != nil {
-		if out, rerr := run(agentPath, sigPath, payloadPath, wantSHA); rerr == nil {
+	// On non-Linux hosts without GNU dd iflag=nofollow,nonblock on the standard
+	// PATH used by rootStageScript (e.g. macOS BSD dd), rootStageScript must fail
+	// closed without executing a single byte.
+	ddProbe := exec.Command("/bin/sh", "-c", "PATH=/usr/sbin:/usr/bin:/sbin:/bin; dd if=/dev/null of=/dev/null iflag=nofollow,nonblock status=none")
+	if err := ddProbe.Run(); err != nil {
+		if out, rerr := run(script, agentPath, sigPath, payloadPath, wantSHA); rerr == nil {
 			t.Fatalf("rootStageScript succeeded without GNU dd nofollow/nonblock:\n%s", out)
 		}
 		if _, serr := os.Stat(marker); !os.IsNotExist(serr) {
@@ -630,43 +703,196 @@ func TestRootStageScriptVerifiesBeforeExecAndRejectsTampering(t *testing.T) {
 		return
 	}
 
-	// 1. Valid signed binary executes and receives payload on stdin.
-	if out, err := run(agentPath, sigPath, payloadPath, wantSHA); err != nil {
-		t.Fatalf("valid rootStageScript failed: %v\n%s", err, out)
+	// 1. Valid signed binary skips unsafe/missing roots (including safe leaves
+	// under writable or symlinked ancestors), clears setgid on the stage dir,
+	// executes under restored umask 0022 while staged files remain restrictive,
+	// and works across available POSIX shells (/bin/sh, bash, dash).
+	shells := []string{"/bin/sh"}
+	for _, candidate := range []string{"bash", "dash"} {
+		if p, err := exec.LookPath(candidate); err == nil {
+			shells = append(shells, p)
+		}
 	}
-	got, err := os.ReadFile(marker)
-	if err != nil || strings.TrimSpace(string(got)) != `{"token":"enr_secret"}` {
-		t.Fatalf("marker payload = %q (%v)", got, err)
+	for _, sh := range shells {
+		if out, err := runWithShell(sh, script, agentPath, sigPath, payloadPath, wantSHA); err != nil {
+			t.Fatalf("valid rootStageScript (%s) failed: %v\n%s", sh, err, out)
+		}
+		got, err := os.ReadFile(marker)
+		if err != nil || strings.TrimSpace(string(got)) != `{"token":"enr_secret"}` {
+			t.Fatalf("%s marker payload = %q (%v)", sh, got, err)
+		}
+		metaBytes, err := os.ReadFile(meta)
+		if err != nil {
+			t.Fatalf("%s reading meta: %v", sh, err)
+		}
+		metaText := string(metaBytes)
+		for _, want := range []string{
+			"umask=0022\n",
+			"stage=700\n",
+			"bin=500\n",
+			"payload=600\n",
+			"dir=755\n",
+			"parent=" + stageParent + "\n",
+		} {
+			if !strings.Contains(metaText, want) {
+				t.Errorf("%s stage metadata missing %q:\n%s", sh, want, metaText)
+			}
+		}
+		for _, dir := range []string{leafUnderWritable, leafUnderSymTarget, stageParent} {
+			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+				t.Errorf("%s leftover entries in %s: %v", sh, dir, entries)
+			}
+		}
+		_ = os.Remove(marker)
+		_ = os.Remove(meta)
+		_ = os.RemoveAll(createdDir)
+	}
+
+	// 2. Simulated noexec on first candidate cleans up its probe dir and falls
+	// back to the next executable candidate.
+	noexecRoot := filepath.Join(trustBase, "noexec-root")
+	if err := os.MkdirAll(noexecRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(noexecRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	noexecScript := withRoots(noexecRoot, stageParent)
+	noexecScript = strings.Replace(noexecScript, `"$stage/.exec-probe" 2>/dev/null; then`, `[ "$base" != "`+noexecRoot+`" ] && "$stage/.exec-probe" 2>/dev/null; then`, 1)
+	if out, err := run(noexecScript, agentPath, sigPath, payloadPath, wantSHA); err != nil {
+		t.Fatalf("noexec fallback failed: %v\n%s", err, out)
+	}
+	if metaBytes, err := os.ReadFile(meta); err != nil || !strings.Contains(string(metaBytes), "parent="+stageParent+"\n") {
+		t.Fatalf("noexec fallback meta = %q (%v)", metaBytes, err)
+	}
+	if entries, _ := os.ReadDir(noexecRoot); len(entries) != 0 {
+		t.Errorf("leftover probe dir in noexecRoot: %v", entries)
 	}
 	_ = os.Remove(marker)
+	_ = os.Remove(meta)
+	_ = os.RemoveAll(createdDir)
 
-	// 2. Swapped/tampered binary must fail BEFORE executing a single byte.
+	// 3. When all candidate stage roots fail the exec probe (or have untrusted
+	// ancestors), fail closed with no execution and no leftover directories.
+	for _, tc := range []struct {
+		name   string
+		script string
+	}{
+		{"all-noexec", strings.Replace(withRoots(noexecRoot), `"$stage/.exec-probe" 2>/dev/null; then`, `false; then`, 1)},
+		{"untrusted-ancestors", withRoots(leafUnderWritable, leafUnderSym)},
+	} {
+		if out, err := run(tc.script, agentPath, sigPath, payloadPath, wantSHA); err == nil || !strings.Contains(string(out), "no executable root-owned staging directory") {
+			t.Fatalf("%s: expected fail-closed error, got err=%v out=%s", tc.name, err, out)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("%s: executed binary unexpectedly", tc.name)
+		}
+		if entries, _ := os.ReadDir(noexecRoot); len(entries) != 0 {
+			t.Errorf("%s: leftover dir in noexecRoot: %v", tc.name, entries)
+		}
+	}
+
+	// 4. SIGTERM terminates rootStageScript both before launch and while the
+	// signed child is running, forwarding the signal and removing $stage.
+	termRan := filepath.Join(srcDir, "after-term.txt")
+	termScript := strings.Replace(withRoots(stageParent), `copy_reg "$agent_src"`, `kill -TERM $$; touch `+termRan+`; copy_reg "$agent_src"`, 1)
+	if out, err := run(termScript, agentPath, sigPath, payloadPath, wantSHA); err == nil {
+		t.Fatalf("expected SIGTERM to terminate rootStageScript, got nil error:\n%s", out)
+	}
+	if _, err := os.Stat(termRan); !os.IsNotExist(err) {
+		t.Fatal("rootStageScript continued executing after SIGTERM")
+	}
+	if entries, _ := os.ReadDir(stageParent); len(entries) != 0 {
+		t.Errorf("leftover stage dir after pre-launch SIGTERM: %v", entries)
+	}
+
+	startedFile := filepath.Join(srcDir, "child-started.txt")
+	afterSleepFile := filepath.Join(srcDir, "child-after-sleep.txt")
+	sleepAgentBytes := []byte(fmt.Sprintf("#!/bin/sh\necho $$ > %s\nsleep 15\ntouch %s\n", startedFile, afterSleepFile))
+	sleepAgentSum := sha256.Sum256(sleepAgentBytes)
+	sleepAgentSig := sshsig.Sign(releasePriv, agent.ReleaseNamespace, sleepAgentBytes)
+	sleepAgentPath := filepath.Join(srcDir, "sleep-agent")
+	sleepSigPath := filepath.Join(srcDir, "sleep-agent.sig")
+	if err := os.WriteFile(sleepAgentPath, sleepAgentBytes, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sleepSigPath, sleepAgentSig, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	liveCmd := exec.Command("/bin/sh", "-c", withRoots(stageParent), "lab-lend-stage",
+		sleepAgentPath, sleepSigPath, payloadPath,
+		agent.ReleaseSigner, agent.ReleaseNamespace, releasePub, hex.EncodeToString(sleepAgentSum[:]))
+	liveCmd.Env = append(os.Environ(), fmt.Sprintf("SUDO_UID=%d", os.Getuid()))
+	if err := liveCmd.Start(); err != nil {
+		t.Fatalf("starting live SIGTERM test: %v", err)
+	}
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(startedFile); err == nil {
+			if n, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &childPID); err == nil && n == 1 && childPID > 0 {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		_ = liveCmd.Process.Kill()
+		_ = liveCmd.Wait()
+		t.Fatalf("sleep-agent did not record PID before deadline")
+	}
+	if err := liveCmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- liveCmd.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected SIGTERM during child run to exit non-zero")
+		}
+	case <-time.After(5 * time.Second):
+		_ = liveCmd.Process.Kill()
+		t.Fatal("rootStageScript did not forward SIGTERM and exit promptly")
+	}
+	if err := syscall.Kill(childPID, 0); !errors.Is(err, syscall.ESRCH) {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("child pid %d still alive after wrapper SIGTERM (kill 0 err=%v)", childPID, err)
+	}
+	if _, err := os.Stat(afterSleepFile); !os.IsNotExist(err) {
+		t.Fatal("child continued after SIGTERM was sent to wrapper")
+	}
+	if entries, _ := os.ReadDir(stageParent); len(entries) != 0 {
+		t.Errorf("leftover stage dir after mid-run SIGTERM: %v", entries)
+	}
+
+	// 5. Swapped/tampered binary must fail BEFORE executing a single byte.
 	tampered := filepath.Join(srcDir, "tampered")
 	if err := os.WriteFile(tampered, []byte("#!/bin/sh\necho PWNED > "+marker+"\n"), 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(tampered, sigPath, payloadPath, wantSHA); err == nil {
+	if _, err := run(script, tampered, sigPath, payloadPath, wantSHA); err == nil {
 		t.Fatal("tampered binary was not rejected")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("tampered binary executed!")
 	}
 
-	// 3. Matching SHA with invalid signature must also fail BEFORE executing.
+	// 6. Matching SHA with invalid signature must also fail BEFORE executing.
 	tamperedSum := sha256.Sum256([]byte("#!/bin/sh\necho PWNED > " + marker + "\n"))
-	if _, err := run(tampered, sigPath, payloadPath, hex.EncodeToString(tamperedSum[:])); err == nil {
+	if _, err := run(script, tampered, sigPath, payloadPath, hex.EncodeToString(tamperedSum[:])); err == nil {
 		t.Fatal("unsigned binary with matching sha was not rejected")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("unsigned binary executed!")
 	}
 
-	// 4. Symlink input must be rejected.
+	// 7. Symlink input must be rejected.
 	sym := filepath.Join(srcDir, "sym-agent")
 	if err := os.Symlink(agentPath, sym); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(sym, sigPath, payloadPath, wantSHA); err == nil {
+	if _, err := run(script, sym, sigPath, payloadPath, wantSHA); err == nil {
 		t.Fatal("symlink agent was not rejected")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {

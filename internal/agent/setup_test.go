@@ -596,3 +596,167 @@ func TestAJoinIsResumedOnlyWithItsOwnToken(t *testing.T) {
 		t.Error("the key kept for one token serves another, or not its own")
 	}
 }
+
+func TestEnsureWorkDirAndServerMarkerRepairRestrictiveMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "maclab")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing 0644 ntfy-topic must be tightened to 0600 before dir widens
+	// to 0755, and a 0600 server marker with matching contents must be repaired
+	// to 0644.
+	topicPath := filepath.Join(dir, ntfyTopicFile)
+	if err := os.WriteFile(topicPath, []byte("https://ntfy.sh/secret-topic\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, serverFile)
+	if err := os.WriteFile(marker, []byte("https://lab.omarchy-mac.org\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ensureServerMarker(dir, "https://lab.omarchy-mac.org/")
+
+	st, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("workDir perm after ensureServerMarker = %04o, want 0755", st.Mode().Perm())
+	}
+	tstTopic, err := os.Lstat(topicPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tstTopic.Mode().Perm() != 0o600 {
+		t.Fatalf("ntfy-topic perm after ensureServerMarker = %04o, want 0600", tstTopic.Mode().Perm())
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || string(got) != "https://lab.omarchy-mac.org\n" {
+		t.Fatalf("server marker = %q (%v)", got, err)
+	}
+	mst, err := os.Stat(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mst.Mode().Perm() != 0o644 {
+		t.Fatalf("server marker perm = %04o, want 0644", mst.Mode().Perm())
+	}
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(topicPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureWorkDir(dir); err != nil {
+		t.Fatalf("ensureWorkDir: %v", err)
+	}
+	st, err = os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("workDir perm after ensureWorkDir = %04o, want 0755", st.Mode().Perm())
+	}
+	tstTopic, err = os.Lstat(topicPath)
+	if err != nil {
+		t.Fatalf("lstat ntfy-topic after ensureWorkDir: %v", err)
+	}
+	if tstTopic.Mode()&fullPermMask != 0o600 {
+		t.Fatalf("ntfy-topic perm after ensureWorkDir = %04o, want 0600", tstTopic.Mode()&fullPermMask)
+	}
+
+	// Matching 0666 server marker must also be repaired to exact 0644.
+	if err := os.Chmod(marker, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	ensureServerMarker(dir, "https://lab.omarchy-mac.org")
+	mst, err = os.Lstat(marker)
+	if err != nil {
+		t.Fatalf("lstat server marker after 0666 repair: %v", err)
+	}
+	if mst.Mode()&fullPermMask != 0o644 {
+		t.Fatalf("server marker perm after 0666 repair = %04o, want 0644", mst.Mode()&fullPermMask)
+	}
+
+	// notifyCmd must write ntfy-topic with 0600 permissions directly.
+	var notifyOut strings.Builder
+	notifyDir := filepath.Join(t.TempDir(), "notify-work")
+	cfg := &Config{WorkDir: notifyDir, Enrollment: api.AgentEnrollment{Kind: api.KindVolunteer}}
+	if err := notifyCmd(context.Background(), cfg, NewSim(notifyDir), []string{"--topic", "https://ntfy.sh/priv-topic"}, &notifyOut); err != nil {
+		t.Fatalf("notifyCmd: %v", err)
+	}
+	nst, err := os.Lstat(filepath.Join(notifyDir, ntfyTopicFile))
+	if err != nil {
+		t.Fatalf("lstat notifyCmd ntfy-topic: %v", err)
+	}
+	if nst.Mode()&fullPermMask != 0o600 {
+		t.Fatalf("notifyCmd ntfy-topic perm = %04o, want 0600", nst.Mode()&fullPermMask)
+	}
+
+	// Symlink targets must neither be chmodded nor have markers written through them.
+	target := filepath.Join(t.TempDir(), "real-target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link-maclab")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	ensureServerMarker(link, "https://lab.omarchy-mac.org")
+	tst, err := os.Lstat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tst.Mode().Perm() != 0o700 {
+		t.Fatalf("symlink target perm changed to %04o, want 0700", tst.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(target, serverFile)); !os.IsNotExist(err) {
+		t.Fatalf("ensureServerMarker wrote server marker through symlink (%v)", err)
+	}
+	if err := ensureWorkDir(link); err == nil {
+		t.Fatal("expected ensureWorkDir to reject symlink")
+	}
+
+	// ensureBinaryMode repairs 0700 and setuid 04755 binaries to exact 0755 and rejects symlinks.
+	bin := filepath.Join(t.TempDir(), "lab-agent")
+	if err := os.WriteFile(bin, []byte("elf"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBinaryMode(bin); err != nil {
+		t.Fatalf("ensureBinaryMode(0700): %v", err)
+	}
+	bst, err := os.Lstat(bin)
+	if err != nil {
+		t.Fatalf("lstat binary after ensureBinaryMode: %v", err)
+	}
+	if bst.Mode()&fullPermMask != 0o755 {
+		t.Fatalf("binary perm after ensureBinaryMode = %04o, want 0755", bst.Mode()&fullPermMask)
+	}
+	if err := os.Chmod(bin, os.ModeSetuid|0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBinaryMode(bin); err != nil {
+		t.Fatalf("ensureBinaryMode(setuid): %v", err)
+	}
+	bst, err = os.Lstat(bin)
+	if err != nil {
+		t.Fatalf("lstat binary after setuid repair: %v", err)
+	}
+	if bst.Mode()&fullPermMask != 0o755 {
+		t.Fatalf("binary perm after setuid repair = %04o, want 0755", bst.Mode()&fullPermMask)
+	}
+	binLink := filepath.Join(t.TempDir(), "lab-agent-link")
+	if err := os.Symlink(bin, binLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBinaryMode(binLink); err == nil {
+		t.Fatal("expected ensureBinaryMode to reject symlink")
+	}
+}

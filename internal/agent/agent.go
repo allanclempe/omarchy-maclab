@@ -287,13 +287,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		// polling labd so `lab test` completes before first check-in.
 		waitForTestPID(ctx, waitPIDFile, a.cfg.DeviceID, a.clock(), a.log.Printf)
 		// Backfill the non-secret server marker for existing Macs that upgraded
-		// from an older lab-agent before `lab lend` introduced it.
+		// from an older lab-agent before `lab lend` introduced it, and repair
+		// /var/lib/maclab permissions if an earlier `lab lend` created it 0700.
 		if a.cfg.Server != "" && !HasLeft(l.WorkDir) {
-			want := strings.TrimRight(a.cfg.Server, "/") + "\n"
-			marker := filepath.Join(l.WorkDir, serverFile)
-			if cur, err := os.ReadFile(marker); err != nil || string(cur) != want {
-				_ = writeAtomic(marker, []byte(want))
-			}
+			ensureServerMarker(l.WorkDir, a.cfg.Server)
 		}
 	}
 	for ctx.Err() == nil {

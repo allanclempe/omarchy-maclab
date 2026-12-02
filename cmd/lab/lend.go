@@ -599,14 +599,19 @@ func verifyDownloadedArm64AgentBytes(b []byte) error {
 // rootStageScript runs as root under sudo BEFORE executing a single byte of
 // lab-agent: it verifies ownership of the staged inputs and copies lab-agent,
 // its signature, and the lend secret payload into a root-owned 0700 directory
-// under /run using non-blocking no-follow bounded dd (failing closed if
-// unavailable), verifies BOTH the exact SHA-256 digest and the OpenSSH release
-// signature on the root-owned copy using ssh-keygen -Y verify against the
-// compiled-in release key, and only then runs the root-owned lab-agent reading
-// the secret payload directly from the root-owned 0600 file (keeping secrets
-// out of sudo's stdin I/O audit stream).
+// on an executable filesystem (preferring /run, falling back to /var/lib,
+// /usr/local/lib, or /usr/local/bin if /run is mounted noexec, validating every
+// ancestor component up to / before probing) using non-blocking no-follow
+// bounded dd (failing closed if unavailable), verifies BOTH the exact SHA-256
+// digest and the OpenSSH release signature on the root-owned copy using
+// ssh-keygen -Y verify against the compiled-in release key, restores umask 022
+// so lab-agent setup creates /var/lib/maclab, /usr/local/bin/lab-agent, and
+// systemd units with standard permissions while staged files keep their
+// explicit restrictive modes, and only then runs the root-owned lab-agent
+// reading the secret payload directly from the root-owned 0600 file (keeping
+// secrets out of sudo's stdin I/O audit stream).
 const rootStageScript = `set -eu
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
 agent_src=$1; sig_src=$2; payload_src=$3
@@ -617,9 +622,66 @@ if ! dd if=/dev/null of=/dev/null iflag=nofollow,nonblock status=none 2>/dev/nul
   exit 1
 fi
 want_uid=${SUDO_UID:-0}
-stage=$(mktemp -d /run/lab-agent-stage.XXXXXX)
-trap 'rm -rf "$stage"' EXIT INT TERM
-chmod 700 "$stage"
+self_uid=$(id -u)
+stage=
+child_pid=
+child_done=
+cleanup() {
+  if [ -n "$stage" ]; then
+    rm -rf "$stage"
+    stage=
+  fi
+}
+on_sig() {
+  sig=$1
+  pid=${child_pid:-${!:-}}
+  if [ -z "$child_done" ] && [ -n "$pid" ]; then
+    kill -"$sig" "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    child_done=1
+  fi
+  cleanup
+  trap - "$sig"
+  kill -"$sig" $$
+}
+trap 'cleanup' EXIT
+trap 'on_sig INT' INT
+trap 'on_sig TERM' TERM
+trust_stop="/"
+check_trusted_tree() {
+  cur=$1
+  case "$cur" in /*) ;; *) return 1 ;; esac
+  while :; do
+    [ -L "$cur" ] && return 1
+    [ -d "$cur" ] || return 1
+    cu=$(stat -c '%u' "$cur" 2>/dev/null || echo "")
+    [ "$cu" = "$self_uid" ] || return 1
+    cp=$(stat -c '%a' "$cur" 2>/dev/null || echo "")
+    case "$cp" in ''|*[!0-7]*) return 1 ;; esac
+    [ $(( 0$cp & 022 )) -eq 0 ] || return 1
+    if [ "$cur" = "$trust_stop" ] || [ "$cur" = "/" ]; then
+      return 0
+    fi
+    cur=$(dirname "$cur")
+  done
+}
+stage_roots="/run /var/lib /usr/local/lib /usr/local/bin"
+for base in $stage_roots; do
+  check_trusted_tree "$base" || continue
+  stage=$(mktemp -d "$base/.lab-agent-stage.XXXXXX" 2>/dev/null) || { stage=; continue; }
+  if chmod 00700 "$stage" 2>/dev/null &&
+     printf '#!/bin/sh\nexit 0\n' > "$stage/.exec-probe" 2>/dev/null &&
+     chmod 500 "$stage/.exec-probe" 2>/dev/null &&
+     "$stage/.exec-probe" 2>/dev/null; then
+    rm -f "$stage/.exec-probe"
+    break
+  fi
+  cleanup
+done
+if [ -z "$stage" ]; then
+  echo "refused: no executable root-owned staging directory found" >&2
+  exit 1
+fi
 check_owner() {
   p=$1
   u=$(stat -c '%u' "$p" 2>/dev/null) || { echo "refused: cannot stat staged input" >&2; exit 1; }
@@ -668,7 +730,15 @@ if ! ssh-keygen -Y verify -f "$stage/signers" -I "$signer" -n "$ns" -s "$stage/l
   echo "refused: lab-agent signature did not verify as root" >&2
   exit 1
 fi
-"$stage/lab-agent" "$@" < "$stage/payload.json"
+umask 022
+"$stage/lab-agent" "$@" < "$stage/payload.json" &
+child_pid=$!
+set +e
+wait "$child_pid"
+rc=$?
+set -e
+child_done=1
+exit "$rc"
 `
 
 func runSudoSetup(ctx context.Context, req sudoSetupRequest) error {

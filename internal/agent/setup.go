@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/labhttp"
@@ -412,7 +415,7 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 	if hard, _ := unattended(b); len(hard) > 0 {
 		return fmt.Errorf("this Mac cannot reboot unattended; fix this and run setup again:\n  - %s", strings.Join(hard, "\n  - "))
 	}
-	if err := os.MkdirAll(l.WorkDir, 0o755); err != nil {
+	if err := ensureWorkDir(l.WorkDir); err != nil {
 		return err
 	}
 	switch g := b.(type) {
@@ -445,7 +448,7 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 		say("test kernels are staged in %s (/boot is short on space)", stageDir())
 	}
 
-	if err := os.WriteFile(sysctlPath, []byte("# maclab: reboot 10s after a panic instead of hanging\nkernel.panic = 10\n"), 0o644); err != nil {
+	if err := writeAtomic(sysctlPath, []byte("# maclab: reboot 10s after a panic instead of hanging\nkernel.panic = 10\n")); err != nil {
 		return err
 	}
 	exec.Command("sysctl", "-q", "-p", sysctlPath).Run()
@@ -454,7 +457,7 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 	if _, err := os.Stat("/dev/watchdog0"); err == nil {
 		os.MkdirAll(filepath.Dir(watchdogCfg), 0o755)
 		conf := "# maclab: the hardware watchdog resets the Mac if systemd stops responding\n[Manager]\nRuntimeWatchdogSec=30s\nRebootWatchdogSec=2min\n"
-		if err := os.WriteFile(watchdogCfg, []byte(conf), 0o644); err != nil {
+		if err := writeAtomic(watchdogCfg, []byte(conf)); err != nil {
 			return err
 		}
 		exec.Command("systemctl", "daemon-reexec").Run()
@@ -529,22 +532,22 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 	if err := installBinary(verifiedSelf); err != nil {
 		return err
 	}
-	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+	if err := writeAtomic(unitPath, []byte(unit)); err != nil {
 		return err
 	}
-	if err := os.WriteFile(labBootDeadlineUnitPath, []byte(labBootDeadlineUnit()), 0o644); err != nil {
+	if err := writeAtomic(labBootDeadlineUnitPath, []byte(labBootDeadlineUnit())); err != nil {
 		return err
 	}
-	if err := os.WriteFile(labBootSessionUnitPath, []byte(labBootSessionUnit()), 0o644); err != nil {
+	if err := writeAtomic(labBootSessionUnitPath, []byte(labBootSessionUnit())); err != nil {
 		return err
 	}
-	if err := os.WriteFile(labBootLockUnitPath, []byte(labBootLockUnit()), 0o644); err != nil {
+	if err := writeAtomic(labBootLockUnitPath, []byte(labBootLockUnit())); err != nil {
 		return err
 	}
-	if err := os.WriteFile(guardUnitPath, []byte(guardUnit), 0o644); err != nil {
+	if err := writeAtomic(guardUnitPath, []byte(guardUnit)); err != nil {
 		return err
 	}
-	if err := os.WriteFile(guardTimerPath, []byte(guardTimer), 0o644); err != nil {
+	if err := writeAtomic(guardTimerPath, []byte(guardTimer)); err != nil {
 		return err
 	}
 	for _, args := range [][]string{{"daemon-reload"}, append([]string{"enable"}, labUnitNames...), {"restart", "lab-agent.service"}} {
@@ -843,16 +846,16 @@ func installBinary(verifiedBytes []byte) error {
 		return err
 	}
 	if self == binPath {
-		return nil
+		return ensureBinaryMode(binPath)
 	}
 	if have := installedVersion(); have != "" && !api.VersionAtLeast(Version, have) {
 		return fmt.Errorf("lab-agent %s is installed, and this one is %s, older: an older lab-agent is never installed over a newer one", have, Version)
 	}
-	tmp := binPath + ".new"
-	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	dst, err := os.CreateTemp(filepath.Dir(binPath), ".lab-agent.new-*")
 	if err != nil {
 		return err
 	}
+	tmp := dst.Name()
 	if len(verifiedBytes) > 0 {
 		if _, err := dst.Write(verifiedBytes); err != nil {
 			dst.Close()
@@ -874,11 +877,174 @@ func installBinary(verifiedBytes []byte) error {
 			return err
 		}
 	}
+	if err := dst.Chmod(0o755); err != nil {
+		dst.Close()
+		os.Remove(tmp)
+		return err
+	}
 	if err := dst.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, binPath)
+	if err := os.Rename(tmp, binPath); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+const fullPermMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+func ensureBinaryMode(path string) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s is owned by uid %d, want %d", path, sys.Uid, os.Geteuid())
+	}
+	if st.Mode()&fullPermMask != 0o755 {
+		return f.Chmod(0o755)
+	}
+	return nil
+}
+
+// tightenWorkDirSecrets ensures secret files inside dirFD are mode 0600 (with
+// no setuid/setgid/sticky bits) before the directory itself is widened to
+// 0755, using openat(dirFD, ..., O_NOFOLLOW|O_NONBLOCK) so ancestor/leaf
+// symlinks are never followed and FIFOs cannot block.
+func tightenWorkDirSecrets(dirFD int) error {
+	for _, name := range []string{ntfyTopicFile, auditFile, leftFile} {
+		fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return err
+		}
+		f := os.NewFile(uintptr(fd), name)
+		st, statErr := f.Stat()
+		if statErr == nil && st.Mode().IsRegular() && st.Mode()&fullPermMask != 0o600 {
+			statErr = f.Chmod(0o600)
+		}
+		_ = f.Close()
+		if statErr != nil {
+			return statErr
+		}
+	}
+	return nil
+}
+
+func openOwnedDir(dir string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s is not a real directory: %w", dir, err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%s is owned by uid %d, want %d", dir, sys.Uid, os.Geteuid())
+	}
+	return f, st, nil
+}
+
+// ensureWorkDir creates dir and ensures it is a real owned directory with mode
+// 0755 (after tightening secret children to 0600), so non-root `lab` and
+// `/install/lab` can read the non-secret server marker even if setup ran under
+// a restrictive umask.
+func ensureWorkDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, st, err := openOwnedDir(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := tightenWorkDirSecrets(int(f.Fd())); err != nil {
+		return err
+	}
+	if st.Mode()&fullPermMask != 0o755 {
+		return f.Chmod(0o755)
+	}
+	return nil
+}
+
+// writeAtomicAt writes data to name inside dirFD with exact mode 0644 via an
+// exclusive temporary file and renameat, keeping all operations anchored to
+// dirFD without re-resolving parent paths.
+func writeAtomicAt(dirFD int, name string, data []byte) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := "." + name + ".tmp-" + hex.EncodeToString(rnd[:])
+	fd, err := unix.Openat(dirFD, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmp)
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = unix.Renameat(dirFD, tmp, dirFD, name)
+	}
+	if err != nil {
+		_ = unix.Unlinkat(dirFD, tmp, 0)
+	}
+	return err
+}
+
+// ensureServerMarker keeps workDir traversable (0755 on a verified real owned
+// directory, after tightening secret children to 0600) and ensures the
+// non-secret server marker matches server with exact mode 0644, keeping every
+// child check and write anchored to the verified directory FD.
+func ensureServerMarker(workDir, server string) {
+	f, st, err := openOwnedDir(workDir)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	dirFD := int(f.Fd())
+	if err := tightenWorkDirSecrets(dirFD); err != nil {
+		return
+	}
+	if st.Mode()&fullPermMask != 0o755 {
+		if err := f.Chmod(0o755); err != nil {
+			return
+		}
+	}
+	want := strings.TrimRight(server, "/") + "\n"
+	needsWrite := true
+	if mfd, err := unix.Openat(dirFD, serverFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+		mf := os.NewFile(uintptr(mfd), serverFile)
+		if mst, serr := mf.Stat(); serr == nil && mst.Mode().IsRegular() && mst.Mode()&fullPermMask == 0o644 {
+			if cur, rerr := io.ReadAll(io.LimitReader(mf, 4096)); rerr == nil && string(cur) == want {
+				needsWrite = false
+			}
+		}
+		_ = mf.Close()
+	}
+	if needsWrite {
+		_ = writeAtomicAt(dirFD, serverFile, []byte(want))
+	}
 }
 
 // serialGetty puts a shell on the debug UART, so a Mac can be reached over
