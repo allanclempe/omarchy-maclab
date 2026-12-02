@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -50,7 +51,16 @@ func (l *lab) enrollMac(name string, extra map[string]any, sim *agent.Sim, run b
 	if run {
 		cfg := &agent.Config{Server: l.url, DeviceID: out["device_id"].(string), Name: name, Secret: out["secret"].(string),
 			WorkDir: l.t.TempDir(), Clock: agent.WallClock}
-		go agent.New(cfg, sim, log.New(io.Discard, "", 0)).Run(l.ctx)
+		actx, acancel := context.WithCancel(l.ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			agent.New(cfg, sim, log.New(io.Discard, "", 0)).Run(actx)
+		}()
+		l.t.Cleanup(func() {
+			acancel()
+			<-done
+		})
 	}
 	return out
 }

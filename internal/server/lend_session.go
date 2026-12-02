@@ -657,6 +657,8 @@ func (s *Server) hLendSessionWait(w http.ResponseWriter, r *http.Request) {
 			return ls.current(s.now()), nil
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
 		case <-s.clock().After(wait):
 		}
 		return ls.current(s.now()), nil

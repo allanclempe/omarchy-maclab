@@ -196,7 +196,6 @@ const (
 func newLinkLab(t *testing.T, dir string) *linkLab {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	peers := map[string]*testPeer{
 		"100.64.0.2": {Login: "Visitor@github", Node: "laptop"},
 		"100.64.0.4": {Login: "other@github", Node: "phone"},
@@ -210,14 +209,20 @@ func newLinkLab(t *testing.T, dir string) *linkLab {
 	s, err := newWith("ada", adminTok, ctx, Config{DataDir: dir, Person: personAt(whois), MachineIDKey: testMachineIDKey()},
 		log.New(io.Discard, "", 0))
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cancel()
+		waitServer(t, s)
+	})
 	return &linkLab{t: t, s: s, h: s.Handler(), cancel: cancel, proofs: map[string]*api.SignInProof{}}
 }
 
 // stop ends this labd, as a restart would.
 func (l *linkLab) stop() {
 	l.cancel()
+	waitServer(l.t, l.s)
 	if err := l.s.store.db.Close(); err != nil {
 		l.t.Fatal(err)
 	}

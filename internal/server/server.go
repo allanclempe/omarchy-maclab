@@ -32,6 +32,7 @@ import (
 
 	"github.com/omacom/omarchy-maclab/installer"
 	"github.com/omacom/omarchy-maclab/internal/agent"
+	"github.com/omacom/omarchy-maclab/internal/agent/tests/bench/sets"
 	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/oob"
 	"github.com/omacom/omarchy-maclab/internal/reports"
@@ -77,6 +78,11 @@ type Config struct {
 	// at beside the public internet.
 	noticeTLS   *tls.Config
 	noticeAllow func(netip.AddrPort) bool
+	// benchSet and macosDeadline are for tests alone: the Benchmark set
+	// Performance runs measure with (default sets.Current) and how long a
+	// started macOS run has to report (default defaultMacOSDeadline).
+	benchSet      func() (*sets.Set, error)
+	macosDeadline func(tier string) time.Duration
 	// Person names the person a request without a Maintainer's token or a
 	// browser session comes from, by their login, "" for nobody: such a
 	// person may look at their own Macs (see scope.go). labd itself sets
@@ -294,10 +300,82 @@ type Server struct {
 	// shippedTerms, which only a test sets, stands in for the terms shipped
 	// with this Lab release.
 	shippedTerms atomic.Pointer[web.Text]
+	// macosSet, which only a test sets, stands in for the Benchmark set a
+	// Mac's macOS result is taken of (default sets.Current).
+	macosSet atomic.Pointer[func() (*sets.Set, error)]
+	// recordKnownGoodTimeout, which only a test sets (in nanoseconds), overrides
+	// defaultRecordKnownGoodTimeout for this Server.
+	recordKnownGoodTimeout atomic.Int64
 
 	// execRecorded, which only a test sets, runs once a lab exec's line is
 	// in the Exec record and before its command is queued for the Mac.
 	execRecorded func()
+
+	// bg tracks Server's background goroutines so Wait can drain them once
+	// ctx is cancelled.
+	bgMu     sync.Mutex
+	bgClosed bool
+	bg       sync.WaitGroup
+}
+
+func (s *Server) recordKnownGoodWait() time.Duration {
+	if d := time.Duration(s.recordKnownGoodTimeout.Load()); d > 0 {
+		return d
+	}
+	return defaultRecordKnownGoodTimeout
+}
+
+func (s *Server) startBg(fn func()) bool {
+	s.bgMu.Lock()
+	if s.bgClosed {
+		s.bgMu.Unlock()
+		return false
+	}
+	s.bg.Add(1)
+	s.bgMu.Unlock()
+	go func() {
+		defer s.bg.Done()
+		fn()
+	}()
+	return true
+}
+
+// after runs fn after d on s's clock unless s.ctx is cancelled first.
+// The wait is registered on s's clock before after returns and tracked in s.bg.
+func (s *Server) after(d time.Duration, fn func()) {
+	c := s.clock().After(d)
+	var done <-chan struct{}
+	if s.ctx != nil {
+		done = s.ctx.Done()
+	}
+	s.startBg(func() {
+		select {
+		case <-done:
+		case <-c:
+			fn()
+		}
+	})
+}
+
+// Wait blocks until every background goroutine started by Server has returned.
+// Call after cancelling Server's context (and closing its HTTP server, if any).
+func (s *Server) Wait() {
+	s.bgMu.Lock()
+	s.bgClosed = true
+	s.bgMu.Unlock()
+	s.bg.Wait()
+	if s.callers != nil {
+		s.callers.mu.Lock()
+		s.callers.closeLocked()
+		s.callers.mu.Unlock()
+	}
+}
+
+func (s *Server) currentBenchSet() (*sets.Set, error) {
+	if s.cfg.benchSet != nil {
+		return s.cfg.benchSet()
+	}
+	return sets.Current()
 }
 
 type nameLockEntry struct {
@@ -708,7 +786,7 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		if !d.IsVolunteer() && !row.d.LastSeen.IsZero() && (row.d.State == api.StateReady || row.d.State == api.StateNew || row.d.State == api.StateBusy || row.d.State == api.StateRecovering) {
 			wasUp = append(wasUp, v)
 		}
-		go s.deviceLoop(v)
+		s.startBg(func() { s.deviceLoop(v) })
 	}
 	// Revoke any macOS runners left by retired Macs AFTER s.devs is populated
 	// so restoring persisted macOS run timers (including overdue ones) never
@@ -744,26 +822,26 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 	// A labd that starts refuses no address: what the one before counted
 	// went with it.
 	s.agents.LimiterQuiet()
-	go s.monitor()
-	go s.leaseKeeper()
-	go s.buildMonitor()
-	go s.lines.run(ctx)
-	go s.summaryLoop()
-	go s.joinCommandLoop()
+	s.startBg(s.monitor)
+	s.startBg(s.leaseKeeper)
+	s.startBg(s.buildMonitor)
+	s.startBg(func() { s.lines.run(ctx) })
+	s.startBg(s.summaryLoop)
+	s.startBg(s.joinCommandLoop)
 	if cfg.Watch != nil {
 		s.startWatch()
 		if !cfg.Watch.ByHand {
-			go s.watchLoop()
+			s.startBg(s.watchLoop)
 		}
 	}
-	go s.gcLoop()
-	go s.omtScheduler()
-	go s.perfScheduler()
-	go s.rolloutScheduler()
-	go s.callerLogLoop()
-	go s.sightLoop()
-	go s.recoverAfterStart(wasUp)
-	go s.execRecordLoop()
+	s.startBg(s.gcLoop)
+	s.startBg(s.omtScheduler)
+	s.startBg(s.perfScheduler)
+	s.startBg(s.rolloutScheduler)
+	s.startBg(s.callerLogLoop)
+	s.startBg(s.sightLoop)
+	s.startBg(func() { s.recoverAfterStart(wasUp) })
+	s.startBg(s.execRecordLoop)
 	return s, nil
 }
 
@@ -1478,7 +1556,7 @@ func (s *Server) hEnroll(w http.ResponseWriter, r *http.Request) {
 	s.devs[d.Name] = v
 	s.mu.Unlock()
 	s.lendSessions.dropByTokenHash(tokHash)
-	go s.deviceLoop(v)
+	s.startBg(func() { s.deviceLoop(v) })
 	s.log.Printf("enrolled %s (%s, %s); terms %s accepted", d.Name, d.Kind, req.Facts.DTModel, short(req.TermsSHA256))
 	s.joined(v)
 	if grant != nil && replacedHandle != "" {
@@ -2012,10 +2090,10 @@ func (s *Server) hardResetBy(ctx context.Context, v *dev, p Person) (said string
 	}
 	v.mu.Unlock()
 	if err == nil || sent.maybe {
-		go func() {
+		s.startBg(func() {
 			steps, ok := v.climb(s.ctx, why, s.cfg.BootTimeout, false, &sent)
 			s.log.Printf("%s: %s: ok=%v steps=%v", name, why, ok, steps)
-		}()
+		})
 	}
 	if err != nil {
 		if ferr := s.fence(v, p, fenceReset); ferr != nil {
