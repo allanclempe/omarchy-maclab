@@ -47,8 +47,26 @@ fi
 [[ $(uname -s) == Darwin ]] || { echo "install.sh: for macOS" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || { echo "install.sh: run with sudo" >&2; exit 1; }
 install -d -m 0755 /usr/local/lab/bin
-install -m 0755 "$here/bin/lab-macos-runner" /usr/local/lab/bin/lab-macos-runner
+# bootout returns before launchd has let go of the service, and bootstrapping
+# a label launchd still holds fails with "Bootstrap failed: 5: Input/output
+# error": wait until it is gone.
 launchctl bootout system "$plist" 2>/dev/null || true
-install -m 0644 -o root -g wheel "$here/$label.plist" "$plist"
+for _ in {1..50}; do
+  launchctl print "system/$label" >/dev/null 2>&1 || break
+  sleep 0.1
+done
+# A browser download marks the tarball, and so every file in it, with
+# com.apple.quarantine, and install(1) carries it over. launchd refuses a
+# quarantined LaunchDaemon ("Bootstrap failed: 5: Input/output error") and
+# Gatekeeper kills the unnotarized runner when launchd starts it. Both files
+# passed the release key's check above, which is the trust this install rests
+# on, so each is put in place without it: staged beside its path, cleared, renamed.
+put() { # mode source destination
+  install -m "$1" -o root -g wheel "$2" "$3.new"
+  xattr -d com.apple.quarantine "$3.new" 2>/dev/null || true
+  mv -f "$3.new" "$3"
+}
+put 0755 "$here/bin/lab-macos-runner" /usr/local/lab/bin/lab-macos-runner
+put 0644 "$here/$label.plist" "$plist"
 launchctl bootstrap system "$plist"
 echo "lab-macos-runner installed. Now run the line the lab gave (lab macos enroll <mac>, or Set up macOS on My Macs), then: sudo lab-macos-runner setup"
