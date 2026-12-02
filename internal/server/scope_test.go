@@ -65,10 +65,11 @@ func TestScope(t *testing.T) {
 // person without a Maintainer's token in. A new route a person may reach
 // changes this list on purpose.
 func TestRoutesDeclareReach(t *testing.T) {
-	s, err := newWith("ada", "lab_adm_secret", context.Background(), Config{DataDir: t.TempDir()}, log.New(io.Discard, "", 0))
+	s, err := newWith("ada", "lab_adm_secret", t.Context(), Config{DataDir: t.TempDir()}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { waitServer(t, s) })
 	var people []string
 	for _, rt := range s.routes() {
 		if rt.reach == unset {
@@ -131,6 +132,10 @@ func TestPersonSeesOnlyTheirOwnMacs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cancel()
+		waitServer(t, s)
+	})
 	h := s.Handler()
 	const (
 		visitor = "100.64.0.2:40000"

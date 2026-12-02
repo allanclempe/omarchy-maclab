@@ -54,7 +54,7 @@ func fakeArm64AgentELF(withCap bool) []byte { return fakeAgentELF(0xb7, withCap)
 
 // lendLab is rolesLab with a lab-agent to hand out and a machine-id key, so
 // `lab lend` works end-to-end, and its log.
-func lendLab(t *testing.T) (*signInLab, *lockedBuffer) {
+func lendLab(t *testing.T, mods ...func(*Config)) (*signInLab, *lockedBuffer) {
 	t.Helper()
 	logs := &lockedBuffer{b: &bytes.Buffer{}}
 	l := rolesLab(t, func(c *Config) {
@@ -64,6 +64,9 @@ func lendLab(t *testing.T) (*signInLab, *lockedBuffer) {
 		}
 		c.AgentBinary = bin
 		c.MachineIDKey = testMachineIDKey()
+		for _, mod := range mods {
+			mod(c)
+		}
 	})
 	l.s.log.SetOutput(logs)
 	return l, logs

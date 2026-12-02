@@ -42,7 +42,6 @@ func personAt(who func(ctx context.Context, ip string) (*testPeer, error)) func(
 
 func TestRoles(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	peers := map[string]*testPeer{
 		"100.64.0.1":         {Login: "Admin@github", Node: "laptop"},
 		"100.64.0.2":         {Login: "visitor@github", Node: "phone"},
@@ -58,8 +57,13 @@ func TestRoles(t *testing.T) {
 	s, err := newWith("ada", "lab_adm_secret", ctx, Config{DataDir: t.TempDir(),
 		Person: personAt(whois), MachineIDKey: testMachineIDKey()}, log.New(io.Discard, "", 0))
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cancel()
+		waitServer(t, s)
+	})
 	h := s.Handler()
 	try := func(method, path, remote, token string) int {
 		r := httptest.NewRequest(method, labdAt+path, strings.NewReader("{}"))

@@ -733,12 +733,16 @@ func TestALabUnderDevelopmentSignsInOverLoopback(t *testing.T) {
 	fake := httptest.NewServer(gh)
 	defer fake.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	s, err := newWith("ada", "lab_adm_secret", ctx, Config{DataDir: t.TempDir(),
 		GitHub: &GitHubApp{ClientID: "id", ClientSecret: "secret", WebURL: fake.URL, APIURL: fake.URL}, Admins: []int64{5}}, log.New(io.Discard, "", 0))
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cancel()
+		waitServer(t, s)
+	})
 	labd := httptest.NewServer(s.Handler())
 	defer labd.Close()
 	jar := &memJar{}

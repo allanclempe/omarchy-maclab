@@ -21,7 +21,7 @@ import (
 // may see and do, and above the cards what is on the way to the lab.
 
 // myMacsLab is a lab that makes Join commands, takes reports and publishes.
-func myMacsLab(t *testing.T) *signInLab {
+func myMacsLab(t *testing.T, mods ...func(*Config)) *signInLab {
 	t.Helper()
 	return rolesLab(t, func(c *Config) {
 		bin := filepath.Join(t.TempDir(), "lab-agent")
@@ -31,6 +31,9 @@ func myMacsLab(t *testing.T) *signInLab {
 		c.AgentBinary = bin
 		c.MachineIDKey = testMachineIDKey()
 		c.OMT, c.OMTPublish = true, true
+		for _, mod := range mods {
+			mod(c)
+		}
 	})
 }
 

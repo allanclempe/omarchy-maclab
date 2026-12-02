@@ -751,6 +751,7 @@ func TestTheJoinCommandChecksTheAgentsSignatureAgainstTheKeyInItsScript(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { waitServer(t, s) })
 	const token = "enr_0123456789abcdef0123456789abcdef"
 	line := s.joinCommand(httptest.NewRequest("POST", "https://lab.omarchy-mac.org/api/enroll-tokens", nil), token)
 	script := string(s.joinScript(httptest.NewRequest("GET", "https://lab.omarchy-mac.org/join", nil)))
@@ -1293,10 +1294,16 @@ func TestAgentUpdateWaitsForAStartNumberHeardSinceLabdStarted(t *testing.T) {
 	}
 
 	// labd started again: the Mac's lab-agent has not checked in with it.
-	fresh, err := New(sl.ctx, sl.s.cfg, quietLog())
+	fctx, fcancel := context.WithCancel(sl.ctx)
+	fresh, err := New(fctx, sl.s.cfg, quietLog())
 	if err != nil {
+		fcancel()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		fcancel()
+		waitServer(t, fresh)
+	})
 	fv := fresh.dev(sl.name)
 	fv.mu.Lock()
 	fv.d.LastSeen = fresh.now() // as alive as it gets

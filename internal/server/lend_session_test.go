@@ -462,8 +462,7 @@ func TestLabLendMigration19To20Upgrade(t *testing.T) {
 
 func TestLabLendOldAgentVersionUnprovedTTLAndValidPollUnderRefusals(t *testing.T) {
 	// 1. Old agent version (< 0.13.0) fails cleanly at /api/lend/start.
-	oldLab, _ := lendLab(t)
-	oldLab.s.cfg.LabAgent = "0.12.0"
+	oldLab, _ := lendLab(t, func(c *Config) { c.LabAgent = "0.12.0" })
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	body, _ := json.Marshal(api.LendStartRequest{Compatible: []string{"apple," + lendModelID}, MachinePublicKey: sshsig.PublicKey(pub)})
 	if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "0.13.0") {
@@ -471,7 +470,6 @@ func TestLabLendOldAgentVersionUnprovedTTLAndValidPollUnderRefusals(t *testing.T
 	}
 
 	// 1b. Stale arm64 ELF, wrong-arch x86_64 ELF, and non-ELF text all fail closed.
-	oldLab.s.cfg.LabAgent = "0.13.0"
 	for name, content := range map[string][]byte{
 		"arm64-no-cap":   fakeArm64AgentELF(false),
 		"amd64-with-cap": fakeAgentELF(0x3e, true),
@@ -481,8 +479,8 @@ func TestLabLendOldAgentVersionUnprovedTTLAndValidPollUnderRefusals(t *testing.T
 		if err := os.WriteFile(f, content, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		oldLab.s.cfg.AgentBinary = f
-		if w := oldLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable {
+		badLab, _ := lendLab(t, func(c *Config) { c.LabAgent, c.AgentBinary = "0.13.0", f })
+		if w := badLab.asMac("POST", "/api/lend/start", "", string(body)); w.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s binary start: %d %s, want 503", name, w.Code, w.Body)
 		}
 	}
@@ -727,6 +725,7 @@ func TestLabLendStartupReconcileAuditRenameAndMacOSTimerNoDeadlock(t *testing.T)
 	if err != nil {
 		t.Fatalf("restart New(): %v", err)
 	}
+	t.Cleanup(func() { waitServer(t, s2) })
 	v2 := s2.dev("edith-overdue")
 	if v2 == nil {
 		t.Fatalf("enrolled Mac edith-overdue missing after restart")
