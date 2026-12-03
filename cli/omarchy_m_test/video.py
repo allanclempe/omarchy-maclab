@@ -55,11 +55,13 @@ Omarchy's OSD and its menus' dismiss surfaces are transparent and full-screen
 too, and a false skip only loses a test.
 
 The second look must not hide a true failure, so it is narrower. Only wrong
-colours get one, not software decode or mpv's own failures, and only a lock or
-Omarchy's screensaver (by its namespace) turns them into a skip, with the failure
-kept in the evidence. So another screensaver starting during the card is a
-visible FAIL, which is better than a real one hidden, and one that comes and goes
-within one card can still reach a result.
+colours get one, not software decode or mpv's own failures, and only a lock,
+Omarchy's full-screen screensaver (by its namespace), or Omarchy's notification
+overlay (`omarchy-notifications`) captured during the screenshot when at least
+half the bars decoded cleanly and every wrong bar's sampled region intersects
+the notification surface turns them into a skip, with the failure kept in the
+evidence. So another screensaver starting during the card, or a uniformly green
+or garbled frame where most bars are wrong, stays a visible FAIL.
 
 The test cards, screenshots and logs go in a private temporary directory
 that is removed when the section ends; none of it leaves the machine.
@@ -111,12 +113,17 @@ NOT_INSTALLED = 127
 
 LOCKED = "the screen is locked: a screenshot would show the lock screen, not the test card"
 COVERED = "a full-screen overlay (a screensaver, say) covers the screen: a screenshot would show it, not the test card"
+NOTIFICATIONS_COVERED = "notifications covered the failed bars (omarchy-notifications): dismiss notifications and retry"
 HIDDEN_UNKNOWN = "Hyprland doesn't say whether the screen is locked or covered, and either in the screenshot would look like a failure"
 OVERLAY_LEVEL = "3"
 SCREENSAVER_NAMESPACE = external_display.SCREENSAVER_NAMESPACE
+NOTIFICATIONS_NAMESPACE = "omarchy-notifications"
 # The part of the screen, each way, that makes an overlay surface full-screen: room for a reserved edge.
 COVERS = 0.9
 _BUILT_IN = re.compile(r"(eDP|LVDS|DSI)-")  # as testcard/video-card.sh finds it
+_CAPTURED_OVERLAY = re.compile(
+    r"^overlay:\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+/\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)$"
+)
 
 _HWDEC_USED = re.compile(r"Using hardware decoding \(([\w-]+)\)")
 _SOFTWARE = re.compile(r"Using software decoding|Falling back to software decoding")
@@ -239,6 +246,56 @@ def _since_taken(host: Host) -> str | None:
     return COVERED if any(surface.get("namespace") == SCREENSAVER_NAMESPACE for surface, _, _ in _overlays(monitors, layers) if isinstance(surface, dict)) else None
 
 
+def _captured_overlays(stdout: str) -> list[tuple[str, float, float, float, float, float, float]]:
+    """Sanitized overlay surfaces reported by video-card.sh right before grim ran."""
+    found = []
+    for line in stdout.splitlines():
+        match = _CAPTURED_OVERLAY.match(line.strip())
+        if not match:
+            continue
+        namespace = match.group(1)
+        x, y, w, h, mw, mh = (float(v) for v in match.groups()[1:])
+        if w > 0 and h > 0 and mw > 0 and mh > 0:
+            found.append((namespace, x, y, w, h, mw, mh))
+    return found
+
+
+def _bar_covered_by(bar_index: int, overlays: list[tuple[float, float, float, float, float, float]]) -> bool:
+    """Whether overlays cover at least half of a bar's sampled grid (enough to flip its median)."""
+    if not overlays:
+        return False
+    mw, mh = overlays[0][4], overlays[0][5]
+    bx0, bx1 = (mw * (bar_index + f) / len(BARS) for f in SAMPLE_X)
+    by0, by1 = (mh * f for f in SAMPLE_Y)
+    xs = [bx0 + (bx1 - bx0) * i / SAMPLES_PER_SIDE for i in range(SAMPLES_PER_SIDE)]
+    ys = [by0 + (by1 - by0) * i / SAMPLES_PER_SIDE for i in range(SAMPLES_PER_SIDE)]
+    covered = sum(
+        1 for y in ys for x in xs
+        if any(ox <= x < ox + ow and oy <= y < oy + oh for ox, oy, ow, oh, _, _ in overlays)
+    )
+    return covered * 2 >= len(xs) * len(ys)
+
+
+def _covered_during_shot(overlays: list[tuple[str, float, float, float, float, float, float]], wrong: list[str]) -> str | None:
+    """Whether a known Omarchy overlay captured right before grim explains every wrong bar."""
+    if any(ns == SCREENSAVER_NAMESPACE and w >= COVERS * mw and h >= COVERS * mh
+           for ns, _, _, w, h, mw, mh in overlays):
+        return COVERED
+    # Stacked notifications only excuse a partial mismatch where at least half the bars
+    # decoded cleanly (ruling out a uniform green/garbled frame, where at most 1 of 6 bars
+    # can match by coincidence) and the notification surface covers at least half of each
+    # failed bar's sampled grid (enough pixels to flip that bar's median colour).
+    if not wrong or len(wrong) > len(BARS) // 2:
+        return None
+    notifications = [rect for ns, *rect in overlays if ns == NOTIFICATIONS_NAMESPACE]
+    if not notifications:
+        return None
+    bar_indices = {name: i for i, (name, _) in enumerate(BARS)}
+    if all(_bar_covered_by(bar_indices[name], notifications) for name in wrong):
+        return NOTIFICATIONS_COVERED
+    return None
+
+
 def hwdec_request(host: Host) -> Request:
     """mpv's configured hwdec (the user's mpv.conf over /etc/mpv/mpv.conf), or --hwdec=auto-safe when it leaves it off."""
     configured = None
@@ -320,9 +377,9 @@ def _play(ctx: Context, directory: str, codec: str, label: str, check_id: str, r
         lines.append("on screen: every bar in its colour")
     if not hardware:
         lines.append("hardware decode: not used, mpv decoded the test card in software")
-    # mpv's log shows software decode whatever is on screen, so a lock can't excuse it.
+    # mpv's log shows software decode whatever is on screen, so a lock or overlay can't excuse it.
     if wrong and hardware:
-        taken = _since_taken(ctx.host)
+        taken = _covered_during_shot(_captured_overlays(played.stdout), wrong) or _since_taken(ctx.host)
         if taken:
             return _skip(check_id, taken, lines)
     return _result(check_id, "fail" if wrong or not hardware else "pass", lines)

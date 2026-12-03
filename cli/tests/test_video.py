@@ -129,8 +129,17 @@ def encode(image: png.Image, alpha: bool = False) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
 
 
+def _dark_right_bars() -> bytes:
+    """CORRECT with the right two bars (magenta, cyan) darkened, like stacked omarchy-notifications."""
+    base = _crop(61, 201, 419, 402)
+    cut = base.width * 2 // 3
+    rows = tuple(row[:3 * cut] + b"\x20\x20\x20" * (base.width - cut) for row in base.rows)
+    return encode(png.Image(base.width, base.height, rows))
+
+
 CORRECT = encode(_crop(61, 201, 419, 402))                    # TEST 4: copy-back, vo=gpu (OpenGL)
 GREEN = encode(_crop(541, 201, 899, 402), alpha=True)         # TEST 6: zero-copy, gpu-next (Vulkan)
+RIGHT_COVERED = _dark_right_bars()
 
 
 def mpv_log(hwdec: str | None, vo: str, context: str, codec: str = "h264", end: str = "screenshot taken") -> str:
@@ -163,7 +172,7 @@ def mpv_log(hwdec: str | None, vo: str, context: str, codec: str = "h264", end: 
 def desktop(
     shot: bytes | None = CORRECT, log: str | None = None, system_conf: str | None = SHIPPED_CONF, user_conf: str | None = None,
     hwdec_args: tuple[str, ...] = (), returncode: int = 0, stderr: str = "", env: dict | None = None, screen: tuple[str, ...] = (),
-    overlays: tuple[str, ...] = (NO_OVERLAY,),
+    overlays: tuple[str, ...] = (NO_OVERLAY,), card_overlays: tuple[str, ...] = (),
 ) -> dict:
     """The recorded M2 at its Hyprland desktop, with the answers the video section gets (`screen`, `overlays`: hyprctl's monitors and layers, in turn)."""
     rec = live_recording({"WAYLAND_DISPLAY": "wayland-1", **(env or {})})
@@ -171,10 +180,11 @@ def desktop(
         rec["commands"] = [entry for entry in rec["commands"] if entry["argv"] != MONITORS] + [command(MONITORS, answer) for answer in screen]
         rec["commands"] += [command(LAYERS, answer) for answer in overlays]
     log = mpv_log("vaapi-copy", "gpu", "wayland") if log is None else log
+    card_stdout = ("output: eDP-1\n" + "".join(f"overlay: {line}\n" for line in card_overlays)) if returncode not in (4, 5) else ""
     rec["commands"] += [
         command(MAKE_TEMP, TEMP + "\n"),
         command(REMOVE_TEMP),
-        *(command(bundled_argv("video-card", [TEMP, codec, *hwdec_args]), "output: eDP-1\n" if returncode not in (4, 5) else "",
+        *(command(bundled_argv("video-card", [TEMP, codec, *hwdec_args]), card_stdout,
                   returncode, stderr) for codec in CODECS),
     ]
     rec["files"][SYSTEM_CONF] = None if system_conf is None else {"text": system_conf}
@@ -478,6 +488,51 @@ class FullScreenOverlayTest(unittest.TestCase):
 
         for check_id in CHECKS:
             self.assertEqual(checks[check_id]["status"], "fail")
+
+    def test_wrong_bars_covered_by_stacked_notifications_during_screenshot_are_skipped(self):
+        # M1 Pro real failure: 4 stacked notifications kept omarchy-notifications (579x982 on 1512x982)
+        # mapped over magenta & cyan while red/green/yellow/blue decoded cleanly.
+        checks = run(at_desktop(desktop(
+            RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"), screen=(UNLOCKED,),
+            card_overlays=("omarchy-notifications 933 0 579 982 / 1512 982",),
+        )))
+
+        for check_id in CHECKS:
+            self.assertEqual(checks[check_id]["status"], "skip")
+            self.assertIn("notifications covered the failed bars", checks[check_id]["evidence"][-1])
+            self.assertIn("magenta, cyan", " ".join(checks[check_id]["evidence"]))
+
+    def test_notifications_do_not_excuse_uncovered_wrong_bars_or_software_decode(self):
+        solid_green = encode(png.Image(60, 40, (b"\x00\xff\x00" * 60,) * 40))
+        for name, shot, log, card_overlays in (
+            ("all bars green with notifications", GREEN, mpv_log("vaapi", "gpu-next", "waylandvk"),
+             ("omarchy-notifications 933 0 579 982 / 1512 982",)),
+            ("solid green frame on narrow screen where 5 wrong bars overlap wide notifications", solid_green,
+             mpv_log("vaapi", "gpu-next", "waylandvk"),
+             ("omarchy-notifications 0 0 650 982 / 650 982",)),
+            ("right bars wrong outside narrow overlay", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),
+             ("omarchy-notifications 1260 0 252 982 / 1512 982",)),
+            ("1-pixel-tall notification strip cannot flip bar median", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),
+             ("omarchy-notifications 933 148 579 1 / 1512 982",)),
+            ("right bars covered under software decode", RIGHT_COVERED, mpv_log(None, "gpu", "wayland"),
+             ("omarchy-notifications 933 0 579 982 / 1512 982",)),
+            ("tiny 1x1 screensaver surface", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),
+             ("org.omarchy.screensaver 0 0 1 1 / 1512 982",)),
+            ("unknown overlay namespace", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),
+             ("other-overlay 933 0 579 982 / 1512 982",)),
+        ):
+            with self.subTest(name):
+                checks = run(at_desktop(desktop(shot, log, screen=(UNLOCKED,), card_overlays=card_overlays)))
+                for check_id in CHECKS:
+                    self.assertEqual(checks[check_id]["status"], "fail")
+
+    def test_screensaver_captured_during_screenshot_skips_even_if_gone_after(self):
+        checks = run(at_desktop(desktop(
+            GREEN, mpv_log("vaapi", "gpu-next", "waylandvk"), screen=(UNLOCKED,), overlays=(NO_OVERLAY,),
+            card_overlays=("org.omarchy.screensaver 0 0 1512 982 / 1512 982",),
+        )))
+
+        self.assert_covered(checks)
 
     def test_what_doesnt_cover_the_built_in_screen_doesnt_count(self):
         full = {"namespace": "other", "x": 0, "y": 0, "w": 1512, "h": 982}
