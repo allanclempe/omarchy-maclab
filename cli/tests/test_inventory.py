@@ -150,8 +150,13 @@ class GoldenInventoryTest(unittest.TestCase):
 
     def test_soc_specific_cpu_frequency_clusters_are_unbound_by_design(self):
         # The MacBook Neo's device tree names only apple,t8140-cluster-cpufreq; the M3 names t8112's.
+        # Linux 7.3+ also exposes /opp-table-dram (operating-points-v2-apple-dram) as a phandle-only OPP table.
         from omarchy_m_test.inventory import Node
-        for compatibles in (("apple,t8140-cluster-cpufreq",), ("apple,t8122-cluster-cpufreq", "apple,t8112-cluster-cpufreq")):
+        for compatibles in (
+            ("apple,t8140-cluster-cpufreq",),
+            ("apple,t8122-cluster-cpufreq", "apple,t8112-cluster-cpufreq"),
+            ("operating-points-v2-apple-dram",),
+        ):
             node = Node(compatibles, "okay", "unbound")
             self.assertTrue(node.unbound_by_design)
             self.assertFalse(node.unclaimed)

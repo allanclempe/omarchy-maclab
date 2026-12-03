@@ -33,7 +33,8 @@ register-block containers (simple-bus, simple-mfd, syscon: their children are
 the hardware, e.g. the power manager's power domains) usually have no driver
 of their own and are never unclaimed. Nor are the nodes no driver ever binds
 by design: the CPU frequency clusters (apple-soc-cpufreq drives them through
-the CPUs' performance domains; the CPU section checks it works), the
+the CPUs' performance domains; the CPU section checks it works), the DRAM OPP
+table (operating-points-v2-apple-dram, consumed via phandle), the
 architected timer (the kernel core sets it up) and U-Boot's SMBIOS node
 (the boot loader's, nothing for Linux). Nor is a node whose driver the
 running kernel builds as a module that loads only on request: the SEP
@@ -70,8 +71,14 @@ DEFERRED = ["sudo", "-n", "cat", "/sys/kernel/debug/devices_deferred"]
 SKIPPED_SUBTREES = ("/cpus", "/chosen", "/reserved-memory")
 # Containers: their children are the hardware; simple-pm-bus binds them only when this is their first compatible.
 CONTAINERS = frozenset({"simple-bus", "simple-mfd", "simple-pm-bus", "syscon"})
-# Nodes whose device no driver binds by design (seen unbound on the M1 Pro, 2026-09-27).
-UNBOUND_BY_DESIGN = frozenset({"apple,cluster-cpufreq", "arm,armv8-timer", "u-boot,sysinfo-smbios"})
+# Nodes whose device no driver binds by design (seen unbound on the M1 Pro, 2026-09-27;
+# expanded for Linux 7.3 Apple DRAM OPP table /opp-table-dram, consumed via phandle).
+UNBOUND_BY_DESIGN = frozenset({
+    "apple,cluster-cpufreq",
+    "arm,armv8-timer",
+    "operating-points-v2-apple-dram",
+    "u-boot,sysinfo-smbios",
+})
 # Apple's CPU frequency clusters by SoC: newer device trees name only the SoC's own cluster compatible (the
 # MacBook Neo's t8140) or an older SoC's, without apple,cluster-cpufreq.
 UNBOUND_BY_DESIGN_PATTERN = re.compile(r"apple,t[0-9]{4}-cluster-cpufreq")
