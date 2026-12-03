@@ -512,6 +512,8 @@ class FullScreenOverlayTest(unittest.TestCase):
              ("omarchy-notifications 0 0 650 982 / 650 982",)),
             ("right bars wrong outside narrow overlay", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),
              ("omarchy-notifications 1260 0 252 982 / 1512 982",)),
+            ("1-pixel-tall notification strip cannot flip bar median", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),
+             ("omarchy-notifications 933 148 579 1 / 1512 982",)),
             ("right bars covered under software decode", RIGHT_COVERED, mpv_log(None, "gpu", "wayland"),
              ("omarchy-notifications 933 0 579 982 / 1512 982",)),
             ("tiny 1x1 screensaver surface", RIGHT_COVERED, mpv_log("vaapi-copy", "gpu", "wayland"),

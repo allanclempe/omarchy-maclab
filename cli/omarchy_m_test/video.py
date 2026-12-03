@@ -260,11 +260,20 @@ def _captured_overlays(stdout: str) -> list[tuple[str, float, float, float, floa
     return found
 
 
-def _bar_overlaps(bar_index: int, ox: float, oy: float, ow: float, oh: float, mw: float, mh: float) -> bool:
-    """Whether an overlay rectangle intersects a bar's sampled region in logical monitor coordinates."""
+def _bar_covered_by(bar_index: int, overlays: list[tuple[float, float, float, float, float, float]]) -> bool:
+    """Whether overlays cover at least half of a bar's sampled grid (enough to flip its median)."""
+    if not overlays:
+        return False
+    mw, mh = overlays[0][4], overlays[0][5]
     bx0, bx1 = (mw * (bar_index + f) / len(BARS) for f in SAMPLE_X)
     by0, by1 = (mh * f for f in SAMPLE_Y)
-    return ox < bx1 and ox + ow > bx0 and oy < by1 and oy + oh > by0
+    xs = [bx0 + (bx1 - bx0) * i / SAMPLES_PER_SIDE for i in range(SAMPLES_PER_SIDE)]
+    ys = [by0 + (by1 - by0) * i / SAMPLES_PER_SIDE for i in range(SAMPLES_PER_SIDE)]
+    covered = sum(
+        1 for y in ys for x in xs
+        if any(ox <= x < ox + ow and oy <= y < oy + oh for ox, oy, ow, oh, _, _ in overlays)
+    )
+    return covered * 2 >= len(xs) * len(ys)
 
 
 def _covered_during_shot(overlays: list[tuple[str, float, float, float, float, float, float]], wrong: list[str]) -> str | None:
@@ -274,14 +283,15 @@ def _covered_during_shot(overlays: list[tuple[str, float, float, float, float, f
         return COVERED
     # Stacked notifications only excuse a partial mismatch where at least half the bars
     # decoded cleanly (ruling out a uniform green/garbled frame, where at most 1 of 6 bars
-    # can match by coincidence) and every failed bar's sampled region intersects the surface.
+    # can match by coincidence) and the notification surface covers at least half of each
+    # failed bar's sampled grid (enough pixels to flip that bar's median colour).
     if not wrong or len(wrong) > len(BARS) // 2:
         return None
     notifications = [rect for ns, *rect in overlays if ns == NOTIFICATIONS_NAMESPACE]
     if not notifications:
         return None
     bar_indices = {name: i for i, (name, _) in enumerate(BARS)}
-    if all(any(_bar_overlaps(bar_indices[name], *rect) for rect in notifications) for name in wrong):
+    if all(_bar_covered_by(bar_indices[name], notifications) for name in wrong):
         return NOTIFICATIONS_COVERED
     return None
 
