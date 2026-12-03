@@ -132,11 +132,45 @@ func (s *Server) changeWindow(v *dev, by Person, add bool, r window.Rule) error 
 	return s.changeWindowWith(v, by, add, false, r)
 }
 
+// canChangeWindowLocked is whether by may change v's Availability window
+// (weekly schedule or site Pause). Caller holds v.mu. If asAdmin is true (the
+// Admin override form on /macs/{name}), only a non-Blocked Admin may act and
+// the change is attributed as an Admin override even on the Admin's own lent
+// Mac. If wantDeviceID is non-empty, it must match v.d.ID so a stale form
+// cannot mutate a reused Mac name.
+func (s *Server) canChangeWindowLocked(v *dev, by Person, asAdmin bool, wantDeviceID string) (override bool, err error) {
+	if v.forgotten || v.d.State == api.StateLeft || !v.d.IsVolunteer() || by.Blocked || by.AccountID == 0 {
+		return false, refuse(http.StatusNotFound, "No Mac of yours has that name.")
+	}
+	if wantDeviceID != "" && v.d.ID != wantDeviceID {
+		return false, refuse(http.StatusConflict, "This Mac's enrollment changed; reload the page and try again.")
+	}
+	if asAdmin {
+		if !by.Admin {
+			return false, refuse(http.StatusNotFound, "No Mac of yours has that name.")
+		}
+		return true, nil
+	}
+	if v.d.VolunteerID == by.AccountID {
+		return false, nil
+	}
+	if by.Admin {
+		return true, nil
+	}
+	return false, refuse(http.StatusNotFound, "No Mac of yours has that name.")
+}
+
 func (s *Server) changeWindowWith(v *dev, by Person, add, replaceAlways bool, r window.Rule) error {
-	if err := s.lends(v, by); err != nil {
+	return s.changeWindowOpts(v, by, add, replaceAlways, false, false, "", r)
+}
+
+func (s *Server) changeWindowOpts(v *dev, by Person, add, replaceAlways, replaceAll, asAdmin bool, wantDeviceID string, r window.Rule) error {
+	v.mu.Lock()
+	override, err := s.canChangeWindowLocked(v, by, asAdmin, wantDeviceID)
+	if err != nil {
+		v.mu.Unlock()
 		return err
 	}
-	v.mu.Lock()
 	var rules []window.Rule
 	switch {
 	case v.d.WindowWanted != nil:
@@ -144,26 +178,34 @@ func (s *Server) changeWindowWith(v *dev, by Person, add, replaceAlways bool, r 
 	case v.d.Window != nil:
 		rules = slices.Clone(v.d.Window.Rules)
 	}
-	removedAlways := false
-	if add && replaceAlways && r != window.Always {
-		before := len(rules)
-		rules = slices.DeleteFunc(rules, func(x window.Rule) bool { return x == window.Always })
-		removedAlways = len(rules) < before
-	}
-	i := slices.Index(rules, r)
-	switch {
-	case add && i >= 0 && !removedAlways:
-		v.mu.Unlock()
-		return refuse(http.StatusConflict, "%s is already one of this Mac's windows.", r)
-	case add && i >= 0 && removedAlways:
-		// Replacing `always` with an already-listed narrower window keeps that window and removes `always`.
-	case !add && i < 0:
-		v.mu.Unlock()
-		return refuse(http.StatusConflict, "%s is not one of this Mac's windows.", r)
-	case add:
-		rules = append(rules, r)
-	default:
-		rules = slices.Delete(rules, i, i+1)
+	if add && replaceAll {
+		if len(rules) == 1 && rules[0] == r {
+			v.mu.Unlock()
+			return refuse(http.StatusConflict, "%s is already this Mac's only window.", r)
+		}
+		rules = []window.Rule{r}
+	} else {
+		removedAlways := false
+		if add && replaceAlways && r != window.Always {
+			before := len(rules)
+			rules = slices.DeleteFunc(rules, func(x window.Rule) bool { return x == window.Always })
+			removedAlways = len(rules) < before
+		}
+		i := slices.Index(rules, r)
+		switch {
+		case add && i >= 0 && !removedAlways:
+			v.mu.Unlock()
+			return refuse(http.StatusConflict, "%s is already one of this Mac's windows.", r)
+		case add && i >= 0 && removedAlways:
+			// Replacing `always` with an already-listed narrower window keeps that window and removes `always`.
+		case !add && i < 0:
+			v.mu.Unlock()
+			return refuse(http.StatusConflict, "%s is not one of this Mac's windows.", r)
+		case add:
+			rules = append(rules, r)
+		default:
+			rules = slices.Delete(rules, i, i+1)
+		}
 	}
 	if rules == nil {
 		rules = []window.Rule{}
@@ -171,18 +213,81 @@ func (s *Server) changeWindowWith(v *dev, by Person, add, replaceAlways bool, r 
 	v.d.WindowWanted = &api.WindowWanted{Rules: rules, At: s.now()}
 	words := (window.Settings{Rules: rules}).Schedule()
 	if words == "" {
-		v.said(macWindow, "its Volunteer removed its weekly Availability window on My Macs")
 		words = "none"
-	} else {
+	}
+	switch {
+	case override:
+		v.said(macWindow, fmt.Sprintf("Admin @%s overrode its weekly Availability window: %s", by.Handle, words))
+	case words == "none":
+		v.said(macWindow, "its Volunteer removed its weekly Availability window on My Macs")
+	default:
 		v.said(macWindow, "its Volunteer set its weekly Availability window on My Macs: "+words)
 	}
 	name := v.d.Name
 	v.saveLocked()
 	v.publishLocked()
 	v.bump()
-	v.mu.Unlock()
+	// Record Signal lines under v.mu so insertion order matches state order.
 	s.labGroup.WindowChanged(name, words)
+	if override {
+		s.agents.WindowOverridden(by.Handle, name, words)
+	}
+	v.mu.Unlock()
 	return nil
+}
+
+func (s *Server) replaceWindowRules(v *dev, by Person, wantDeviceID string, next []window.Rule) error {
+	v.mu.Lock()
+	override, err := s.canChangeWindowLocked(v, by, true, wantDeviceID)
+	if err != nil {
+		v.mu.Unlock()
+		return err
+	}
+	var current []window.Rule
+	switch {
+	case v.d.WindowWanted != nil:
+		current = v.d.WindowWanted.Rules
+	case v.d.Window != nil:
+		current = v.d.Window.Rules
+	}
+	if (window.Settings{Rules: current}).Schedule() == (window.Settings{Rules: next}).Schedule() {
+		v.mu.Unlock()
+		return refuse(http.StatusConflict, "This Mac already has that weekly Availability window.")
+	}
+	if next == nil {
+		next = []window.Rule{}
+	}
+	v.d.WindowWanted = &api.WindowWanted{Rules: next, At: s.now()}
+	words := (window.Settings{Rules: next}).Schedule()
+	if words == "" {
+		words = "none"
+	}
+	v.said(macWindow, fmt.Sprintf("Admin @%s overrode its weekly Availability window: %s", by.Handle, words))
+	name := v.d.Name
+	v.saveLocked()
+	v.publishLocked()
+	v.bump()
+	s.labGroup.WindowChanged(name, words)
+	if override {
+		s.agents.WindowOverridden(by.Handle, name, words)
+	}
+	v.mu.Unlock()
+	return nil
+}
+
+// parseWindowRules parses a list of weekly window rules for atomic Admin replacement.
+func parseWindowRules(raw []string) ([]window.Rule, error) {
+	out := make([]window.Rule, 0, len(raw))
+	for _, text := range raw {
+		r, err := window.ParseRule(text)
+		if err != nil {
+			return nil, refuse(http.StatusUnprocessableEntity, "%v", err)
+		}
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 // windowChangeOf reads one change of the weekly schedule: a window to add
@@ -201,23 +306,72 @@ func windowChangeOf(c api.WindowChange) (add bool, r window.Rule, err error) {
 	return c.Add != "", r, nil
 }
 
-// hWindow is POST /api/devices/{name}/window: changeWindow for the Mac's
-// own Volunteer, by their Lab token.
+// hWindow is POST /api/devices/{name}/window: changeWindow for the Mac's own
+// Volunteer, or an Admin override (including replacing the schedule or
+// clearing a site Pause), by Lab token.
 func (s *Server) hWindow(w http.ResponseWriter, r *http.Request) {
 	p := credentialOf(r)
 	v := s.dev(r.PathValue("name"))
-	if p == nil || v == nil || s.lends(v, *p) != nil {
+	if p == nil || v == nil {
 		httpErr(w, http.StatusNotFound, "No Mac of yours has that name.")
+		return
+	}
+	v.mu.Lock()
+	_, err := s.canChangeWindowLocked(v, *p, false, "")
+	v.mu.Unlock()
+	if err != nil {
+		httpErr(w, statusOf(err), "%v", err)
 		return
 	}
 	var c api.WindowChange
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
-		httpErr(w, http.StatusBadRequest, "a window change is JSON: {\"add\": \"mon-fri 19:00-07:00\"} or {\"remove\": ...}")
+		httpErr(w, http.StatusBadRequest, "a window change is JSON: {\"add\": \"mon-fri 19:00-07:00\"}, {\"remove\": ...} or {\"resume\": true}")
+		return
+	}
+	if c.Resume {
+		if !p.Admin || p.Blocked {
+			httpErr(w, http.StatusForbidden, "Clearing a site Pause on the API is an Admin override; Volunteers resume on My Macs.")
+			return
+		}
+		if c.Add != "" || c.Remove != "" || c.Replace || len(c.Rules) > 0 {
+			httpErr(w, http.StatusUnprocessableEntity, "Resume a site Pause on its own, without add, remove or replace.")
+			return
+		}
+		if err := s.resumeMacOpts(v, *p, true, ""); err != nil {
+			httpErr(w, statusOf(err), "%v", err)
+			return
+		}
+		writeJSON(w, v.snapshot().WindowWanted)
+		return
+	}
+	if c.Replace || len(c.Rules) > 0 {
+		if !p.Admin || p.Blocked {
+			httpErr(w, http.StatusForbidden, "Replacing the weekly schedule on the API is an Admin override.")
+			return
+		}
+		if c.Remove != "" || (c.Add != "" && len(c.Rules) > 0) {
+			httpErr(w, http.StatusUnprocessableEntity, "Replace the schedule with either rules or add, not remove.")
+			return
+		}
+		raw := c.Rules
+		if c.Add != "" {
+			raw = []string{c.Add}
+		}
+		rules, parseErr := parseWindowRules(raw)
+		if parseErr != nil {
+			httpErr(w, statusOf(parseErr), "%v", parseErr)
+			return
+		}
+		if err := s.replaceWindowRules(v, *p, "", rules); err != nil {
+			httpErr(w, statusOf(err), "%v", err)
+			return
+		}
+		writeJSON(w, v.snapshot().WindowWanted)
 		return
 	}
 	add, rule, err := windowChangeOf(c)
 	if err == nil {
-		err = s.changeWindow(v, *p, add, rule)
+		err = s.changeWindowOpts(v, *p, add, c.ReplaceAlways, false, false, "", rule)
 	}
 	if err != nil {
 		httpErr(w, statusOf(err), "%v", err)
@@ -260,8 +414,8 @@ func (s *Server) pauseMac(v *dev, by Person, until time.Time) error {
 	v.saveLocked()
 	v.publishLocked()
 	v.bump()
-	v.mu.Unlock()
 	s.labGroup.Paused(name, until)
+	v.mu.Unlock()
 	if active != "" {
 		s.cancelJob(active, sitePaused)
 	}
@@ -272,23 +426,36 @@ func (s *Server) pauseMac(v *dev, by Person, until time.Time) error {
 // resumeMac undoes the Pause taken on the site, and nothing else: a Pause
 // the Volunteer set on the Mac stays, and so does a closed window.
 func (s *Server) resumeMac(v *dev, by Person) error {
-	if err := s.lends(v, by); err != nil {
+	return s.resumeMacOpts(v, by, false, "")
+}
+
+func (s *Server) resumeMacOpts(v *dev, by Person, asAdmin bool, wantDeviceID string) error {
+	v.mu.Lock()
+	override, err := s.canChangeWindowLocked(v, by, asAdmin, wantDeviceID)
+	if err != nil {
+		v.mu.Unlock()
 		return err
 	}
-	v.mu.Lock()
 	if !v.d.SitePause.Active(s.now()) {
 		v.d.SitePause = nil
 		v.mu.Unlock()
 		return refuse(http.StatusConflict, "No Pause taken on the site holds this Mac. The site undoes only what it took: what was set on the Mac is changed on the Mac.")
 	}
 	v.d.SitePause = nil
-	v.said(macResumed, "its Volunteer resumed it from the site")
+	if override {
+		v.said(macResumed, fmt.Sprintf("Admin @%s cleared its site Pause", by.Handle))
+	} else {
+		v.said(macResumed, "its Volunteer resumed it from the site")
+	}
 	name := v.d.Name
 	v.saveLocked()
 	v.publishLocked()
 	v.bump()
-	v.mu.Unlock()
 	s.labGroup.Resumed(name)
+	if override {
+		s.agents.SitePauseCleared(by.Handle, name)
+	}
+	v.mu.Unlock()
 	return nil
 }
 

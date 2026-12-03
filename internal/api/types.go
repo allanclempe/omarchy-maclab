@@ -637,8 +637,12 @@ type WindowWanted struct {
 // labd's API: a window to add or one to remove, in `window add` syntax,
 // "mon-fri 19:00-07:00" or "always".
 type WindowChange struct {
-	Add    string `json:"add,omitempty"`
-	Remove string `json:"remove,omitempty"`
+	Add           string   `json:"add,omitempty"`
+	Remove        string   `json:"remove,omitempty"`
+	Rules         []string `json:"rules,omitempty"`
+	ReplaceAlways bool     `json:"replace_always,omitempty"`
+	Replace       bool     `json:"replace,omitempty"`
+	Resume        bool     `json:"resume,omitempty"`
 }
 
 // Command kinds sent to the agent.

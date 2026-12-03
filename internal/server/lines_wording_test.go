@@ -25,6 +25,8 @@ func TestEveryEventHasItsLine(t *testing.T) {
 		{"agents", func() { a.MTeamUnmarked("grace", "ada") }, "grace removed the M team mark from ada."},
 		{"agents", func() { a.MacHandleAssigned("owner", "m2-max", "grace", "") }, "owner made grace the handle of m2-max."},
 		{"agents", func() { a.MacHandleAssigned("owner", "m2-max", "grace", "ada") }, "owner made grace the handle of m2-max (was ada)."},
+		{"agents", func() { a.WindowOverridden("owner", "shelf-mac", "always") }, "owner overrode the Availability window of shelf-mac: always."},
+		{"agents", func() { a.SitePauseCleared("owner", "shelf-mac") }, "owner cleared the site Pause of shelf-mac."},
 		{"agents", func() { a.MaintainerAdded("owner", "grace") }, "owner made grace a Maintainer."},
 		{"agents", func() { a.MaintainerRemoved("owner", "grace") }, "owner removed grace as a Maintainer."},
 		{"agents", func() { a.Blocked("grace", "ada") }, "grace blocked ada."},
