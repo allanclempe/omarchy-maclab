@@ -419,6 +419,36 @@ class KeyboardLightTest(unittest.TestCase):
 
         self.assertEqual((result["status"], result["classification"]["outcome"]), ("fail", "fails"))
 
+    def test_prefixed_keyboard_backlight_led_names_are_discovered(self):
+        for led_name in ("apple::kbd_backlight", "white:kbd_backlight"):
+            with self.subTest(led_name=led_name):
+                rec = answer(live_recording(), display.LIST_LIGHTS, stdout=f"apple-panel-bl,backlight,250,50%,500\n{led_name},leds,0,0%,255\n")
+                rec = answer(rec, ["brightnessctl", "--machine-readable", f"--device={led_name}", "info"], stdout=f"{led_name},leds,0,0%,255\n")
+
+                class PrefixedCovered(LiveMac):
+                    covered = False
+
+                    def prompt(self, message):
+                        self.covered = self.covered or message == KEYBOARD_PROMPT
+                        return super().prompt(message)
+
+                    def read_file(self, path):
+                        if path == LUX and self.covered:
+                            return b"2\n"
+                        return super().read_file(path)
+
+                    def run(self, argv):
+                        if list(argv) == ["brightnessctl", "--machine-readable", f"--device={led_name}", "info"] and self.covered:
+                            self.commands_run.append(list(argv))
+                            return CommandResult(0, f"{led_name},leds,128,50%,255\n", "")
+                        return super().run(argv)
+
+                host = run("input", ["y", *KEYS_AND_TRACKPAD], rec=rec, cls=PrefixedCovered)
+                result = check(host, "input.keyboard-light-follows-room")
+                self.assertEqual((result["kind"], result["status"]), ("human", "pass"))
+                self.assertEqual(result["evidence"][0], "before: ambient light 733 lux, keyboard light 0/255")
+                self.assertEqual(result["evidence"][-1], "while covered: ambient light 2 lux, keyboard light 128/255")
+
     def test_without_the_sensor_or_the_keyboard_light_it_isnt_asked(self):
         no_sensor = copy.deepcopy(live_recording())
         no_sensor["dirs"]["/sys/bus/iio/devices"] = []

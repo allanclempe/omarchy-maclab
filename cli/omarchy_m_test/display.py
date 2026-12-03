@@ -20,7 +20,7 @@ over the bar too, without trails or flicker?
 
 Keyboard light (human): with the ambient light sensor
 (/sys/bus/iio/devices/iio:device*/in_illuminance_input) and the keyboard
-light (brightnessctl's kbd_backlight) both there, the human covers the
+light (brightnessctl's *kbd_backlight LED) both there, the human covers the
 camera and notch, where the sensor is, and says whether the keyboard light
 came on. The sensor and the keys are read before and while covered, as
 evidence. Omarchy integration (its light loop), so a reference run doesn't
@@ -199,14 +199,18 @@ def read_lux(ctx: Context, path: str) -> str:
         return "unreadable"
 
 
-def keyboard_light_now(ctx: Context) -> Light | None:
-    result = ctx.host.run(["brightnessctl", "--machine-readable", f"--device={KEYBOARD}", "info"])
+def keyboard_light_device(known: dict[str, Light]) -> Light | None:
+    """The keyboard backlight brightnessctl lists: kbd_backlight when present, else *kbd_backlight."""
+    exact = known.get(KEYBOARD)
+    if exact and exact.kind == "leds":
+        return exact
+    leds = sorted((light for light in known.values() if light.kind == "leds" and light.name.endswith(KEYBOARD)), key=lambda light: light.name)
+    return leds[0] if leds else None
+
+
+def keyboard_light_now(ctx: Context, device: str = KEYBOARD) -> Light | None:
+    result = ctx.host.run(["brightnessctl", "--machine-readable", f"--device={device}", "info"])
     return next((light for light in map(parse_light, result.stdout.splitlines()) if light), None) if result.returncode == 0 else None
-
-
-def keyboard_now(ctx: Context) -> str:
-    light = keyboard_light_now(ctx)
-    return light.describe() if light else "unreadable"
 
 
 def keyboard_light(ctx: Context) -> dict:
@@ -220,15 +224,16 @@ def keyboard_light(ctx: Context) -> dict:
     known = lights(ctx)
     if isinstance(known, str):
         return human.skip(check_id, known)
-    if KEYBOARD not in known:
-        return human.skip(check_id, "no keyboard light (brightnessctl lists no kbd_backlight)")
+    device = keyboard_light_device(known)
+    if device is None:
+        return human.skip(check_id, "no keyboard light (brightnessctl lists no *kbd_backlight LED)")
     if human.unattended(ctx):
         return human.skip(check_id, presence.UNATTENDED)
-    lux_before, light_before = read_lux(ctx, sensor), keyboard_light_now(ctx)
+    lux_before, light_before = read_lux(ctx, sensor), keyboard_light_now(ctx, device.name)
     before = f"before: ambient light {lux_before} lux, keyboard light {light_before.describe() if light_before else 'unreadable'}"
     _say(ctx, "Cover the camera and notch at the top of the screen with your hand, where the light sensor is, and keep it covered.")
     result = human.check(ctx, check_id, KEYBOARD_QUESTION, [before])
-    lux_after, light_after = read_lux(ctx, sensor), keyboard_light_now(ctx)
+    lux_after, light_after = read_lux(ctx, sensor), keyboard_light_now(ctx, device.name)
     result["evidence"].append(f"while covered: ambient light {lux_after} lux, keyboard light {light_after.describe() if light_after else 'unreadable'}")
     _say(ctx, "You can uncover it now.")
     if light_before and light_after:
