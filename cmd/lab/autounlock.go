@@ -43,11 +43,21 @@ cleanup() {
 }
 signal_tree() {
   sig=$1
-  root_pid=$2
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -"$sig" -P "$root_pid" 2>/dev/null || true
-  fi
-  kill -"$sig" "$root_pid" 2>/dev/null || true
+  queue=$2
+  all=$2
+  while [ -n "$queue" ]; do
+    next=
+    for p in $queue; do
+      for c in $(ps -o pid= --ppid "$p" 2>/dev/null || true); do
+        next="$next $c"
+        all="$c $all"
+      done
+    done
+    queue=$next
+  done
+  for p in $all; do
+    kill -"$sig" "$p" 2>/dev/null || true
+  done
 }
 on_sig() {
   sig=$1
