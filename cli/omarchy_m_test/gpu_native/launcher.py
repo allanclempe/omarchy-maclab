@@ -20,6 +20,7 @@ import tempfile
 import time
 
 WORKLOADS = ("raster", "texture", "compute", "copy", "submit-single", "submit-batched", "bo-lifetime")
+DESKTOP_MODELS = ("Apple Mac mini", "Apple Mac Studio", "Apple iMac", "Apple Mac Pro")
 ROOT = Path(__file__).resolve().parent
 LIMIT = 262144
 NAME = re.compile(r"Apple (?:M[0-9]+(?: Pro| Max| Ultra)?|A[0-9]+(?: Pro)?) \([A-Z][A-Z0-9]+ [A-Z][0-9]+\)\Z")
@@ -37,6 +38,30 @@ def integer(path):
     try:return int(Path(path).read_text().strip())
     except (OSError,ValueError):return None
 
+def read_text(path):
+    try:return Path(path).read_text(errors='replace').split('\0',1)[0].strip()
+    except OSError:return ''
+
+def read_ac(power_supply=Path('/sys/class/power_supply'),model_path=Path('/proc/device-tree/model')):
+    try:entries=sorted(power_supply.iterdir())
+    except OSError:return 'unknown'
+    mains=[];ac=[];has_system_battery=False
+    for entry in entries:
+        if read_text(entry/'scope')=='Device':continue
+        kind=read_text(entry/'type')
+        if kind=='Battery':
+            if integer(entry/'present')!=0:has_system_battery=True
+            continue
+        value=integer(entry/'online')
+        if value in (0,1):
+            ac.append(value)
+            if kind=='Mains':mains.append(value)
+    if mains:return 'online' if 1 in mains else 'offline'
+    if 1 in ac:return 'online'
+    if has_system_battery:return 'offline' if ac else 'unknown'
+    if read_text(model_path).startswith(DESKTOP_MODELS):return 'online'
+    return 'offline' if ac else 'unknown'
+
 def snapshot():
     temperatures=[]
     for p in sorted(Path('/sys/class/thermal').glob('thermal_zone*/temp')):
@@ -44,10 +69,6 @@ def snapshot():
         if value is not None and -20000<=value<=125000:temperatures.append(value)
     cpu=[v for p in sorted(Path('/sys/devices/system/cpu/cpufreq').glob('policy*/scaling_cur_freq')) if (v:=integer(p)) is not None]
     gpu=[v for p in sorted(Path('/sys/class/devfreq').glob('*/cur_freq')) if (v:=integer(p)) is not None]
-    ac=[]
-    for p in Path('/sys/class/power_supply').glob('*/online'):
-        value=integer(p)
-        if value in (0,1):ac.append(value)
     mem={}
     try:
         for line in Path('/proc/meminfo').read_text().splitlines():
@@ -55,7 +76,7 @@ def snapshot():
             if key in ('MemTotal','MemAvailable'):mem[key]=int(value.split()[0])*1024
     except (OSError,ValueError):pass
     return {'temperatures_mc':temperatures,'cpu_frequency_khz':cpu,'devfreq_hz':gpu,
-            'ac':'online' if 1 in ac else 'offline' if ac else 'unknown',
+            'ac':read_ac(),
             'memory_total_bytes':mem.get('MemTotal',0),'memory_available_bytes':mem.get('MemAvailable',0)}
 
 def fault_counts():
