@@ -37,6 +37,17 @@ func (a agentsLines) MacHandleAssigned(by, mac, handle, was string) {
 	a.l.post(lineAgents, line+".")
 }
 
+// WindowOverridden is an Admin overriding a Volunteer's Mac's weekly
+// Availability window.
+func (a agentsLines) WindowOverridden(by, mac, words string) {
+	a.l.post(lineAgents, by+" overrode the Availability window of "+mac+": "+words+".")
+}
+
+// SitePauseCleared is an Admin clearing a Volunteer's Mac's site Pause.
+func (a agentsLines) SitePauseCleared(by, mac string) {
+	a.l.post(lineAgents, by+" cleared the site Pause of "+mac+".")
+}
+
 // MacSignedIn is a person signing a Mac in from the lab, `lab sign-in`;
 // was is the handle it replaced, "" for none.
 func (a agentsLines) MacSignedIn(handle, mac, was string) {

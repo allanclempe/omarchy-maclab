@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
@@ -28,6 +29,7 @@ import (
 func init() {
 	addPage("GET /macs/{name}", web.SignedIn, (*Server).pMac)
 	addPage("POST /macs/{name}/hard-reset", web.MTeamUp, (*Server).pMacHardReset)
+	addPage("POST /macs/{name}/window", web.Admins, (*Server).pMacWindow)
 }
 
 const (
@@ -50,7 +52,7 @@ type macPageData struct {
 	// Path is the page's own path; Back and BackLabel the list it belongs to.
 	Path, Back, BackLabel string
 	// Team is the M team and up: the Lease's buttons and "Boot a kernel".
-	Team, Maintainer bool
+	Team, Maintainer, Admin bool
 	// Stream and Changes are for the page's script: the Mac's events, and
 	// what of the Mac the page was made from (see macChanges).
 	Stream, Changes string
@@ -89,6 +91,14 @@ type macFacts struct {
 	// headline, and why; Marked is a Maintainer's mark on it.
 	Counted string
 	Marked  bool
+	// WindowRules, WindowPending, WindowZone, WindowHasAlways, DeviceID and
+	// SitePaused drive the Admin's Availability window override controls on Overview.
+	DeviceID        string
+	WindowRules     []string
+	WindowPending   string
+	WindowZone      string
+	WindowHasAlways bool
+	SitePaused      bool
 }
 
 type macJobRow struct {
@@ -189,6 +199,56 @@ func (s *Server) pMac(w http.ResponseWriter, r *http.Request) {
 	s.renderMac(w, r, v, tabOf(r.URL.Query().Get("tab")), nil)
 }
 
+// pMacWindow is POST /macs/{name}/window: an Admin's Availability window
+// override for a Volunteer's Mac from its Overview page.
+func (s *Server) pMacWindow(w http.ResponseWriter, r *http.Request) {
+	v := s.dev(r.PathValue("name"))
+	p := PersonOf(r)
+	if v == nil || p == nil {
+		s.notFound(w, r)
+		return
+	}
+	wantID := r.PostFormValue("device_id")
+	if wantID == "" {
+		s.renderMac(w, r, v, tabOverview, refuse(http.StatusConflict, "This Mac's enrollment changed; reload the page and try again."))
+		return
+	}
+	var err error
+	if r.PostFormValue("resume") != "" {
+		err = s.resumeMacOpts(v, *p, true, wantID)
+	} else {
+		var c api.WindowChange
+		switch {
+		case r.PostFormValue("remove") != "":
+			c.Remove = r.PostFormValue("remove")
+		case r.PostFormValue("always") != "":
+			c.Add = "always"
+		default:
+			c.Add = strings.TrimSpace(r.PostFormValue("days")) + " " + strings.TrimSpace(r.PostFormValue("from")) + "-" + strings.TrimSpace(r.PostFormValue("to"))
+		}
+		add, rule, parseErr := windowChangeOf(c)
+		if parseErr != nil {
+			err = parseErr
+		} else {
+			replaceAlways := add && r.PostFormValue("replace_always") == "yes"
+			replaceAll := add && r.PostFormValue("replace") == "yes"
+			err = s.changeWindowOpts(v, *p, add, replaceAlways, replaceAll, true, wantID, rule)
+		}
+	}
+	var no *refusal
+	switch {
+	case err == nil:
+		http.Redirect(w, r, s.basePath()+macPagePath(v.snapshot().Name, tabOverview), http.StatusSeeOther)
+	case errors.As(err, &no) && no.code == http.StatusNotFound:
+		s.notFound(w, r)
+	case errors.As(err, &no):
+		s.renderMac(w, r, v, tabOverview, err)
+	default:
+		s.log.Printf("Mac window override, %s: %v", r.URL.Path, err)
+		s.renderMac(w, r, v, tabOverview, refuse(http.StatusInternalServerError, "The lab couldn't do that."))
+	}
+}
+
 // renderMac writes a Mac's page; with a refusal of one of its buttons, it
 // is said above the tabs under its own status.
 func (s *Server) renderMac(w http.ResponseWriter, r *http.Request, v *dev, tab string, refused error) {
@@ -197,7 +257,7 @@ func (s *Server) renderMac(w http.ResponseWriter, r *http.Request, v *dev, tab s
 	d := s.viewFor(c, v)
 	own := d.VolunteerID != 0 && d.VolunteerID == p.AccountID
 	data := macPageData{Tab: tab, Mac: s.macRow(v, d, p, s.holdsLease(v, p)), Path: "/macs/" + url.PathEscape(d.Name),
-		Back: "/macs", BackLabel: "Macs", Team: p.OnMTeam(), Maintainer: p.isMaintainer(),
+		Back: "/macs", BackLabel: "Macs", Team: p.OnMTeam(), Maintainer: p.isMaintainer(), Admin: p.Admin && !p.Blocked,
 		Stream: "/api/stream?device=" + url.QueryEscape(d.Name), Changes: macChanges(d)}
 	page := web.Page{Title: d.Name, Nav: "macs"}
 	if !data.Team {
@@ -245,14 +305,21 @@ func (s *Server) macFacts(v *dev, d DeviceView) macFacts {
 		case d.Limited:
 			f.AccessLevel = "Qualification (limited by its Volunteer on the site; Full on the Mac)"
 		}
+		f.DeviceID = d.ID
+		f.WindowRules, f.WindowPending = cardRules(d.Device)
+		f.WindowHasAlways = slices.Contains(f.WindowRules, "always")
+		if d.Window != nil {
+			f.WindowZone = d.Window.Zone
+		}
+		f.SitePaused = d.SitePause != nil && d.SitePause.Active(s.now())
 		v.mu.Lock()
 		until := v.openUntilLocked()
 		v.mu.Unlock()
 		f.Window = "closed"
 		switch {
-		case d.SitePause != nil && d.SitePause.Until.IsZero():
+		case d.SitePause != nil && d.SitePause.Active(s.now()) && d.SitePause.Until.IsZero():
 			f.Window = "Paused by its Volunteer until they resume it"
-		case d.SitePause != nil:
+		case d.SitePause != nil && d.SitePause.Active(s.now()):
 			f.Window = "Paused by its Volunteer until " + when(d.SitePause.Until)
 		case !until.IsZero():
 			f.Window = "open until " + when(until)

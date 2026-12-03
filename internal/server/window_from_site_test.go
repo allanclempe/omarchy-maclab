@@ -253,3 +253,152 @@ func TestAWindowSetFromTheSiteReachesTheMacAndTheMacsOwnLaterOneStands(t *testin
 		t.Errorf("after the Mac removed always: wanted %+v, labd's copy %q", d.WindowWanted, d.Window.Schedule())
 	}
 }
+
+// An Admin may override a Volunteer's Mac's Availability window (weekly
+// schedule or site Pause) from the Mac's page or POST /api/devices/{name}/window;
+// other Maintainers and Volunteers still cannot, and Lab-owned Macs have no
+// window. Overrides are audited in the Mac's record, the Lab group and Agents.
+func TestAdminOverridesVolunteerWindowFromMacPageAndAPI(t *testing.T) {
+	w := newWindowFromSite(t)
+	l := w.l
+	owner := l.signedIn(ownerID)
+	ravi := l.signedIn(maintainerID)
+	macWindowPath := "/macs/shelf-mac/window"
+	devID := w.v.snapshot().ID
+
+	// Non-Admin Maintainer is refused on both the Mac page and the API.
+	if r := ravi.post(macWindowPath, "device_id", devID, "always", "yes"); r.Code != http.StatusNotFound {
+		t.Fatalf("non-Admin Maintainer posted %s: %d", macWindowPath, r.Code)
+	}
+	// Overview shows the override controls to the Admin, not to a non-Admin Maintainer.
+	if page := owner.macPage("shelf-mac", ""); !strings.Contains(page, `id="admin-window-override"`) {
+		t.Fatalf("Admin Mac page lacks override controls")
+	}
+	if page := ravi.macPage("shelf-mac", ""); strings.Contains(page, `id="admin-window-override"`) {
+		t.Fatalf("non-Admin Maintainer Mac page shows override controls")
+	}
+
+	// Stale or missing device_id on the Admin form is refused with 409.
+	if r := owner.post(macWindowPath, "device_id", "d-wrong", "always", "yes", "replace", "yes"); r.Code != http.StatusConflict {
+		t.Fatalf("stale device_id on %s: %d, want 409", macWindowPath, r.Code)
+	}
+	if r := owner.post(macWindowPath, "always", "yes", "replace", "yes"); r.Code != http.StatusConflict {
+		t.Fatalf("missing device_id on %s: %d, want 409", macWindowPath, r.Code)
+	}
+
+	// Volunteer sets a narrower window first, then Admin atomically replaces it with always.
+	if r := w.grace.post("/my-macs/shelf-mac/window", "days", "mon-fri", "from", "19:00", "to", "07:00"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Grace set window: %d %s", r.Code, r.Body)
+	}
+	if r := owner.post(macWindowPath, "device_id", devID, "always", "yes", "replace", "yes"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Admin replace with always on %s: %d %s", macWindowPath, r.Code, r.Body)
+	}
+	if got := w.wanted(); len(got) != 1 || got[0] != "always" {
+		t.Fatalf("after Admin always replace: wanted %v", got)
+	}
+	if record := macRecordOf(t, l.s, devID); !has(record, "Admin @owner overrode its weekly Availability window: always") {
+		t.Errorf("Mac record missing Admin override:\n%s", strings.Join(record, "\n"))
+	}
+
+	// Mac checks in and adopts the Admin's override.
+	if got := w.holds(l.clock.Now(), "always"); got != nil {
+		t.Errorf("labd still wants %v after Mac adopted always", rulesOf(got))
+	}
+
+	// Volunteer pauses on the site; Admin clears the site Pause via the Mac page.
+	if r := w.grace.post("/my-macs/shelf-mac/pause", "sure", "yes"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Grace pause: %d %s", r.Code, r.Body)
+	}
+	if !w.v.paused() {
+		t.Fatalf("Mac not paused after Volunteer site Pause")
+	}
+	if r := owner.post(macWindowPath, "device_id", devID, "resume", "yes"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Admin clear site Pause: %d %s", r.Code, r.Body)
+	}
+	if w.v.paused() {
+		t.Fatalf("Mac still paused after Admin cleared site Pause")
+	}
+	if record := macRecordOf(t, l.s, devID); !has(record, "Admin @owner cleared its site Pause") {
+		t.Errorf("Mac record missing Admin site Pause clear:\n%s", strings.Join(record, "\n"))
+	}
+
+	// Verify Signal lines were recorded for Agents.
+	var agentLines []string
+	rows, err := l.s.store.db.Query(`SELECT text FROM lines WHERE channel = 'agents' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var txt string
+		if err := rows.Scan(&txt); err != nil {
+			t.Fatal(err)
+		}
+		agentLines = append(agentLines, txt)
+	}
+	rows.Close()
+	if !has(agentLines, "owner overrode the Availability window of shelf-mac: always.") {
+		t.Errorf("Agents lines missing window override:\n%s", strings.Join(agentLines, "\n"))
+	}
+	if !has(agentLines, "owner cleared the site Pause of shelf-mac.") {
+		t.Errorf("Agents lines missing site Pause clear:\n%s", strings.Join(agentLines, "\n"))
+	}
+
+	// Admin overrides via POST /api/devices/{name}/window with their Lab token.
+	post := func(mac, token string, body any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(body)
+		r := httptest.NewRequest("POST", "http://"+labHost+"/api/devices/"+mac+"/window", strings.NewReader(string(b)))
+		r = r.WithContext(onTunnel(r.Context()))
+		r.RemoteAddr = "@"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("CF-Connecting-IP", "203.0.113.9")
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		l.h.ServeHTTP(rec, r)
+		return rec
+	}
+	owners := owner.makeToken("owner's", "30")
+	graces := w.grace.makeToken("grace's", "30")
+	// Volunteer API cannot replace the whole schedule (Admin-only on API).
+	if r := post("shelf-mac", graces, api.WindowChange{Add: "mon-fri 19:00-07:00", Replace: true}); r.Code != http.StatusForbidden {
+		t.Errorf("Volunteer API replace: %d, want 403", r.Code)
+	}
+	if r := post("shelf-mac", owners, api.WindowChange{Rules: []string{"mon-fri 19:00-07:00", "sat 09:00-17:00"}, Replace: true}); r.Code != http.StatusOK {
+		t.Fatalf("Admin API multi-rule replace: %d %s", r.Code, r.Body)
+	}
+	if got := w.wanted(); len(got) != 2 || got[0] != "mon-fri 19:00-07:00" || got[1] != "sat 09:00-17:00" {
+		t.Errorf("after Admin API multi-rule replace: wanted %v", got)
+	}
+	// Volunteer API cannot call resume (Admin-only on API); Admin API can.
+	if r := w.grace.post("/my-macs/shelf-mac/pause", "sure", "yes"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Grace second pause: %d %s", r.Code, r.Body)
+	}
+	if r := post("shelf-mac", graces, api.WindowChange{Resume: true}); r.Code != http.StatusForbidden {
+		t.Errorf("Volunteer API resume: %d, want 403", r.Code)
+	}
+	if r := post("shelf-mac", owners, api.WindowChange{Resume: true}); r.Code != http.StatusOK {
+		t.Fatalf("Admin API resume: %d %s", r.Code, r.Body)
+	}
+	if w.v.paused() {
+		t.Errorf("Mac still paused after Admin API resume")
+	}
+
+	// Admin override on Admin's own lent Mac still logs Admin attribution.
+	ownDev, _ := owner.lent("owner-mac")
+	l.s.cancelJob(ownDev.snapshot().FirstBaseline.Job, "")
+	if r := owner.post("/macs/owner-mac/window", "device_id", ownDev.snapshot().ID, "always", "yes", "replace", "yes"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Admin override on own lent Mac: %d %s", r.Code, r.Body)
+	}
+	if record := macRecordOf(t, l.s, ownDev.snapshot().ID); !has(record, "Admin @owner overrode its weekly Availability window: always") {
+		t.Errorf("Admin override on own lent Mac lost Admin attribution:\n%s", strings.Join(record, "\n"))
+	}
+
+	// Lab-owned Macs have no window and reject Admin window overrides on both page and API.
+	l.lrMac("lab-m1", "j316s", nil)
+	if r := owner.post("/macs/lab-m1/window", "device_id", l.s.dev("lab-m1").snapshot().ID, "always", "yes"); r.Code != http.StatusNotFound {
+		t.Errorf("Admin window override on Lab-owned Mac page: %d", r.Code)
+	}
+	if r := post("lab-m1", owners, api.WindowChange{Add: "always"}); r.Code != http.StatusNotFound {
+		t.Errorf("Admin window override on Lab-owned Mac API: %d", r.Code)
+	}
+}
