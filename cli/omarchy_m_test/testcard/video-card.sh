@@ -44,8 +44,44 @@ bars+="[a][b][c][d][e][f]hstack=inputs=6,format=gbrp,scale=out_color_matrix=bt70
 ffmpeg -nostdin -hide_banner -loglevel error -y -f lavfi -i "$bars" -t 1 "${encoder[@]}" \
   -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv "$card" || exit 3
 
-OMT_SHOT="$dir/$codec.png" OMT_OUTPUT="$output" timeout 40 mpv "$@" \
+layers_file="$dir/$codec.layers.json"
+monitors_file="$dir/$codec.monitors.json"
+rc=0
+OMT_SHOT="$dir/$codec.png" OMT_OUTPUT="$output" OMT_LAYERS="$layers_file" OMT_MONITORS="$monitors_file" timeout 40 mpv "$@" \
   --no-audio --fs --fs-screen-name="$output" --keepaspect=no --pause \
   --osd-level=0 --osc=no --no-input-default-bindings --input-vo-keyboard=no --cursor-autohide=always \
   --msg-level=all=v --log-file="$dir/$codec.log" --script="$here/testcard.lua" \
-  "$card" >/dev/null 2>&1
+  "$card" >/dev/null 2>&1 || rc=$?
+
+# Report only known Omarchy overlay surfaces (monitor-relative logical bounds) that were mapped
+# over the built-in screen at the moment grim ran, so recordings carry no unrelated namespaces or pids.
+if [[ $rc -eq 0 && -s $layers_file && -s $monitors_file ]]; then
+  OUTPUT="$output" python3 - "$monitors_file" "$layers_file" <<'PY' 2>/dev/null || true
+import json, os, sys
+KNOWN = {"org.omarchy.screensaver", "omarchy-notifications"}
+output = os.environ["OUTPUT"]
+with open(sys.argv[1], encoding="utf-8") as f:
+    monitors = json.load(f)
+mon = next((m for m in monitors if isinstance(m, dict) and m.get("name") == output), None)
+if not mon:
+    sys.exit(0)
+scale = mon.get("scale") or 1
+mw, mh = mon["width"] / scale, mon["height"] / scale
+if mon.get("transform", 0) % 2:
+    mw, mh = mh, mw
+mx, my = mon.get("x", 0), mon.get("y", 0)
+with open(sys.argv[2], encoding="utf-8") as f:
+    layers = json.load(f)
+for s in layers.get(output, {}).get("levels", {}).get("3", []):
+    if not isinstance(s, dict):
+        continue
+    ns = s.get("namespace")
+    if ns not in KNOWN:
+        continue
+    x, y, w, h = s.get("x"), s.get("y"), s.get("w"), s.get("h")
+    if all(isinstance(v, (int, float)) for v in (x, y, w, h)) and w > 0 and h > 0 and mw > 0 and mh > 0:
+        print(f"overlay: {ns} {x - mx:g} {y - my:g} {w:g} {h:g} / {mw:g} {mh:g}")
+PY
+fi
+rm -f "$layers_file" "$monitors_file"
+exit "$rc"
