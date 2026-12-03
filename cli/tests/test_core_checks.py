@@ -387,6 +387,135 @@ class KeyboardAutoTest(unittest.TestCase):
                 self.assertEqual(found["input.ambient-light"]["status"], "fail")
                 self.assertEqual(found["input.auto-keyboard-light"]["evidence"], ["FAIL - the ALS keyboard loop runs"])
 
+    def test_prefixed_kbd_led_without_tool_reports_missing_loop_instead_of_skipping(self):
+        for led_name in ("apple::kbd_backlight", "white:kbd_backlight"):
+            with self.subTest(led_name=led_name):
+                rec = copy.deepcopy(M2_MAX)
+                edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+                    "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+                    for l in lines if "the ALS keyboard loop runs" not in l])
+                rec["dirs"]["/sys/class/leds"] = ["input4::capslock", led_name]
+                answer(rec, self.COMMAND, 1, "")
+                answer(rec, self.UNIT, 0, "not-found\n")
+
+                _, _, report = run(rec)
+                found = results(report)
+                self.assertEqual(found["input.ambient-light"]["status"], "pass")
+                self.assertEqual(found["input.auto-keyboard-light"]["status"], "fail")
+                self.assertEqual(found["input.auto-keyboard-light"]["evidence"], ["FAIL - the ALS keyboard loop runs", self.MISSING])
+
+    def test_prefixed_kbd_led_with_running_loop_passes(self):
+        rec = copy.deepcopy(M2_MAX)
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+            for l in lines if "the ALS keyboard loop runs" not in l])
+        rec["dirs"]["/sys/class/leds"] = ["apple::kbd_backlight"]
+        answer(rec, self.COMMAND, 0, "/usr/bin/omarchy-brightness-keyboard-auto\n")
+        answer(rec, ["omarchy-brightness-keyboard-auto", "--available"], 0, "")
+        answer(rec, ["systemctl", "--user", "is-active", "--quiet", "omarchy-brightness-keyboard-auto.service"], 0, "")
+
+        _, _, report = run(rec)
+        found = results(report)
+        self.assertEqual(found["input.ambient-light"]["status"], "pass")
+        self.assertEqual(found["input.auto-keyboard-light"]["status"], "pass")
+        self.assertEqual(found["input.auto-keyboard-light"]["evidence"], ["ok - the ALS keyboard loop runs"])
+
+    def test_prefixed_kbd_led_with_stopped_loop_fails(self):
+        rec = copy.deepcopy(M2_MAX)
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+            for l in lines if "the ALS keyboard loop runs" not in l])
+        rec["dirs"]["/sys/class/leds"] = ["apple::kbd_backlight"]
+        answer(rec, self.COMMAND, 0, "/usr/bin/omarchy-brightness-keyboard-auto\n")
+        answer(rec, ["omarchy-brightness-keyboard-auto", "--available"], 0, "")
+        answer(rec, ["systemctl", "--user", "is-active", "--quiet", "omarchy-brightness-keyboard-auto.service"], 3, "")
+
+        _, _, report = run(rec)
+        found = results(report)
+        self.assertEqual(found["input.ambient-light"]["status"], "pass")
+        self.assertEqual(found["input.auto-keyboard-light"]["status"], "fail")
+        self.assertEqual(found["input.auto-keyboard-light"]["evidence"], ["FAIL - the ALS keyboard loop runs"])
+
+    def test_prefixed_kbd_led_timeout_skips_auto_check_without_discarding_display_results(self):
+        rec = copy.deepcopy(M2_MAX)
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+            for l in lines if "the ALS keyboard loop runs" not in l])
+        rec["dirs"]["/sys/class/leds"] = ["apple::kbd_backlight"]
+        answer(rec, self.COMMAND, 0, "/usr/bin/omarchy-brightness-keyboard-auto\n")
+        answer(rec, ["omarchy-brightness-keyboard-auto", "--available"], 0, "")
+        rec["commands"].append({
+            "argv": ["systemctl", "--user", "is-active", "--quiet", "omarchy-brightness-keyboard-auto.service"],
+            "returncode": 124,
+            "stdout": "",
+            "stderr": "",
+            "timed_out": 15,
+        })
+
+        _, _, report = run(rec)
+        found = results(report)
+        self.assertEqual(found["input.ambient-light"]["status"], "pass")
+        self.assertEqual(found["display.backlight"]["status"], "pass")
+        self.assertEqual(found["input.auto-keyboard-light"]["status"], "skip")
+        self.assertTrue(any("timed out after 15s" in line for line in found["input.auto-keyboard-light"]["evidence"]))
+
+    def test_prefixed_kbd_led_unreachable_user_bus_skips_instead_of_failing(self):
+        rec = copy.deepcopy(M2_MAX)
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+            for l in lines if "the ALS keyboard loop runs" not in l])
+        rec["dirs"]["/sys/class/leds"] = ["apple::kbd_backlight"]
+        answer(rec, self.COMMAND, 0, "/usr/bin/omarchy-brightness-keyboard-auto\n")
+        answer(rec, ["omarchy-brightness-keyboard-auto", "--available"], 0, "")
+        answer(rec, ["systemctl", "--user", "is-active", "--quiet", "omarchy-brightness-keyboard-auto.service"], 1, "", "Failed to connect to bus: No medium found\n")
+
+        _, _, report = run(rec)
+        found = results(report)
+        self.assertEqual(found["input.ambient-light"]["status"], "pass")
+        self.assertEqual(found["input.auto-keyboard-light"]["status"], "skip")
+        self.assertTrue(any("Failed to connect to bus" in line for line in found["input.auto-keyboard-light"]["evidence"]))
+
+    def test_lookup_timeout_skips_on_both_m1_m2_and_prefixed_paths(self):
+        # M1/M2 path: systemctl --user show times out -> failed availability/loop lines become timed-out skips, never failures.
+        rec = copy.deepcopy(M2_MAX)
+        als = ["ok - the ambient light sensor reads lux", "FAIL - ALS and keyboard LED are available", "FAIL - the ALS keyboard loop runs"]
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [new for l in lines if "the ALS keyboard loop runs" not in l
+                                                           for new in (als if "ALS and keyboard LED" in l else [l])])
+        answer(rec, self.COMMAND, 1, "")
+        rec["commands"].append({"argv": self.UNIT, "returncode": 124, "stdout": "", "stderr": "", "timed_out": 15})
+        _, _, report = run(rec)
+        found = results(report)
+        self.assertEqual(found["input.ambient-light"]["status"], "skip")
+        self.assertTrue(any("timed out after 15s" in line for line in found["input.ambient-light"]["evidence"]))
+        self.assertEqual(found["input.auto-keyboard-light"]["status"], "skip")
+        self.assertTrue(any("timed out after 15s" in line for line in found["input.auto-keyboard-light"]["evidence"]))
+
+        # Prefixed path: systemctl --user show times out -> skips without calling --available or is-active.
+        rec2 = copy.deepcopy(M2_MAX)
+        edit_lines(rec2, self.DISPLAY_CHECK, lambda lines: [
+            "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+            for l in lines if "the ALS keyboard loop runs" not in l])
+        rec2["dirs"]["/sys/class/leds"] = ["apple::kbd_backlight"]
+        answer(rec2, self.COMMAND, 1, "")
+        rec2["commands"].append({"argv": self.UNIT, "returncode": 124, "stdout": "", "stderr": "", "timed_out": 15})
+        _, _, report2 = run(rec2)
+        found2 = results(report2)
+        self.assertEqual(found2["input.auto-keyboard-light"]["status"], "skip")
+        self.assertTrue(any("timed out after 15s" in line for line in found2["input.auto-keyboard-light"]["evidence"]))
+
+    def test_mac_without_keyboard_led_keeps_auto_loop_skipped(self):
+        rec = copy.deepcopy(M2_MAX)
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            "ok - the ambient light sensor reads lux" if "ALS and keyboard LED" in l else l
+            for l in lines if "the ALS keyboard loop runs" not in l])
+        rec["dirs"]["/sys/class/leds"] = ["input4::capslock"]
+
+        _, mac, report = run(rec)
+        found = results(report)
+        self.assertEqual(found["input.ambient-light"]["status"], "pass")
+        self.assertEqual(found["input.auto-keyboard-light"]["status"], "skip")
+        self.assertNotIn(self.COMMAND, mac.commands_run)
+
     def test_a_working_tool_is_not_looked_for(self):
         mac, found = self.display_check(available="ok", loop="ok")
 

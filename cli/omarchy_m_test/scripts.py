@@ -27,7 +27,7 @@ import errno
 import re
 from dataclasses import dataclass, field
 
-from .host import SHIM_MARKER, CommandResult, Host
+from .host import SHIM_MARKER, CommandResult, Host, TimedOut
 from .recording import RecordingMiss
 from .system import System
 
@@ -69,8 +69,14 @@ DISPLAY_CHECK = {
 # The automatic keyboard light (omarchy-brightness-keyboard-auto and its user unit) came with the omarchy-mac line;
 # Omarchy doesn't ship it yet. Without the tool, apple-display-check fails both lines that call it: the light sensor
 # is then judged by its lux reading alone. The loop is left as the script reports it, with the tool's absence noted
-# in its evidence. With the tool installed, both lines are judged as the script reports them.
+# in its evidence. With the tool installed, both lines are judged as the script reports them. On Macs whose keyboard
+# LED carries a prefix (e.g. apple::kbd_backlight, white:kbd_backlight), the vendored script skips both lines and
+# _keyboard_auto stands in until a re-vendored script matches *kbd_backlight.
+LEDS_CLASS = "/sys/class/leds"
+KEYBOARD_AUTO_LUX = "the ambient light sensor reads lux"
 KEYBOARD_AUTO = "omarchy-brightness-keyboard-auto"
+KEYBOARD_AUTO_AVAILABLE_CMD = [KEYBOARD_AUTO, "--available"]
+KEYBOARD_AUTO_ACTIVE_CMD = ["systemctl", "--user", "is-active", "--quiet", f"{KEYBOARD_AUTO}.service"]
 KEYBOARD_AUTO_AVAILABLE = "ALS and keyboard LED are available"
 KEYBOARD_AUTO_LOOP = "the ALS keyboard loop runs"
 KEYBOARD_AUTO_COMMAND = ["sh", "-c", f"command -v {KEYBOARD_AUTO}"]
@@ -216,25 +222,90 @@ def _boot_check(host: Host, lines: list[tuple[str, str]]) -> list[tuple[str, str
     return lines
 
 
-def _keyboard_auto_missing(host: Host) -> bool:
-    """Neither the command nor its user unit is there; False when either is, or either can't be told."""
-    command = host.run(KEYBOARD_AUTO_COMMAND)
+def _keyboard_auto_state(host: Host) -> tuple[str, str | None]:
+    """Return ('missing', None), ('present', None), or ('timed_out', reason) for omarchy-brightness-keyboard-auto."""
+    try:
+        command = host.run(KEYBOARD_AUTO_COMMAND)
+    except TimedOut as stopped:
+        return "timed_out", f"sh timed out after {stopped.seconds}s"
+    if command.timed_out:
+        return "timed_out", f"sh timed out after {command.timed_out}s"
     if command.returncode not in (1, 127) or command.stdout.strip():
+        return "present", None
+    try:
+        unit = host.run(KEYBOARD_AUTO_UNIT)
+    except TimedOut as stopped:
+        return "timed_out", f"systemctl timed out after {stopped.seconds}s"
+    if unit.timed_out:
+        return "timed_out", f"systemctl timed out after {unit.timed_out}s"
+    if unit.returncode == 0 and unit.stdout.strip() == "not-found":
+        return "missing", None
+    return "present", None
+
+
+def _has_named_kbd_backlight(host: Host) -> bool:
+    """A keyboard backlight LED exists under /sys/class/leds matching *kbd_backlight."""
+    try:
+        leds = host.list_dir(LEDS_CLASS)
+    except OSError:
         return False
-    unit = host.run(KEYBOARD_AUTO_UNIT)
-    return unit.returncode == 0 and unit.stdout.strip() == "not-found"
+    return any(name.endswith("kbd_backlight") for name in leds)
+
+
+def _run_keyboard_auto_check(host: Host, argv: list[str], program: str, label: str, *, fail_on_exit: int | None = None) -> tuple[str, str]:
+    try:
+        run = host.run(argv)
+    except TimedOut as stopped:
+        return TIMED_OUT, f"skip: {program} timed out after {stopped.seconds}s (FAIL - {label})"
+    if run.timed_out:
+        return TIMED_OUT, f"skip: {program} timed out after {run.timed_out}s (FAIL - {label})"
+    if run.returncode == 0:
+        return "PASS", f"ok - {label}"
+    if fail_on_exit is not None and run.returncode != fail_on_exit:
+        detail = (run.stderr.strip().splitlines() or run.stdout.strip().splitlines() or [f"exit {run.returncode}"])[-1]
+        return "SKIP", f"skip: {program} couldn't check {label} ({detail})"
+    return "FAIL", f"FAIL - {label}"
 
 
 def _keyboard_auto(host: Host, found: dict[str, list[tuple[str, str]]]) -> dict[str, list[tuple[str, str]]]:
-    """apple-display-check's lines, with the sensor's availability line skipped rather than failed when the
-    keyboard-auto tool it calls is missing, so the lux reading alone judges input.ambient-light.
-
-    The loop's lines keep their status: a missing tool is only noted there. Only a failed `--available` line is
-    looked into: when it passed, the tool ran.
+    """apple-display-check's lines, adjusted for two cases:
+    - Macs whose keyboard LED uses a prefixed name (apple::kbd_backlight, white:kbd_backlight), which the
+      vendored apple-display-check.sh skips because it tests only /sys/class/leds/kbd_backlight;
+    - Macs where omarchy-brightness-keyboard-auto isn't installed yet, so the lux reading alone judges
+      input.ambient-light while input.auto-keyboard-light fails with the tool's absence noted.
     """
+    if KEYBOARD_AUTO_AVAILABLE not in found and KEYBOARD_AUTO_LOOP not in found:
+        # Stands in for apple-display-check.sh:88; remove once a re-vendored script matches *kbd_backlight.
+        if KEYBOARD_AUTO_LUX not in found or not _has_named_kbd_backlight(host):
+            return found
+        adjusted = dict(found)
+        state, why = _keyboard_auto_state(host)
+        if state == "timed_out":
+            adjusted[KEYBOARD_AUTO_AVAILABLE] = [(TIMED_OUT, f"skip: {why} (FAIL - {KEYBOARD_AUTO_AVAILABLE})")]
+            adjusted[KEYBOARD_AUTO_LOOP] = [(TIMED_OUT, f"skip: {why} (FAIL - {KEYBOARD_AUTO_LOOP})")]
+            return adjusted
+        if state == "missing":
+            adjusted[KEYBOARD_AUTO_LOOP] = [("FAIL", f"FAIL - {KEYBOARD_AUTO_LOOP}"), ("INFO", KEYBOARD_AUTO_MISSING)]
+            return adjusted
+        adjusted[KEYBOARD_AUTO_AVAILABLE] = [_run_keyboard_auto_check(host, KEYBOARD_AUTO_AVAILABLE_CMD, KEYBOARD_AUTO, KEYBOARD_AUTO_AVAILABLE)]
+        adjusted[KEYBOARD_AUTO_LOOP] = [_run_keyboard_auto_check(host, KEYBOARD_AUTO_ACTIVE_CMD, "systemctl", KEYBOARD_AUTO_LOOP, fail_on_exit=3)]
+        return adjusted
     if not any(status == "FAIL" for status, _ in found.get(KEYBOARD_AUTO_AVAILABLE, [])):
         return found
-    if not _keyboard_auto_missing(host):
+    state, why = _keyboard_auto_state(host)
+    if state == "timed_out":
+        adjusted = dict(found)
+        adjusted[KEYBOARD_AUTO_AVAILABLE] = [
+            (TIMED_OUT, f"skip: {why} ({raw})") if status == "FAIL" else (status, raw)
+            for status, raw in found[KEYBOARD_AUTO_AVAILABLE]
+        ]
+        if KEYBOARD_AUTO_LOOP in found:
+            adjusted[KEYBOARD_AUTO_LOOP] = [
+                (TIMED_OUT, f"skip: {why} ({raw})") if status == "FAIL" else (status, raw)
+                for status, raw in found[KEYBOARD_AUTO_LOOP]
+            ]
+        return adjusted
+    if state != "missing":
         return found
     adjusted = dict(found)
     adjusted[KEYBOARD_AUTO_AVAILABLE] = [*(("SKIP", raw) if status == "FAIL" else (status, raw)
