@@ -156,11 +156,68 @@ class GoldenInventoryTest(unittest.TestCase):
             ("apple,t8140-cluster-cpufreq",),
             ("apple,t8122-cluster-cpufreq", "apple,t8112-cluster-cpufreq"),
             ("operating-points-v2-apple-dram",),
+            ("apple,t6041-cluster-pwrgate", "apple,cluster-pwrgate"),
+            ("apple,t6041-cluster-pwrgate",),
+            ("apple,t6041-display-power",),
+            ("apple,t6040-display-power",),
+            ("cache",),
         ):
-            node = Node(compatibles, "okay", "unbound")
-            self.assertTrue(node.unbound_by_design)
-            self.assertFalse(node.unclaimed)
+            with self.subTest(compatibles=compatibles):
+                node = Node(compatibles, "okay", "unbound")
+                self.assertTrue(node.unbound_by_design)
+                self.assertFalse(node.unclaimed)
         self.assertTrue(Node(("apple,t8140-dart",), "okay", "unbound").unclaimed)
+
+    def test_fused_off_auto_managed_pmgr_domains_are_unbound_by_design(self):
+        # On binned SoCs (e.g. 36 GiB J616c), fused-off DRAM channels carry apple,auto-managed
+        # and apple-pmgr-pwrstate intentionally returns -ENODEV; always-on, deferred, or plain
+        # unbound PMGR domains must still report as unclaimed.
+        rec = copy.deepcopy(M2_MAX)
+        rec = edit(rec, NODE_PROPERTIES, lambda s: s + (
+            f"{DT}/power-gate@50282c000/compatible:apple,t6041-cluster-pwrgate\0apple,cluster-pwrgate\0\n"
+            f"{DT}/display-power@502800000/compatible:apple,t6041-display-power\0\n"
+            f"{DT}/l2-cache-cluster0/compatible:cache\0\n"
+            f"{DT}/pmgr@502280000/power-controller@340/compatible:apple,t6041-pmgr-pwrstate\0apple,t8103-pmgr-pwrstate\0\n"
+            f"{DT}/pmgr@502280000/power-controller@348/compatible:apple,t6041-pmgr-pwrstate\0apple,t8103-pmgr-pwrstate\0\n"
+            f"{DT}/pmgr@502280000/power-controller@350/compatible:apple,t6041-pmgr-pwrstate\0apple,t8103-pmgr-pwrstate\0\n"
+            f"{DT}/pmgr@502280000/power-controller@358/compatible:apple,t6041-pmgr-pwrstate\0apple,t8103-pmgr-pwrstate\0\n"
+        ))
+        rec = edit(rec, DEVICES, lambda s: s + (
+            "/sys/devices/platform/50282c000.power-gate/uevent:OF_FULLNAME=/power-gate@50282c000\n"
+            "/sys/devices/platform/502800000.display-power/uevent:OF_FULLNAME=/display-power@502800000\n"
+            "/sys/devices/platform/l2-cache-cluster0/uevent:OF_FULLNAME=/l2-cache-cluster0\n"
+            "/sys/devices/platform/502280000.pmgr/502280000.pmgr:power-controller@340/uevent:OF_FULLNAME=/pmgr@502280000/power-controller@340\n"
+            "/sys/devices/platform/502280000.pmgr/502280000.pmgr:power-controller@348/uevent:OF_FULLNAME=/pmgr@502280000/power-controller@348\n"
+            "/sys/devices/platform/502280000.pmgr/502280000.pmgr:power-controller@350/uevent:OF_FULLNAME=/pmgr@502280000/power-controller@350\n"
+            "/sys/devices/platform/502280000.pmgr/502280000.pmgr:power-controller@358/uevent:OF_FULLNAME=/pmgr@502280000/power-controller@358\n"
+        ))
+        rec.setdefault("regular_files", {}).update({
+            f"{DT}/pmgr@502280000/power-controller@340": ["compatible", "apple,auto-managed", "label", "reg"],
+            f"{DT}/pmgr@502280000/power-controller@348": ["compatible", "apple,auto-managed", "apple,always-on", "label", "reg"],
+            f"{DT}/pmgr@502280000/power-controller@350": ["compatible", "label", "reg"],
+            f"{DT}/pmgr@502280000/power-controller@358": ["compatible", "apple,auto-managed", "label", "reg"],
+        })
+        answer(rec, inventory.DEFERRED, stdout="502280000.pmgr:power-controller@358\tplatform: wait for supplier foo\n", returncode=0)
+
+        _, _, report = run(rec)
+
+        unclaimed = {e["compatible"]: e for e in report["inventory"]["unclaimed"]}
+        self.assertNotIn("apple,t6041-cluster-pwrgate", unclaimed)
+        self.assertNotIn("apple,t6041-display-power", unclaimed)
+        self.assertNotIn("cache", unclaimed)
+        # @340 is fused-off auto-managed (unbound by design); @348 (always-on), @350 (not auto-managed),
+        # and @358 (deferred) must all stay unclaimed (count == 3).
+        self.assertEqual(unclaimed["apple,t6041-pmgr-pwrstate"]["count"], 3)
+        self.assertEqual(errors(SCHEMA, report), [])
+
+        # When devices_deferred cannot be read, we cannot tell whether an auto-managed PMGR
+        # domain is waiting for a supplier, so @340 must stay unclaimed too (count == 4).
+        rec_no_defer = copy.deepcopy(rec)
+        answer(rec_no_defer, inventory.DEFERRED, stdout="", stderr="sudo: a password is required\n", returncode=1)
+        _, _, report_no_defer = run(rec_no_defer)
+        unclaimed_no_defer = {e["compatible"]: e for e in report_no_defer["inventory"]["unclaimed"]}
+        self.assertEqual(unclaimed_no_defer["apple,t6041-pmgr-pwrstate"]["count"], 4)
+        self.assertEqual(errors(SCHEMA, report_no_defer), [])
 
     def test_the_sep_is_unclaimed_only_when_the_kernel_has_no_on_request_module_for_it(self):
         # apple-sep has no module alias: Omarchy loads it when Touch ID is turned on (the Touch ID section checks it).
