@@ -505,12 +505,14 @@ func neuralEngine(s *session, ctx context.Context) map[string]outcome {
 		Model     string  `json:"model_sha256"`
 	}
 	if err != nil || json.Unmarshal([]byte(lastLine(out)), &j) != nil || j.Model != want {
+		fmt.Fprintf(s.log, "neural-engine: err=%v want_sha=%s got_sha=%s\n", err, want, j.Model)
 		return all([]string{id}, because(Error))
 	}
 	if j.Placement != "neural_engine" {
 		return all([]string{id}, because(FellBack))
 	}
 	if j.Value <= 0 {
+		fmt.Fprintf(s.log, "neural-engine: non-positive value=%v\n", j.Value)
 		return all([]string{id}, because(Error))
 	}
 	return map[string]outcome{id: measured(j.Value)}
@@ -555,6 +557,16 @@ func (s *session) llama(ctx context.Context, prompt, gen, gpuLayers int) ([]llam
 	return tests, a, b, nil
 }
 
+func hasMetalBackend(backends string) bool {
+	for _, b := range strings.Split(backends, ",") {
+		switch strings.TrimSpace(b) {
+		case "Metal", "MTL":
+			return true
+		}
+	}
+	return strings.Contains(backends, "Metal")
+}
+
 func llamaGPU(s *session, ctx context.Context) map[string]outcome {
 	ids := []string{"llama-prompt-gpu", "llama-gen-gpu"}
 	prompt := int(s.setting(ids[0], "prompt_tokens", 512))
@@ -568,7 +580,7 @@ func llamaGPU(s *session, ctx context.Context) map[string]outcome {
 	}
 	res := map[string]outcome{}
 	for _, t := range tests {
-		if !strings.Contains(t.Backends, "Metal") {
+		if !hasMetalBackend(t.Backends) {
 			return all(ids, because(FellBack))
 		}
 		o := outcome{value: t.TS, spread: spread(t.TSDev)}

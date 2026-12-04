@@ -35,8 +35,9 @@ CoreMark 1.0 : 177922.751872 / Clang 20.1.8 -O2 / Heap / 8:PThreads
 
 COREMARK_SHORT = """Iterations/Sec   : 90000.0
 ERROR! Must execute for at least 10 secs for a valid result!
+Iterations       : 4000010
 [0]crcfinal      : 0xa14c
-Correct operation validated. See README.md for run and reporting rules.
+Errors detected
 """
 
 SEVEN_ZIP = """

@@ -129,3 +129,45 @@ func TestTheRunnerSaysWhatABootShowed(t *testing.T) {
 		t.Errorf("logged %q", logged)
 	}
 }
+
+func TestAttendanceRetriesUntilServerReachable(t *testing.T) {
+	attempts := 0
+	var said []api.MacOSAttendance
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts < 3 {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		var a api.MacOSAttendance
+		json.NewDecoder(r.Body).Decode(&a)
+		said = append(said, a)
+		w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	r := &Runner{Config: Config{Server: srv.URL, Secret: "mos_secret", GUIUser: "ada"}}
+	if _, err := r.Attendance(context.Background(), fakeSeat(time.Second, true, "ada", "", "ada"), AttendanceWait); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if attempts != 3 || len(said) != 1 || said[0].Unattended {
+		t.Fatalf("attempts=%d said=%+v", attempts, said)
+	}
+}
+
+func TestHasMetalBackend(t *testing.T) {
+	for _, tc := range []struct {
+		backends string
+		want     bool
+	}{
+		{"Metal,BLAS", true},
+		{"MTL,BLAS", true},
+		{"MTL", true},
+		{"BLAS, MTL", true},
+		{"CPU,BLAS", false},
+		{"", false},
+	} {
+		if got := hasMetalBackend(tc.backends); got != tc.want {
+			t.Errorf("hasMetalBackend(%q) = %v, want %v", tc.backends, got, tc.want)
+		}
+	}
+}

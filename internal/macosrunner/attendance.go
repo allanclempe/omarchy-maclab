@@ -37,10 +37,12 @@ import (
 // logged in before the first look, nobody at the console within the wait)
 // tells the lab nothing.
 const (
-	bootWindow       = 3 * time.Minute
-	loginWindowGrace = 5 * time.Second
-	AttendanceWait   = 10 * time.Minute
-	consoleLook      = time.Second
+	bootWindow          = 3 * time.Minute
+	loginWindowGrace    = 5 * time.Second
+	AttendanceWait      = 10 * time.Minute
+	consoleLook         = time.Second
+	attendancePostWait  = 2 * time.Minute
+	attendancePostRetry = 5 * time.Second
 )
 
 // Seat is what the check reads of the Mac.
@@ -198,5 +200,13 @@ func (r *Runner) Attendance(ctx context.Context, seat Seat, wait time.Duration) 
 		word = api.MacOSUnattended
 	}
 	r.say("an %s Mac: %s", word, a.Why)
-	return a, call(ctx, r.client(), http.MethodPost, r.url("/api/macos/runner/attendance"), r.Config.Secret, api.MacOSAttendance{Unattended: a.Unattended}, nil)
+	deadline := seat.Now().Add(attendancePostWait)
+	for {
+		err := call(ctx, r.client(), http.MethodPost, r.url("/api/macos/runner/attendance"), r.Config.Secret, api.MacOSAttendance{Unattended: a.Unattended}, nil)
+		if err == nil || ctx.Err() != nil || !seat.Now().Before(deadline) {
+			return a, err
+		}
+		r.say("telling the lab whether this Mac is %s (retrying): %v", word, err)
+		seat.Sleep(ctx, attendancePostRetry)
+	}
 }
