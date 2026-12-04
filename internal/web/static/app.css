@@ -1253,3 +1253,194 @@ th.perf-current { box-shadow: inset 0 2px 0 var(--green); }
   .perf-table td:first-child, .perf-metrics td:first-child { min-width: 10.5rem; }
   .perf-metrics th, .perf-metrics td { min-width: 7rem; }
 }
+
+/* availability window editor */
+
+.avail-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.65rem;
+}
+
+.avail-disclosure {
+  margin-top: 0.4rem;
+}
+
+.avail-trigger {
+  background: var(--storm);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--fg-dim);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.85em;
+  font-weight: 500;
+  gap: 0.35rem;
+  list-style: none;
+  padding: 0.25rem 0.65rem;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
+}
+
+.avail-trigger::-webkit-details-marker { display: none; }
+.avail-trigger::after { color: var(--comment); content: "▸"; font-size: 0.8em; }
+.avail-disclosure[open] > .avail-trigger::after { content: "▾"; }
+.avail-trigger:hover { border-color: #3a4256; color: var(--white); }
+
+.avail-form {
+  background: var(--deep);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  margin-top: 0.55rem;
+  max-width: 30rem;
+  padding: 0.85rem 1rem;
+}
+
+.avail-mode, .avail-days {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.avail-mode {
+  background: var(--night);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(4.75rem, 1fr));
+  padding: 3px;
+  width: fit-content;
+}
+
+.avail-mode label {
+  border-radius: calc(var(--radius) - 2px);
+  color: var(--comment);
+  cursor: pointer;
+  font-size: 0.88em;
+  font-weight: 500;
+  padding: 0.3rem 0.75rem;
+  text-align: center;
+  transition: background var(--transition), color var(--transition);
+  user-select: none;
+}
+
+.avail-mode label:hover { color: var(--text); }
+
+.avail-mode input:checked + label {
+  background: var(--storm);
+  box-shadow: inset 0 0 0 1px #363e52;
+  color: var(--white);
+}
+
+.avail-mode input:focus-visible + label {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.avail-custom {
+  display: none;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.avail-form:has(input[name="mode"][value="custom"]:checked) .avail-custom {
+  display: flex;
+}
+
+.avail-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.avail-days label {
+  background: var(--night);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--comment);
+  cursor: pointer;
+  font-size: 0.85em;
+  font-weight: 500;
+  min-width: 2.85rem;
+  padding: 0.3rem 0.45rem;
+  text-align: center;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
+  user-select: none;
+}
+
+.avail-days label:hover { border-color: #3a4256; color: var(--text); }
+
+.avail-days input:checked + label {
+  background: rgb(158 206 106 / 0.14);
+  border-color: rgb(158 206 106 / 0.55);
+  color: var(--white);
+}
+
+.avail-days input:checked + label::before {
+  content: "✓ ";
+  font-size: 0.85em;
+}
+
+.avail-note {
+  font-size: 0.84em;
+  margin: 0;
+}
+
+@media (forced-colors: active) {
+  .avail-mode input:checked + label,
+  .avail-days input:checked + label {
+    background: Highlight;
+    border-color: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+}
+
+.avail-days input:focus-visible + label {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.avail-times {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.85rem;
+}
+
+.avail-time {
+  align-items: center;
+  color: var(--comment);
+  display: inline-flex;
+  font-size: 0.88em;
+  gap: 0.4rem;
+}
+
+.avail-time input[type="time"] {
+  background: var(--night);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--white);
+  color-scheme: dark;
+  font-family: var(--mono);
+  font-size: 0.95em;
+  padding: 0.3rem 0.5rem;
+}
+
+.avail-time input[type="time"]:focus-visible {
+  border-color: var(--green);
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
+.avail-zone { font-size: 0.82em; }
+
+.avail-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}

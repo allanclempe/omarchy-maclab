@@ -62,15 +62,9 @@
 <dt>State</dt><dd>{{.Mac.State}}{{if .Facts.Reason}} <span class="dim">{{.Facts.Reason}}</span>{{end}}{{if .Facts.Queued}} <span class="dim">{{.Facts.Queued}} queued</span>{{end}}</dd>
 <dt>Access level</dt><dd>{{.Facts.AccessLevel}}{{if not .Facts.Volunteers}} <span class="dim">a Lab-owned Mac</span>{{end}}</dd>
 {{- if .Facts.Volunteers}}
-<dt>Availability window</dt><dd>{{.Facts.Window}}{{if .Facts.WindowPending}}<br>{{.Facts.WindowPending}} <span class="dim">pending until the Mac checks in</span>{{end}}
-{{- if .Admin}}
-<div class="controls" id="admin-window-override">
-<form class="inline" method="post" action="{{href (print .Path "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="device_id" value="{{.Facts.DeviceID}}"><label class="dim">days <input type="text" name="days" placeholder="mon-fri" size="7" required></label> <label class="dim">from <input type="text" name="from" placeholder="19:00" size="5" required></label> <label class="dim">to <input type="text" name="to" placeholder="07:00" size="5" required></label>{{if .Facts.WindowRules}} <label class="dim"><input type="checkbox" name="replace" value="yes" checked> replace schedule</label>{{end}} <button class="button button-small" type="submit">{{if .Facts.WindowRules}}Set window{{else}}Add a window{{end}}</button></form>
-{{if not .Facts.WindowHasAlways}}<form class="inline" method="post" action="{{href (print .Path "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="device_id" value="{{.Facts.DeviceID}}"><input type="hidden" name="always" value="yes"><input type="hidden" name="replace" value="yes"><button class="button button-small button-plain" type="submit">Always</button></form>
-{{end}}{{if .Facts.SitePaused}}<form class="inline" method="post" action="{{href (print .Path "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="device_id" value="{{.Facts.DeviceID}}"><input type="hidden" name="resume" value="yes"><button class="button button-small button-plain" type="submit">Clear site Pause</button></form>
-{{end}}{{$macPath := .Path}}{{$devID := .Facts.DeviceID}}{{range .Facts.WindowRules}}<form class="inline" method="post" action="{{href (print $macPath "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="device_id" value="{{$devID}}"><input type="hidden" name="remove" value="{{.}}"><button class="button button-small button-plain" type="submit">Remove {{.}}</button></form>
-{{end}}<p class="dim">Admin override: sets this Mac's weekly Availability window{{if .Facts.WindowZone}} ({{.Facts.WindowZone}}){{end}}, taken at its next check-in. Audited in the Mac's record, the Lab group and Agents.</p>
-</div>
+<dt>Availability window</dt><dd><div class="avail-row"><span>{{.Facts.Window}}</span>{{if .Facts.WindowPending}}<span class="dim">({{.Facts.WindowPending}} pending)</span>{{end}}{{if and .Admin .Facts.SitePaused}}<form class="inline" method="post" action="{{href (print .Path "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="device_id" value="{{.Facts.DeviceID}}"><input type="hidden" name="resume" value="yes"><button class="button button-small button-plain" type="submit">Resume</button></form>{{end}}</div>
+{{- if and .Admin .Facts.Availability}}
+{{template "availability_editor" (.Facts.Availability.WithCSRF $.Viewer.CSRF)}}
 {{- end}}</dd>
 <dt>Performance</dt><dd>{{.Facts.Counted}}
 {{- if .Maintainer}}

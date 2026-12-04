@@ -65,11 +65,8 @@
 </div>
 {{end}}
 <div class="controls" id="window-{{.Name}}">
-<form class="inline" method="post" action="{{href (print "/my-macs/" .Name "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><label class="dim">days <input type="text" name="days" placeholder="mon-fri" size="7" required></label> <label class="dim">from <input type="text" name="from" placeholder="19:00" size="5" required></label> <label class="dim">to <input type="text" name="to" placeholder="07:00" size="5" required></label>{{if .HasAlways}} <label class="dim"><input type="checkbox" name="replace_always" value="yes" checked> replace always</label>{{end}} <button class="button button-small" type="submit">{{if .HasAlways}}Set window{{else}}Add a window{{end}}</button></form>
-{{if not .HasAlways}}<form class="inline" method="post" action="{{href (print "/my-macs/" .Name "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="always" value="yes"><button class="button button-small button-plain" type="submit">Always</button></form>
-{{end}}{{range .Rules}}<form class="inline" method="post" action="{{href (print "/my-macs/" $card.Name "/window")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="remove" value="{{.}}"><button class="button button-small button-plain" type="submit">Remove {{.}}</button></form>
-{{end}}<p class="dim">The weekly window: days like mon-fri, sat or sun, and times in the Mac's own clock{{if .Zone}} ({{.Zone}}){{end}}, 19:00 to 07:00 crossing midnight, 00:00 to 24:00 a whole day; Always is every hour. The Mac takes a change when it next checks in, and a change made at the Mac since wins.</p>
-<p class="dim">Otherwise the site only takes away, and gives back only what it took. Pause and Limit stop a job that is running and end a Lease. A time is the Mac's own{{if .Zone}} ({{.Zone}}){{end}}; with none, Pause holds until you Resume.</p>
+{{template "availability_editor" (.Availability.WithCSRF $.Viewer.CSRF)}}
+<p class="dim">Times are in the Mac's local clock{{if .Zone}} ({{.Zone}}){{end}} and take effect at its next check-in. Pause and Limit stop a running job and end any Lease.</p>
 </div>
 <h3>jobs</h3>
 <div id="jobs-{{.Name}}">

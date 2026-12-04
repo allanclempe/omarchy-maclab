@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -270,12 +271,12 @@ func TestAdminOverridesVolunteerWindowFromMacPageAndAPI(t *testing.T) {
 	if r := ravi.post(macWindowPath, "device_id", devID, "always", "yes"); r.Code != http.StatusNotFound {
 		t.Fatalf("non-Admin Maintainer posted %s: %d", macWindowPath, r.Code)
 	}
-	// Overview shows the override controls to the Admin, not to a non-Admin Maintainer.
-	if page := owner.macPage("shelf-mac", ""); !strings.Contains(page, `id="admin-window-override"`) {
-		t.Fatalf("Admin Mac page lacks override controls")
+	// Overview shows the availability editor to the Admin, not to a non-Admin Maintainer.
+	if page := owner.macPage("shelf-mac", ""); !strings.Contains(page, `id="mac-shelf-mac-editor"`) {
+		t.Fatalf("Admin Mac page lacks availability editor")
 	}
-	if page := ravi.macPage("shelf-mac", ""); strings.Contains(page, `id="admin-window-override"`) {
-		t.Fatalf("non-Admin Maintainer Mac page shows override controls")
+	if page := ravi.macPage("shelf-mac", ""); strings.Contains(page, `id="mac-shelf-mac-editor"`) {
+		t.Fatalf("non-Admin Maintainer Mac page shows availability editor")
 	}
 
 	// Stale or missing device_id on the Admin form is refused with 409.
@@ -400,5 +401,73 @@ func TestAdminOverridesVolunteerWindowFromMacPageAndAPI(t *testing.T) {
 	}
 	if r := post("lab-m1", owners, api.WindowChange{Add: "always"}); r.Code != http.StatusNotFound {
 		t.Errorf("Admin window override on Lab-owned Mac API: %d", r.Code)
+	}
+}
+
+// The unified Always / Custom / Closed availability editor works for both
+// Admins on the Mac page and Volunteers on My Macs, and Always displays as
+// "Always (24/7)" rather than a cutoff timestamp.
+func TestUnifiedAvailabilityModeFormAndAlwaysDisplay(t *testing.T) {
+	w := newWindowFromSite(t)
+	l := w.l
+	owner := l.signedIn(ownerID)
+	devID := w.v.snapshot().ID
+
+	// Admin sets Custom schedule with non-contiguous day pills (Mon-Wed + Fri).
+	form := url.Values{
+		"csrf_token": {owner.csrf()},
+		"device_id":  {devID},
+		"mode":       {"custom"},
+		"day":        {"mon", "tue", "wed", "fri"},
+		"from":       {"19:00"},
+		"to":         {"07:00"},
+	}
+	if r := owner.write("POST", "/macs/shelf-mac/window", form.Encode(), "Content-Type", "application/x-www-form-urlencoded"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Admin custom mode: %d %s", r.Code, r.Body)
+	}
+	if got := w.wanted(); len(got) != 2 || got[0] != "mon-wed 19:00-07:00" || got[1] != "fri 19:00-07:00" {
+		t.Fatalf("Admin custom mode wanted %v, want [mon-wed 19:00-07:00 fri 19:00-07:00]", got)
+	}
+
+	// Admin sets Always and Mac adopts it; Mac page displays "Always (24/7)".
+	if r := owner.post("/macs/shelf-mac/window", "device_id", devID, "mode", "always"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Admin always mode: %d %s", r.Code, r.Body)
+	}
+	if got := w.holds(l.clock.Now(), "always"); got != nil {
+		t.Fatalf("labd still wants %v after Mac adopted always", rulesOf(got))
+	}
+	if page := owner.macPage("shelf-mac", ""); !strings.Contains(page, "Always (24/7)") {
+		t.Errorf("Mac page with always schedule does not show Always (24/7)")
+	}
+
+	// Volunteer sets Closed via mode=closed on My Macs (explicit empty WindowWanted).
+	if r := w.grace.post("/my-macs/shelf-mac/window", "mode", "closed"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Volunteer closed mode: %d %s", r.Code, r.Body)
+	}
+	if d := w.v.snapshot(); d.WindowWanted == nil || len(d.WindowWanted.Rules) != 0 {
+		t.Errorf("after Volunteer closed mode: WindowWanted = %+v, want non-nil empty rules", d.WindowWanted)
+	}
+
+	// Full-day custom window (00:00 to 00:00) round-trips as 00:00-24:00.
+	satForm := url.Values{
+		"csrf_token": {w.grace.csrf()},
+		"mode":       {"custom"},
+		"day":        {"sat"},
+		"from":       {"00:00"},
+		"to":         {"00:00"},
+	}
+	if r := w.grace.write("POST", "/my-macs/shelf-mac/window", satForm.Encode(), "Content-Type", "application/x-www-form-urlencoded"); r.Code != http.StatusSeeOther {
+		t.Fatalf("Volunteer full-day custom mode: %d %s", r.Code, r.Body)
+	}
+	if got := w.wanted(); len(got) != 1 || got[0] != "sat 00:00-24:00" {
+		t.Errorf("full-day custom mode wanted %v, want [sat 00:00-24:00]", got)
+	}
+
+	// Custom mode with no days or unknown day is refused with 422.
+	if r := w.grace.post("/my-macs/shelf-mac/window", "mode", "custom", "from", "19:00", "to", "07:00"); r.Code != http.StatusUnprocessableEntity {
+		t.Errorf("custom mode with no days: %d, want 422", r.Code)
+	}
+	if r := w.grace.post("/my-macs/shelf-mac/window", "mode", "custom", "day", "funday", "from", "19:00", "to", "07:00"); r.Code != http.StatusUnprocessableEntity {
+		t.Errorf("custom mode with unknown day: %d, want 422", r.Code)
 	}
 }

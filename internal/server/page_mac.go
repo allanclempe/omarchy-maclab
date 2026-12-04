@@ -91,14 +91,11 @@ type macFacts struct {
 	// headline, and why; Marked is a Maintainer's mark on it.
 	Counted string
 	Marked  bool
-	// WindowRules, WindowPending, WindowZone, WindowHasAlways, DeviceID and
-	// SitePaused drive the Admin's Availability window override controls on Overview.
-	DeviceID        string
-	WindowRules     []string
-	WindowPending   string
-	WindowZone      string
-	WindowHasAlways bool
-	SitePaused      bool
+	// Availability drives the Admin's Availability window editor on Overview.
+	DeviceID     string
+	WindowPending string
+	SitePaused   bool
+	Availability *availabilityEditor
 }
 
 type macJobRow struct {
@@ -216,6 +213,12 @@ func (s *Server) pMacWindow(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.PostFormValue("resume") != "" {
 		err = s.resumeMacOpts(v, *p, true, wantID)
+	} else if rules, ok, parseErr := parseAvailabilityForm(r); ok {
+		if parseErr != nil {
+			err = parseErr
+		} else {
+			err = s.setWindowRules(v, *p, true, wantID, rules, false)
+		}
 	} else {
 		var c api.WindowChange
 		switch {
@@ -306,23 +309,30 @@ func (s *Server) macFacts(v *dev, d DeviceView) macFacts {
 			f.AccessLevel = "Qualification (limited by its Volunteer on the site; Full on the Mac)"
 		}
 		f.DeviceID = d.ID
-		f.WindowRules, f.WindowPending = cardRules(d.Device)
-		f.WindowHasAlways = slices.Contains(f.WindowRules, "always")
-		if d.Window != nil {
-			f.WindowZone = d.Window.Zone
-		}
+		_, f.WindowPending = cardRules(d.Device)
 		f.SitePaused = d.SitePause != nil && d.SitePause.Active(s.now())
+		f.Availability = availabilityEditorFor("mac-"+d.Name, "/macs/"+url.PathEscape(d.Name)+"/window", "", d.ID, d.Device)
 		v.mu.Lock()
-		until := v.openUntilLocked()
+		settings, st := v.windowStateLocked()
 		v.mu.Unlock()
-		f.Window = "closed"
+		sched := settings.Schedule()
 		switch {
-		case d.SitePause != nil && d.SitePause.Active(s.now()) && d.SitePause.Until.IsZero():
-			f.Window = "Paused by its Volunteer until they resume it"
-		case d.SitePause != nil && d.SitePause.Active(s.now()):
-			f.Window = "Paused by its Volunteer until " + when(d.SitePause.Until)
-		case !until.IsZero():
-			f.Window = "open until " + when(until)
+		case f.SitePaused && d.SitePause.Until.IsZero():
+			f.Window = "Paused until resumed"
+		case f.SitePaused:
+			f.Window = "Paused until " + when(d.SitePause.Until)
+		case st.Always:
+			f.Window = "Always (24/7)"
+		case st.Open && sched != "":
+			f.Window = sched + " · open until " + when(st.End)
+		case st.Open:
+			f.Window = "open until " + when(st.End)
+		case !st.Next.IsZero() && sched != "":
+			f.Window = sched + " · closed until " + when(st.Next)
+		case !st.Next.IsZero():
+			f.Window = "closed until " + when(st.Next)
+		default:
+			f.Window = "closed"
 		}
 	}
 	return f

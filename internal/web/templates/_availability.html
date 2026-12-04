@@ -1,0 +1,38 @@
+{{define "availability_editor" -}}
+<details class="avail-disclosure" id="{{.ID}}-editor">
+<summary class="avail-trigger">Edit</summary>
+<form class="avail-form" method="post" action="{{href .Action}}" aria-label="Availability schedule">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+{{- if .DeviceID}}<input type="hidden" name="device_id" value="{{.DeviceID}}">{{end}}
+<fieldset class="avail-mode">
+<legend class="visually-hidden">Availability mode</legend>
+<input class="visually-hidden" type="radio" id="{{.ID}}-mode-always" name="mode" value="always"{{if eq .Mode "always"}} checked{{end}}>
+<label for="{{.ID}}-mode-always">Always</label>
+<input class="visually-hidden" type="radio" id="{{.ID}}-mode-custom" name="mode" value="custom"{{if eq .Mode "custom"}} checked{{end}}>
+<label for="{{.ID}}-mode-custom">Custom</label>
+<input class="visually-hidden" type="radio" id="{{.ID}}-mode-closed" name="mode" value="closed"{{if eq .Mode "closed"}} checked{{end}}>
+<label for="{{.ID}}-mode-closed">Closed</label>
+</fieldset>
+<div class="avail-custom">
+{{- if .MixedHours}}
+<p class="dim avail-note">Current schedule has multiple time ranges ({{.CurrentSchedule}}); saving Custom replaces all of them with one time range.</p>
+{{- end}}
+<fieldset class="avail-days">
+<legend class="visually-hidden">Days</legend>
+{{- range .Days}}
+<input class="visually-hidden" type="checkbox" id="{{$.ID}}-day-{{.Value}}" name="day" value="{{.Value}}"{{if .Checked}} checked{{end}}>
+<label for="{{$.ID}}-day-{{.Value}}">{{.Label}}</label>
+{{- end}}
+</fieldset>
+<div class="avail-times">
+<label class="avail-time" for="{{.ID}}-from"><span>From</span><input id="{{.ID}}-from" type="time" name="from" value="{{.From}}"></label>
+<label class="avail-time" for="{{.ID}}-to"><span>To</span><input id="{{.ID}}-to" type="time" name="to" value="{{.To}}"></label>
+{{- if .Zone}}<span class="avail-zone dim">{{.Zone}}</span>{{end}}
+</div>
+</div>
+<div class="avail-actions">
+<button class="button button-small" type="submit">Save</button>
+</div>
+</form>
+</details>
+{{- end}}
