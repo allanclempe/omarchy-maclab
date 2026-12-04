@@ -117,11 +117,20 @@ func (s *Server) pPauseMac(w http.ResponseWriter, r *http.Request) {
 	s.controlDone(w, r, v, s.pauseMac(v, *PersonOf(r), until))
 }
 
-// pWindowMac adds a weekly window, days and a from and to time, or always,
-// or removes one: what the card's window form posts.
+// pWindowMac sets the Mac's weekly availability from My Macs: either the
+// unified Always / Custom / Closed editor (mode=...) or the legacy single-rule
+// add/remove form.
 func (s *Server) pWindowMac(w http.ResponseWriter, r *http.Request) {
 	v := s.myMac(w, r)
 	if v == nil {
+		return
+	}
+	if rules, ok, parseErr := parseAvailabilityForm(r); ok {
+		if parseErr != nil {
+			s.controlDone(w, r, v, parseErr)
+			return
+		}
+		s.controlDone(w, r, v, s.setWindowRules(v, *PersonOf(r), false, "", rules, false))
 		return
 	}
 	var c api.WindowChange

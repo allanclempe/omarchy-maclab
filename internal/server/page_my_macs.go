@@ -82,6 +82,7 @@ type macCard struct {
 	Rules                  []string
 	HasAlways              bool
 	Pending                string
+	Availability           *availabilityEditor
 	// PausedHere and Limited are what the site took and can give back.
 	PausedHere, Limited bool
 	AccessLevel         string
@@ -282,6 +283,7 @@ func (s *Server) macCard(v *dev, p Person) macCard {
 	c.Schedule, c.Zone, c.Window, c.PausedHere = s.cardWindow(v)
 	c.Rules, c.Pending = cardRules(d.Device)
 	c.HasAlways = slices.Contains(c.Rules, "always")
+	c.Availability = availabilityEditorFor("my-"+d.Name, "/my-macs/"+url.PathEscape(d.Name)+"/window", "", "", d.Device)
 
 	jobs, err := s.store.jobs(d.Name, 1000, false)
 	if err != nil {

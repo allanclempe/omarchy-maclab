@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
@@ -237,8 +238,12 @@ func (s *Server) changeWindowOpts(v *dev, by Person, add, replaceAlways, replace
 }
 
 func (s *Server) replaceWindowRules(v *dev, by Person, wantDeviceID string, next []window.Rule) error {
+	return s.setWindowRules(v, by, true, wantDeviceID, next, true)
+}
+
+func (s *Server) setWindowRules(v *dev, by Person, asAdmin bool, wantDeviceID string, next []window.Rule, conflictIfUnchanged bool) error {
 	v.mu.Lock()
-	override, err := s.canChangeWindowLocked(v, by, true, wantDeviceID)
+	override, err := s.canChangeWindowLocked(v, by, asAdmin, wantDeviceID)
 	if err != nil {
 		v.mu.Unlock()
 		return err
@@ -252,7 +257,10 @@ func (s *Server) replaceWindowRules(v *dev, by Person, wantDeviceID string, next
 	}
 	if (window.Settings{Rules: current}).Schedule() == (window.Settings{Rules: next}).Schedule() {
 		v.mu.Unlock()
-		return refuse(http.StatusConflict, "This Mac already has that weekly Availability window.")
+		if conflictIfUnchanged {
+			return refuse(http.StatusConflict, "This Mac already has that weekly Availability window.")
+		}
+		return nil
 	}
 	if next == nil {
 		next = []window.Rule{}
@@ -262,7 +270,14 @@ func (s *Server) replaceWindowRules(v *dev, by Person, wantDeviceID string, next
 	if words == "" {
 		words = "none"
 	}
-	v.said(macWindow, fmt.Sprintf("Admin @%s overrode its weekly Availability window: %s", by.Handle, words))
+	switch {
+	case override:
+		v.said(macWindow, fmt.Sprintf("Admin @%s set its weekly Availability window: %s", by.Handle, words))
+	case words == "none":
+		v.said(macWindow, "its Volunteer removed its weekly Availability window on My Macs")
+	default:
+		v.said(macWindow, "its Volunteer set its weekly Availability window on My Macs: "+words)
+	}
 	name := v.d.Name
 	v.saveLocked()
 	v.publishLocked()
@@ -273,6 +288,181 @@ func (s *Server) replaceWindowRules(v *dev, by Person, wantDeviceID string, next
 	}
 	v.mu.Unlock()
 	return nil
+}
+
+type availabilityDay struct {
+	Value, Label string
+	Weekday      time.Weekday
+	Checked      bool
+}
+
+var weekDays = []availabilityDay{
+	{Value: "mon", Label: "Mon", Weekday: time.Monday},
+	{Value: "tue", Label: "Tue", Weekday: time.Tuesday},
+	{Value: "wed", Label: "Wed", Weekday: time.Wednesday},
+	{Value: "thu", Label: "Thu", Weekday: time.Thursday},
+	{Value: "fri", Label: "Fri", Weekday: time.Friday},
+	{Value: "sat", Label: "Sat", Weekday: time.Saturday},
+	{Value: "sun", Label: "Sun", Weekday: time.Sunday},
+}
+
+// availabilityEditor drives the shared Always / Custom / Closed availability
+// editor partial rendered on both My Macs (Volunteer) and a Mac's page (Admin).
+type availabilityEditor struct {
+	ID, Action, CSRF, DeviceID string
+	Mode, From, To, Zone       string
+	MixedHours                 bool
+	CurrentSchedule            string
+	Days                       []availabilityDay
+}
+
+// WithCSRF returns a shallow copy carrying the request's CSRF token for rendering.
+func (e *availabilityEditor) WithCSRF(csrf string) *availabilityEditor {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	cp.CSRF = csrf
+	return &cp
+}
+
+func formatMinutesForInput(m int) string {
+	if m == 24*60 {
+		return "00:00"
+	}
+	return fmt.Sprintf("%02d:%02d", m/60, m%60)
+}
+
+func ruleCoversWeekday(r window.Rule, wd time.Weekday) bool {
+	if r.First <= r.Last {
+		return wd >= r.First && wd <= r.Last
+	}
+	// Wrap around Sunday -> Monday (e.g. fri-mon).
+	return wd >= r.First || wd <= r.Last
+}
+
+func availabilityEditorFor(idPrefix, action, csrf, deviceID string, d api.Device) *availabilityEditor {
+	var rs []window.Rule
+	switch {
+	case d.WindowWanted != nil:
+		rs = d.WindowWanted.Rules
+	case d.Window != nil:
+		rs = d.Window.Rules
+	}
+	ed := &availabilityEditor{
+		ID:       idPrefix,
+		Action:   action,
+		CSRF:     csrf,
+		DeviceID: deviceID,
+		From:     "19:00",
+		To:       "07:00",
+		Days:     slices.Clone(weekDays),
+	}
+	if d.Window != nil {
+		ed.Zone = d.Window.Zone
+	}
+	switch {
+	case len(rs) == 0:
+		ed.Mode = "closed"
+		for i := 0; i < 5; i++ {
+			ed.Days[i].Checked = true
+		}
+	case slices.Contains(rs, window.Always):
+		ed.Mode = "always"
+		for i := 0; i < 5; i++ {
+			ed.Days[i].Checked = true
+		}
+	default:
+		ed.Mode = "custom"
+		ed.From = formatMinutesForInput(rs[0].Start)
+		ed.To = formatMinutesForInput(rs[0].End)
+		for _, r := range rs[1:] {
+			if r.Start != rs[0].Start || r.End != rs[0].End {
+				ed.MixedHours = true
+				ed.CurrentSchedule = (window.Settings{Rules: rs}).Schedule()
+				break
+			}
+		}
+		for i := range ed.Days {
+			for _, r := range rs {
+				if r.Start == rs[0].Start && r.End == rs[0].End && ruleCoversWeekday(r, ed.Days[i].Weekday) {
+					ed.Days[i].Checked = true
+					break
+				}
+			}
+		}
+	}
+	return ed
+}
+
+// parseAvailabilityForm reads the Always / Custom / Closed editor submission.
+// ok is false when the form did not include a "mode" field (legacy form posts).
+func parseAvailabilityForm(r *http.Request) (rules []window.Rule, ok bool, err error) {
+	mode := r.PostFormValue("mode")
+	if mode == "" {
+		return nil, false, nil
+	}
+	switch mode {
+	case "always":
+		return []window.Rule{window.Always}, true, nil
+	case "closed":
+		return []window.Rule{}, true, nil
+	case "custom":
+		_ = r.ParseForm()
+		dayIndex := map[string]int{}
+		for i, wd := range weekDays {
+			dayIndex[wd.Value] = i
+		}
+		var sel [7]bool
+		anyDay := false
+		for _, v := range r.PostForm["day"] {
+			key := strings.ToLower(strings.TrimSpace(v))
+			idx, known := dayIndex[key]
+			if !known {
+				return nil, true, refuse(http.StatusUnprocessableEntity, "Unknown day %q.", v)
+			}
+			sel[idx] = true
+			anyDay = true
+		}
+		if !anyDay {
+			return nil, true, refuse(http.StatusUnprocessableEntity, "Pick at least one day, or choose Closed.")
+		}
+		from := strings.TrimSpace(r.PostFormValue("from"))
+		to := strings.TrimSpace(r.PostFormValue("to"))
+		if from == "" || to == "" {
+			return nil, true, refuse(http.StatusUnprocessableEntity, "Choose both a start and end time.")
+		}
+		if from == "00:00" && to == "00:00" {
+			to = "24:00"
+		} else if from == to {
+			return nil, true, refuse(http.StatusUnprocessableEntity, "Start and end times can't be the same; use 00:00 to 00:00 for a full day or choose Always.")
+		}
+		// Group contiguous selected days into compact ranges (e.g. mon-fri).
+		var out []window.Rule
+		for i := 0; i < 7; {
+			if !sel[i] {
+				i++
+				continue
+			}
+			j := i
+			for j+1 < 7 && sel[j+1] {
+				j++
+			}
+			days := weekDays[i].Value
+			if j > i {
+				days += "-" + weekDays[j].Value
+			}
+			rule, parseErr := window.ParseRule(days + " " + from + "-" + to)
+			if parseErr != nil {
+				return nil, true, refuse(http.StatusUnprocessableEntity, "%v", parseErr)
+			}
+			out = append(out, rule)
+			i = j + 1
+		}
+		return out, true, nil
+	default:
+		return nil, true, refuse(http.StatusUnprocessableEntity, "Availability mode must be always, custom or closed.")
+	}
 }
 
 // parseWindowRules parses a list of weekly window rules for atomic Admin replacement.

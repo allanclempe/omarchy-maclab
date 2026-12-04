@@ -529,10 +529,10 @@ func TestMyMacsReplaceAlwaysWindow(t *testing.T) {
 	v.d.Window = &window.Settings{Rules: []window.Rule{window.Always}}
 	v.mu.Unlock()
 
-	// My Macs offers the one-click replace-always button.
+	// My Macs renders the unified Always / Custom / Closed availability editor.
 	page := grace.do("GET", "/my-macs", "").Body.String()
-	if !strings.Contains(page, `name="replace_always"`) {
-		t.Fatalf("My Macs missing replace_always control when Mac has always:\n%s", page)
+	if !strings.Contains(page, `name="mode" value="custom"`) {
+		t.Fatalf("My Macs missing availability editor when Mac has always:\n%s", page)
 	}
 	// Narrowing with replace_always=yes replaces `always` with the requested hours in one click.
 	w := grace.post("/my-macs/grace-m1/window", "days", "mon-fri", "from", "19:00", "to", "07:00", "replace_always", "yes")
