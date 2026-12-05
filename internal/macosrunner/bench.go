@@ -11,7 +11,7 @@ import (
 
 // The conditions of section 22, "Measuring", the same on both systems.
 const (
-	busyLimit    = 25.0 // percent of CPU over busyWindow
+	busyLimit    = 5.0 // percent of CPU over busyWindow
 	busyWindow   = 3 * time.Second
 	busyMax      = 3 * time.Minute
 	busyStep     = 10 * time.Second

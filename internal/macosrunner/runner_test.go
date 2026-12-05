@@ -548,7 +548,7 @@ func TestLowPowerModeIsTurnedOffAndPutBack(t *testing.T) {
 
 func TestConditionsWaitsForBootCPUToSettle(t *testing.T) {
 	h := newFakeHost()
-	h.busies = []float64{62.0, 38.5, 12.5}
+	h.busies = []float64{62.0, 38.5, 2.5}
 	s := &session{r: &Runner{Host: h}}
 	var c Conditions
 	restore, refused := s.conditions(context.Background(), &c)
@@ -556,8 +556,8 @@ func TestConditionsWaitsForBootCPUToSettle(t *testing.T) {
 		t.Fatalf("refused %q, want empty after CPU settles", refused)
 	}
 	defer restore()
-	if c.CPUBusy != 12.5 {
-		t.Errorf("CPUBusy = %v, want 12.5", c.CPUBusy)
+	if c.CPUBusy != 2.5 {
+		t.Errorf("CPUBusy = %v, want 2.5", c.CPUBusy)
 	}
 	if want := 2 * busyStep; h.slept != want {
 		t.Errorf("waited %v, want %v", h.slept, want)

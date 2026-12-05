@@ -13,21 +13,23 @@ const CompareCurrent = "current"
 
 // CompareRequest asks for a Compare (POST /api/compares).
 type CompareRequest struct {
-	Mac    string `json:"mac"`
-	Before string `json:"before"` // a set's name, or CompareCurrent
-	After  string `json:"after"`  // a set's name
-	MacOS  bool   `json:"macos,omitempty"`
-	Tier   string `json:"tier,omitempty"` // TierDefault or TierExtended
-	Hands  bool   `json:"hands,omitempty"`
+	Mac        string `json:"mac"`
+	Before     string `json:"before"` // a set's name, or CompareCurrent
+	After      string `json:"after"`  // a set's name
+	MacOS      bool   `json:"macos,omitempty"`
+	ForceMacOS bool   `json:"force_macos,omitempty"`
+	Tier       string `json:"tier,omitempty"` // TierDefault or TierExtended
+	Hands      bool   `json:"hands,omitempty"`
 }
 
 // CompareSpec is a Compare job's part of its JobSpec: what was asked, and
 // the sets as they were when it was asked (a set never changes).
 type CompareSpec struct {
-	Before    string      `json:"before"`
-	After     string      `json:"after"`
-	MacOS     bool        `json:"macos,omitempty"`
-	Tier      string      `json:"tier"`
+	Before     string      `json:"before"`
+	After      string      `json:"after"`
+	MacOS      bool        `json:"macos,omitempty"`
+	ForceMacOS bool        `json:"force_macos,omitempty"`
+	Tier       string      `json:"tier"`
 	Hands     bool        `json:"hands,omitempty"`
 	BeforeSet *PackageSet `json:"before_set,omitempty"` // nil for CompareCurrent
 	AfterSet  *PackageSet `json:"after_set"`

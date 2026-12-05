@@ -31,20 +31,27 @@ func unpack(ctx context.Context, file, dir string) error {
 	}
 	switch {
 	case len(head) >= 4 && string(head[:4]) == "PK\x03\x04":
-		return unzip(file, dir)
+		err = unzip(file, dir)
 	case len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b:
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return err
+		var gz *gzip.Reader
+		gz, err = gzip.NewReader(f)
+		if err == nil {
+			err = untar(gz, dir)
 		}
-		return untar(gz, dir)
 	case len(head) >= 262 && string(head[257:262]) == "ustar":
-		return untar(f, dir)
+		err = untar(f, dir)
+	default:
+		out, terr := exec.CommandContext(ctx, "/usr/bin/tar", "-xf", file, "-C", dir).CombinedOutput()
+		if terr != nil {
+			err = fmt.Errorf("tar: %v: %s", terr, lastLine(string(out)))
+		}
 	}
-	out, err := exec.CommandContext(ctx, "/usr/bin/tar", "-xf", file, "-C", dir).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("tar: %v: %s", err, lastLine(string(out)))
+		return err
 	}
+	// Best-effort clear macOS quarantine xattrs so Gatekeeper/XProtect does not
+	// scan unpacked benchmark binaries on first launch.
+	_ = exec.CommandContext(ctx, "/usr/bin/xattr", "-cr", dir).Run()
 	return nil
 }
 

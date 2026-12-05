@@ -15,7 +15,7 @@ import (
 	"github.com/omacom/omarchy-maclab/internal/client"
 )
 
-const compareUse = "lab compare <mac> --before <set|current> --after <set> [--macos] [--tier default|extended] [--hands] [--no-wait] | done <job> | publish <job> | show <job>"
+const compareUse = "lab compare <mac> --before <set|current> --after <set> [--macos] [--force-macos] [--tier default|extended] [--hands] [--no-wait] | done <job> | publish <job> | show <job>"
 
 // compareWait is how long lab compare waits for its job: two sides of the
 // Extended tier, a macOS run and a person's hour.
@@ -55,6 +55,7 @@ func compareCmd(ctx context.Context, c *client.Client, args []string) error {
 	before := fs.String("before", api.CompareCurrent, "side A: a Package set, or current (the Mac's known-good system)")
 	after := fs.String("after", "", "side B: a Package set, booted as a Candidate boot")
 	macos := fs.Bool("macos", false, "run the tier in macOS too (the Mac's macOS runner must be enrolled)")
+	forceMacOS := fs.Bool("force-macos", false, "boot macOS fresh even when a macOS result is already kept")
 	tier := fs.String("tier", api.TierDefault, "default (about 10 minutes a side) or extended (about 30)")
 	hands := fs.Bool("hands", false, "pause on B's candidate boot for a person until Done")
 	noWait := fs.Bool("no-wait", false, "print the job and return")
@@ -62,7 +63,7 @@ func compareCmd(ctx context.Context, c *client.Client, args []string) error {
 	if err != nil || len(pos) != 1 || *after == "" {
 		return errors.New(compareUse)
 	}
-	j, err := c.Compare(ctx, api.CompareRequest{Mac: pos[0], Before: *before, After: *after, MacOS: *macos, Tier: *tier, Hands: *hands})
+	j, err := c.Compare(ctx, api.CompareRequest{Mac: pos[0], Before: *before, After: *after, MacOS: *macos || *forceMacOS, ForceMacOS: *forceMacOS, Tier: *tier, Hands: *hands})
 	if err != nil {
 		return err
 	}

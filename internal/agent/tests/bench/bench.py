@@ -58,7 +58,7 @@ POWER_PROFILE = "balanced"
 BRIGHTNESS = 0.5
 COOL_LIMIT = 60
 COOL_THRESHOLD = 50.0
-BUSY_LIMIT = 25.0
+BUSY_LIMIT = 5.0
 
 REFRESH_HZ = 60
 REFRESH_SLACK = 0.1
@@ -553,7 +553,7 @@ def conditions(host, profile=POWER_PROFILE, level=BRIGHTNESS, busy_fn=None, busy
     c["cpu_busy_percent"] = round(load, 1)
     if load > busy_limit:
         raise Refused("not_idle", f"{load:.0f}% CPU")
-    saved = {"power_profile": None, "brightness": {}}
+    saved = {"power_profile": None, "brightness": {}, "kbd_backlight": {}, "hypridle_paused": False}
     was = host.run(["powerprofilesctl", "get"])
     if was.code == 0 and was.out.strip():
         saved["power_profile"] = was.out.strip()
@@ -569,6 +569,15 @@ def conditions(host, profile=POWER_PROFILE, level=BRIGHTNESS, busy_fn=None, busy
             continue
         saved["brightness"][d] = cur
         c["backlight_percent"] = round(level * 100)
+    for k in host.glob("sys/class/leds/*kbd_backlight/brightness"):
+        try:
+            cur = int(host.read(k))
+            host.write(k, "0")
+            saved["kbd_backlight"][k] = cur
+        except (TypeError, ValueError, OSError):
+            continue
+    if host.run(["pkill", "-STOP", "-x", "hypridle"], timeout=5).code == 0:
+        saved["hypridle_paused"] = True
     host.run(["hyprctl", "dispatch", "dpms", "on"], timeout=10, gui=True)
     return c, saved
 
@@ -576,6 +585,13 @@ def conditions(host, profile=POWER_PROFILE, level=BRIGHTNESS, busy_fn=None, busy
 def restore(host, saved):
     if not saved:
         return
+    if saved.get("hypridle_paused"):
+        host.run(["pkill", "-CONT", "-x", "hypridle"], timeout=5)
+    for k, was in saved.get("kbd_backlight", {}).items():
+        try:
+            host.write(k, str(was))
+        except OSError:
+            pass
     for d, was in saved.get("brightness", {}).items():
         try:
             host.write(d + "/brightness", str(was))
@@ -1351,6 +1367,23 @@ def neural_engine(ctx, m):
     return Value(v)
 
 
+def perf_cpus(host):
+    """Count performance (highest cpu_capacity) cores on heterogeneous Apple
+    Silicon; falls back to host.cpus() when cpu_capacity is unavailable."""
+    caps = []
+    for p in host.glob("sys/devices/system/cpu/cpu[0-9]*/cpu_capacity"):
+        try:
+            caps.append(int(host.read(p).strip()))
+        except (TypeError, ValueError, OSError):
+            continue
+    if caps:
+        hi = max(caps)
+        n = sum(1 for c in caps if c == hi)
+        if 0 < n <= host.cpus():
+            return n
+    return host.cpus()
+
+
 def llama(gpu):
     def fn(ctx, m):
         s = m["settings"]
@@ -1358,9 +1391,13 @@ def llama(gpu):
         model = ctx.file("llama-model")
         p, n = int(s.get("prompt_tokens", 0)), int(s.get("generated_tokens", 0))
         ngl = LLAMA_ALL_LAYERS if gpu else int(s.get("gpu_layers", 0))
-        r = ctx.run("llama-bench", [exe, "-m", model, "-p", str(p), "-n", str(n), "-ngl", str(ngl),
-                                    "-t", str(ctx.host.cpus()), "-o", "jsonl", "-v"],
-                    timeout=1800, env=ctx.libs("llama.cpp"))
+        args = [exe, "-m", model, "-p", str(p), "-n", str(n), "-ngl", str(ngl)]
+        if gpu:
+            args += ["-t", str(min(4, ctx.host.cpus())), "--poll", "0", "-fa", "1"]
+        else:
+            args += ["-t", str(perf_cpus(ctx.host))]
+        args += ["-o", "jsonl", "-v"]
+        r = ctx.run("llama-bench", args, timeout=1800, env=ctx.libs("llama.cpp"))
         _ok(r, "llama-bench")
         rows = parse_llama(r.out)
         if gpu:
