@@ -21,7 +21,12 @@ name: Release
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -58,14 +63,31 @@ jobs:
     needs: macos
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: The tag is a Lab release's and sits on main
+      - name: Determine release tag
+        id: tag
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "$GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-rc.N"; exit 1; }
-          git merge-base --is-ancestor HEAD origin/main || { echo "$GITHUB_REF_NAME is not on main"; exit 1; }
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "$tag is not vX.Y.Z or vX.Y.Z-rc.N"; exit 1; }
+            git merge-base --is-ancestor HEAD origin/main || { echo "$tag is not on main"; exit 1; }
+          else
+            git fetch --tags --force
+            latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            if [[ -z "$latest" ]]; then
+              tag="v0.1.0"
+            else
+              IFS=. read -r maj min pat <<<"${latest#v}"
+              tag="v${maj}.${min}.$((pat + 1))"
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag"
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -103,7 +125,7 @@ jobs:
       - name: Unpack the macOS benchmark programs
         run: tar -xf "$RUNNER_TEMP/bench-darwin.tar" -C "$RUNNER_TEMP/bench"
       - name: Build
-        run: LAB_RELEASE="$GITHUB_REF_NAME" RESET_TOOL="$RUNNER_TEMP/reset-tool/macvdmtool" BENCH_PROGRAMS="$RUNNER_TEMP/bench" release/build.sh dist
+        run: LAB_RELEASE="${{ steps.tag.outputs.tag }}" RESET_TOOL="$RUNNER_TEMP/reset-tool/macvdmtool" BENCH_PROGRAMS="$RUNNER_TEMP/bench" release/build.sh dist
       - name: The bundle and the controller carry the reset tool
         run: |
           tar -tzf dist/lab-server-darwin-arm64.tar.gz | grep -qx lab-server/bin/macvdmtool
@@ -154,21 +176,29 @@ jobs:
           (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
           release/sign.sh dist "$key"
       - name: Verify against the pinned release key
-        run: release/verify.sh dist release/allowed_signers "$GITHUB_REF_NAME"
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: release/verify.sh dist release/allowed_signers "$TAG"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
-          title="Omarchy Mac Lab ${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --notes "" \
+          title="Omarchy Mac Lab ${TAG#v}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag_flag=(--verify-tag)
+          else
+            tag_flag=(--target "$GITHUB_SHA")
+          fi
+          if [[ "$TAG" == *-rc.* ]]; then
+            gh release create "$TAG" "${tag_flag[@]}" --title "$title" --notes "" \
               --prerelease --latest=false dist/*
           else
-            fixed="release/notes/${GITHUB_REF_NAME#v}.txt"
+            fixed="release/notes/${TAG#v}.txt"
             notes="$RUNNER_TEMP/notes"
             : > "$notes"
             if [[ -f $fixed ]]; then sed G "$fixed" > "$notes"; fi
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --generate-notes --notes-file "$notes" \
+            gh release create "$TAG" "${tag_flag[@]}" --title "$title" --generate-notes --notes-file "$notes" \
               --latest dist/*
           fi

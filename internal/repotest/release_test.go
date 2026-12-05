@@ -14,10 +14,10 @@ func TestReleaseWorkflow(t *testing.T) {
 	top := root(t)
 	wf := read(t, top, ".github/workflows/release.yml")
 
-	if !strings.Contains(wf, "on:\n  push:\n    tags: [\"v*\"]\n") {
-		t.Error("the trigger is not a pushed v* tag")
+	if !strings.Contains(wf, "on:\n  push:\n    branches: [\"main\"]\n    tags: [\"v*\"]\n") {
+		t.Error("the trigger is not a push to main or a v* tag")
 	}
-	for _, other := range []string{"pull_request", "workflow_dispatch", "schedule:", "branches:"} {
+	for _, other := range []string{"pull_request", "workflow_dispatch", "schedule:"} {
 		if strings.Contains(wf, other) {
 			t.Errorf("a second trigger: %s", other)
 		}
@@ -80,7 +80,7 @@ func TestReleaseWorkflow(t *testing.T) {
 	}
 	for _, s := range []string{
 		"release/check.sh",
-		`LAB_RELEASE="$GITHUB_REF_NAME" RESET_TOOL="$RUNNER_TEMP/reset-tool/macvdmtool" BENCH_PROGRAMS="$RUNNER_TEMP/bench" release/build.sh`,
+		`LAB_RELEASE="${{ steps.tag.outputs.tag }}" RESET_TOOL="$RUNNER_TEMP/reset-tool/macvdmtool" BENCH_PROGRAMS="$RUNNER_TEMP/bench" release/build.sh`,
 		"    needs: macos\n",
 		"grep -qx lab-server/bin/macvdmtool",
 		`release/bench.sh linux "$RUNNER_TEMP/bench/linux-arm64"`,
@@ -98,7 +98,7 @@ func TestReleaseWorkflow(t *testing.T) {
 		"    environment: release\n",
 		"secrets.RELEASE_SIGNING_KEY",
 		"release/sign.sh",
-		`release/verify.sh dist release/allowed_signers "$GITHUB_REF_NAME"`,
+		`release/verify.sh dist release/allowed_signers "$TAG"`,
 	} {
 		if !strings.Contains(publish, s) {
 			t.Errorf("the publish job lacks %q", s)
@@ -111,9 +111,13 @@ func TestReleaseWorkflow(t *testing.T) {
 	}
 
 	// A Release candidate is a pre-release and never latest; vX.Y.Z is latest.
-	candidate, final, ok := strings.Cut(publish, "\n          else\n")
-	if !ok || !strings.Contains(candidate, `if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then`) {
+	candidate, final, ok := strings.Cut(publish, "\n          if [[ \"$TAG\" == *-rc.* ]]; then\n")
+	if !ok {
 		t.Fatal("the publish step doesn't tell a Release candidate from a Lab release")
+	}
+	candidate, final, ok = strings.Cut(final, "\n          else\n")
+	if !ok {
+		t.Fatal("the publish step doesn't have an else branch for vX.Y.Z")
 	}
 	if !strings.Contains(candidate, "--prerelease --latest=false") {
 		t.Error("a Release candidate is not published as a pre-release that is never latest")
