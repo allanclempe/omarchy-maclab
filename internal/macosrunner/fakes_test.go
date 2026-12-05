@@ -114,6 +114,7 @@ type fakeHost struct {
 	slept      time.Duration
 	power      Power
 	busy       float64
+	busies     []float64 // one per look; empty uses busy
 	lpm        bool
 	lpmSets    []bool
 	bright     float64
@@ -147,8 +148,19 @@ func (h *fakeHost) SWVers(context.Context) (string, string, error) { return h.ve
 func (h *fakeHost) Boot(context.Context) (string, time.Time, error) {
 	return h.session, h.booted, nil
 }
-func (h *fakeHost) Power(context.Context) (Power, error)                    { return h.power, nil }
-func (h *fakeHost) CPUBusy(context.Context, time.Duration) (float64, error) { return h.busy, nil }
+func (h *fakeHost) Power(context.Context) (Power, error) { return h.power, nil }
+func (h *fakeHost) CPUBusy(context.Context, time.Duration) (float64, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.busies) == 0 {
+		return h.busy, nil
+	}
+	b := h.busies[0]
+	if len(h.busies) > 1 {
+		h.busies = h.busies[1:]
+	}
+	return b, nil
+}
 func (h *fakeHost) LowPowerMode(context.Context) (bool, error)              { return h.lpm, nil }
 func (h *fakeHost) SetLowPowerMode(_ context.Context, on bool) error {
 	h.mu.Lock()

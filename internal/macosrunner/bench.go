@@ -13,6 +13,8 @@ import (
 const (
 	busyLimit    = 25.0 // percent of CPU over busyWindow
 	busyWindow   = 3 * time.Second
+	busyMax      = 3 * time.Minute
+	busyStep     = 10 * time.Second
 	brightness   = 0.5
 	coolLimit    = 50.0 // °C, the hottest sensor
 	coolMax      = 60 * time.Second

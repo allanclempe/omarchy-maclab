@@ -244,7 +244,7 @@ func (s *session) conditions(ctx context.Context, c *Conditions) (restore func()
 	if !p.OnAC {
 		return none, NotOnAC
 	}
-	busy, err := h.CPUBusy(ctx, busyWindow)
+	busy, err := s.waitIdle(ctx)
 	if err != nil {
 		fmt.Fprintf(s.log, "CPU use: %v\n", err)
 		return none, NotIdle
@@ -283,6 +283,34 @@ func (s *session) conditions(ctx context.Context, c *Conditions) (restore func()
 		}
 		return ok
 	}, ""
+}
+
+// waitIdle samples CPU use until it is under busyLimit, at most busyMax,
+// so post-boot startup work can settle before refusing the run as not_idle.
+func (s *session) waitIdle(ctx context.Context) (float64, error) {
+	h := s.host()
+	start := h.Now()
+	busy, err := h.CPUBusy(ctx, busyWindow)
+	if err != nil {
+		return 0, err
+	}
+	for busy >= busyLimit && h.Now().Sub(start) < busyMax && ctx.Err() == nil {
+		if s.log != nil {
+			fmt.Fprintf(s.log, "CPU busy %.1f%% >= %.1f%%, waiting %s for boot to settle\n", busy, busyLimit, busyStep)
+		}
+		if s.r != nil {
+			s.r.say("CPU busy %.1f%%, waiting %s for boot to settle", busy, busyStep)
+		}
+		h.Sleep(ctx, busyStep)
+		if ctx.Err() != nil {
+			break
+		}
+		busy, err = h.CPUBusy(ctx, busyWindow)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return busy, nil
 }
 
 // coolDown waits until the hottest sensor is under coolLimit, at most
