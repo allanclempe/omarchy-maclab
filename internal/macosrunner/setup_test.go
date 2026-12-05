@@ -37,8 +37,12 @@ echo "fdesetup $*" >> `+m.log+`
 	if autoLogin != "" {
 		read = "echo " + autoLogin
 	}
-	write("defaults", `[ "$1" = read ] && [ "$2" = `+loginWindowPref+` ] && [ "$3" = autoLoginUser ] || { echo "defaults $*" >> `+m.log+`; exit 1; }
-`+read)
+	write("defaults", `if [ "$1" = read ] && [ "$2" = `+loginWindowPref+` ] && [ "$3" = autoLoginUser ]; then
+`+read+`
+exit
+fi
+echo "defaults $*" >> `+m.log+`
+`+fail["defaults"])
 	return m
 }
 
@@ -58,7 +62,7 @@ func (m *fakeMac) setUp(t *testing.T, user, answers string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
 	s := &Setup{In: strings.NewReader(answers), Out: &out, User: user,
-		Fdesetup: filepath.Join(m.dir, "fdesetup"), Sysadminctl: filepath.Join(m.dir, "sysadminctl"), Defaults: filepath.Join(m.dir, "defaults")}
+		Fdesetup: filepath.Join(m.dir, "fdesetup"), Sysadminctl: filepath.Join(m.dir, "sysadminctl"), Defaults: filepath.Join(m.dir, "defaults"), KCPassword: filepath.Join(m.dir, "kcpassword")}
 	err := s.Run(context.Background())
 	return out.String(), err
 }
@@ -67,7 +71,7 @@ func TestSetupAsksTwiceAndChangesOnlyWhatIsAnsweredYes(t *testing.T) {
 	for _, c := range []struct {
 		name, answers, changed string
 	}{
-		{"both yes", "y\nyes\n", "fdesetup disable\nsysadminctl -autologin set -userName ada -password -\n"},
+		{"both yes", "y\nyes\nsecret\n", "fdesetup disable\ndefaults write " + loginWindowPref + " autoLoginUser -string ada\n"},
 		{"FileVault only", "Y\nn\n", "fdesetup disable\n"},
 		{"automatic login refused after FileVault", "yes\n\n", "fdesetup disable\n"},
 		{"no to FileVault asks nothing more", "no\ny\n", ""},
@@ -87,7 +91,7 @@ func TestSetupAsksTwiceAndChangesOnlyWhatIsAnsweredYes(t *testing.T) {
 			if !strings.Contains(out, "Turn FileVault off (fdesetup disable") {
 				t.Errorf("the FileVault question was not asked:\n%s", out)
 			}
-			if strings.Contains(c.changed, "sysadminctl") != strings.Contains(out, "macOS logs ada in automatically from the next boot") {
+			if strings.Contains(c.changed, "autoLoginUser") != strings.Contains(out, "macOS logs ada in automatically from the next boot") {
 				t.Errorf("says the wrong thing about automatic login:\n%s", out)
 			}
 		})
@@ -98,15 +102,18 @@ func TestSetupAsksTwiceAndChangesOnlyWhatIsAnsweredYes(t *testing.T) {
 // set for the user too, nothing is asked and nothing changes.
 func TestSetupAsksOnlyWhatIsNotSetYet(t *testing.T) {
 	m := newFakeMac(t, "false", "")
-	out, err := m.setUp(t, "ada", "y\n")
+	out, err := m.setUp(t, "ada", "y\nsecret\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "Turn FileVault off") || !strings.Contains(out, "FileVault is off") {
 		t.Errorf("asked about FileVault while it is off:\n%s", out)
 	}
-	if got := m.changed(t); got != "sysadminctl -autologin set -userName ada -password -\n" {
+	if got := m.changed(t); got != "defaults write "+loginWindowPref+" autoLoginUser -string ada\n" {
 		t.Errorf("changed %q", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(m.dir, "kcpassword")); err != nil || len(b) != 12 {
+		t.Errorf("kcpassword: len=%d err=%v", len(b), err)
 	}
 
 	m = newFakeMac(t, "false", "ada")
@@ -140,9 +147,9 @@ func TestSetupStopsWhenAToolFailsAndNeedsTheUserWhoRanSudo(t *testing.T) {
 		t.Errorf("went on after fdesetup failed: %q", got)
 	}
 
-	m = newFakeMac(t, "false", "", "sysadminctl")
-	if _, err := m.setUp(t, "ada", "y\n"); err == nil || !strings.Contains(err.Error(), "sysadminctl") {
-		t.Errorf("a failed sysadminctl: %v", err)
+	m = newFakeMac(t, "false", "", "defaults")
+	if _, err := m.setUp(t, "ada", "y\nsecret\n"); err == nil || !strings.Contains(err.Error(), "defaults write autoLoginUser") {
+		t.Errorf("a failed defaults write: %v", err)
 	}
 
 	for _, user := range []string{"", "root"} {
