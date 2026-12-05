@@ -888,3 +888,53 @@ func TestPollStopsImmediatelyWhenCancelled(t *testing.T) {
 		}
 	})
 }
+
+func TestAppleDoubleIgnoredInUntarAndModelDigest(t *testing.T) {
+	// AppleDouble sidecar files (._*) packed by macOS tar must be ignored on unpack
+	// and excluded from modelDigest so Go matches ane-bench's FileManager walk.
+	clean := t.TempDir()
+	withSidecar := t.TempDir()
+	tgzClean := filepath.Join(t.TempDir(), "clean.tar.gz")
+	tgzSidecar := filepath.Join(t.TempDir(), "sidecar.tar.gz")
+	if err := os.WriteFile(tgzClean, tarGz(map[string]string{
+		"m.mlmodelc/metadata.json": `{"ok":true}`,
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tgzSidecar, tarGz(map[string]string{
+		"m.mlmodelc/metadata.json":   `{"ok":true}`,
+		"m.mlmodelc/._metadata.json": "appledouble",
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpack(context.Background(), tgzClean, clean); err != nil {
+		t.Fatal(err)
+	}
+	if err := unpack(context.Background(), tgzSidecar, withSidecar); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(withSidecar, "m.mlmodelc", "._metadata.json")); !os.IsNotExist(err) {
+		t.Errorf("._metadata.json was unpacked: err=%v", err)
+	}
+	d1, err := modelDigest(filepath.Join(clean, "m.mlmodelc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Also write a stray ._ file directly to verify modelDigest skips it too.
+	if err := os.WriteFile(filepath.Join(withSidecar, "m.mlmodelc", "._stray"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := modelDigest(filepath.Join(withSidecar, "m.mlmodelc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1 != d2 {
+		t.Errorf("modelDigest mismatch: clean=%s withSidecar=%s", d1, d2)
+	}
+}
+
+func TestBrowserFlagsIncludeMockKeychain(t *testing.T) {
+	if !slices.Contains(browserFlags, "--use-mock-keychain") {
+		t.Errorf("browserFlags missing --use-mock-keychain: %v", browserFlags)
+	}
+}

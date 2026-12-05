@@ -72,7 +72,7 @@ CC="${CC:-clang}"
 CXX="${CXX:-clang++}"
 command -v "$CC" >/dev/null || die "no C compiler $CC"
 if [[ $system == darwin && -n ${BENCH_XCODE:-} ]]; then
-  got="$(xcodebuild -version | head -1)"
+  got="$(xcodebuild -version | sed -n '1p')"
   [[ $got == "$BENCH_XCODE" ]] || die "this is $got, not the pinned $BENCH_XCODE: nothing was built"
 fi
 

@@ -61,6 +61,7 @@ var webApps = map[string]webApp{
 // pixel ratio 2, so the two systems' browser rows compare like for like.
 var browserFlags = []string{
 	"--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+	"--use-mock-keychain",
 	"--disable-background-timer-throttling", "--disable-renderer-backgrounding",
 	"--headless", "--enable-gpu", "--window-size=1920,1080",
 	"--screen-info={0,0 3840x2160 devicePixelRatio=2}",

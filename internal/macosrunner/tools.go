@@ -446,7 +446,7 @@ func decodeStep(metric, clip string) func(*session, context.Context) map[string]
 func modelDigest(root string) (string, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
+		if err == nil && d.Type().IsRegular() && !strings.HasPrefix(d.Name(), "._") {
 			rel, _ := filepath.Rel(root, p)
 			files = append(files, rel)
 		}

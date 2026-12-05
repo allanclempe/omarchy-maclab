@@ -82,6 +82,9 @@ func untar(r io.Reader, dir string) error {
 		} else if err != nil {
 			return err
 		}
+		if strings.HasPrefix(filepath.Base(h.Name), "._") {
+			continue
+		}
 		p, err := inside(dir, h.Name)
 		if err != nil {
 			return err

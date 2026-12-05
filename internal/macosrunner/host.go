@@ -271,7 +271,7 @@ func asUser(name string, cmd []string) []string {
 	if err != nil {
 		return cmd
 	}
-	return append([]string{"/bin/launchctl", "asuser", u.Uid, "/usr/bin/sudo", "-u", name}, cmd...)
+	return append([]string{"/bin/launchctl", "asuser", u.Uid, "/usr/bin/sudo", "-H", "-u", name}, cmd...)
 }
 
 // chownTo gives path to user, when the runner is root.
