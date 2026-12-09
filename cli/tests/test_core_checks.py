@@ -602,6 +602,38 @@ class GpuTest(unittest.TestCase):
         self.assertIn("llvmpipe", opengl["evidence"][0])
         self.assertEqual(opengl["classification"]["outcome"], "fails")
 
+    def test_zink_over_apple_vulkan_passes_gpu_opengl(self):
+        rec = copy.deepcopy(M2_MAX)
+        zink_apple = (
+            "OpenGL core profile renderer: zink Vulkan 1.4(Apple M5 Pro (G17S B1) (AURORA_BOREALIS))\n"
+            "OpenGL core profile version: 4.6 (Core Profile) Mesa 26.3.0-devel\n"
+            "OpenGL ES profile renderer: zink Vulkan 1.4(Apple M5 Pro (G17S B1) (AURORA_BOREALIS))\n"
+            "OpenGL ES profile version: OpenGL ES 3.2 Mesa 26.3.0-devel\n"
+        )
+        answer(rec, ["eglinfo", "-B"], 0, stdout=zink_apple)
+
+        _, _, report = run(rec)
+
+        opengl = results(report)["gpu.opengl"]
+        self.assertEqual(opengl["status"], "pass")
+        self.assertEqual(opengl["evidence"][0], "renderer: zink Vulkan 1.4(Apple M5 Pro (G17S B1) (AURORA_BOREALIS))")
+
+    def test_zink_over_llvmpipe_fails_gpu_opengl(self):
+        rec = copy.deepcopy(M2_MAX)
+        zink_sw = (
+            "OpenGL core profile renderer: zink Vulkan 1.4(llvmpipe (LLVM 19.1.7, 128 bits) (LLVMPIPE))\n"
+            "OpenGL core profile version: 4.6 (Core Profile) Mesa 26.3.0-devel\n"
+            "OpenGL ES profile renderer: zink Vulkan 1.4(llvmpipe (LLVM 19.1.7, 128 bits) (LLVMPIPE))\n"
+            "OpenGL ES profile version: OpenGL ES 3.2 Mesa 26.3.0-devel\n"
+        )
+        answer(rec, ["eglinfo", "-B"], 0, stdout=zink_sw)
+
+        _, _, report = run(rec)
+
+        opengl = results(report)["gpu.opengl"]
+        self.assertEqual(opengl["status"], "fail")
+        self.assertIn("zink Vulkan 1.4(llvmpipe", opengl["evidence"][0])
+
     def test_no_bound_gpu_driver_fails(self):
         rec = copy.deepcopy(M2_MAX)
         rec["dirs"]["/sys/bus/platform/drivers/asahi"] = None

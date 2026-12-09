@@ -240,7 +240,7 @@ def gpu_opengl(host: Host) -> dict:
         if sep and key.startswith("OpenGL"):
             fields.setdefault(key, []).append(value.strip())
     renderers = fields.get("OpenGL core profile renderer", []) + fields.get("OpenGL ES profile renderer", [])
-    apple = next((r for r in renderers if r.startswith("Apple")), None)
+    apple = next((r for r in renderers if r.startswith("Apple") or re.match(r"^zink (?:Vulkan \d+\.\d+)?\(Apple ", r)), None)
     if apple is None:
         return _result("gpu.opengl", "fail", [f"no Apple GPU renderer; renderers: {', '.join(dict.fromkeys(renderers)) or 'none'}"])
     evidence = [f"renderer: {apple}"]
