@@ -17,6 +17,7 @@ from .machine import NotAppleSilicon, identify
 
 SUITE=1
 NAMESPACE='omarchy-m-test-gpu-benchmark'
+NATIVE_DRIVER_IDS=(26,35)  # VK_DRIVER_ID_MESA_HONEYKRISP, VK_DRIVER_ID_AURORA_BOREALIS
 WORKLOADS=('raster','texture','compute','copy','submit-single','submit-batched','bo-lifetime')
 OPERATIONS={'raster':256,'texture':64,'compute':64,'copy':32,'submit-single':128,'submit-batched':128,'bo-lifetime':32}
 QUERIES={'raster':16,'texture':16,'compute':8,'copy':32,'submit-single':128,'submit-batched':4,'bo-lifetime':32}
@@ -65,7 +66,7 @@ def parse_run(text,workload,negative=False):
         identity=value['identity'];metrics=value['result']
         if not GPU_NAME.fullmatch(identity['device_name']) or not HASH.fullmatch(identity['source_sha256']):return failure
         if not all(integer(identity.get(k)) for k in IDENTITY_INTS):return failure
-        if identity['protocol']!=1 or identity['suite']!=SUITE or identity['vendor_id']!=0x10005 or identity['driver_id']!=26 or identity['device_type']!=1 or identity['api_version']<4202496:return failure
+        if identity['protocol']!=1 or identity['suite']!=SUITE or identity['vendor_id']!=0x10005 or identity['driver_id'] not in NATIVE_DRIVER_IDS or identity['device_type']!=1 or identity['api_version']<4202496:return failure
         if not all(integer(metrics.get(k)) for k in RESULT_INTS):return failure
         if metrics['operations']!=(OPERATIONS[workload]//QUERIES[workload] if negative else OPERATIONS[workload]):return failure
         dimensions=(1920,1080) if workload in ('raster','texture') else (0,0)
