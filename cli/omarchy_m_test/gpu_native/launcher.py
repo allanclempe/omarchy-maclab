@@ -20,6 +20,7 @@ import tempfile
 import time
 
 WORKLOADS = ("raster", "texture", "compute", "copy", "submit-single", "submit-batched", "bo-lifetime")
+NATIVE_DRIVER_IDS = (26, 35)  # VK_DRIVER_ID_MESA_HONEYKRISP, VK_DRIVER_ID_AURORA_BOREALIS
 ROOT = Path(__file__).resolve().parent
 LIMIT = 262144
 NAME = re.compile(r"Apple (?:M[0-9]+(?: Pro| Max| Ultra)?|A[0-9]+(?: Pro)?) \([A-Z][A-Z0-9]+ [A-Z][0-9]+\)\Z")
@@ -156,7 +157,7 @@ def run(workload,negative=False):
     try:
         records=[json.loads(line) for line in output.decode().splitlines()]
         identity=next(x for x in records if x.get('kind')=='identity');result=next(x for x in records if x.get('kind')=='result')
-        if not NAME.fullmatch(identity['device_name']) or identity['vendor_id']!=0x10005 or identity['driver_id']!=26 or identity['device_type']!=1 or identity['api_version']<4202496:raise ValueError('identity')
+        if not NAME.fullmatch(identity['device_name']) or identity['vendor_id']!=0x10005 or identity['driver_id'] not in NATIVE_DRIVER_IDS or identity['device_type']!=1 or identity['api_version']<4202496:raise ValueError('identity')
         if identity['source_sha256']!=build['source_sha256'] or result['workload']!=workload:raise ValueError('version')
         if not any(x['role']=='implementation' for x in drivers) or any(not x['system_provider'] for x in drivers):raise ValueError('provider')
         expected=1 if negative else 0

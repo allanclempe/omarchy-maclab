@@ -20,11 +20,11 @@ GPU='Apple M3 Pro (G15S C1)'
 HEALTH={'temperatures_mc':[45000],'cpu_frequency_khz':[1800000],'devfreq_hz':[618000000],
         'ac':'online','memory_total_bytes':16*1024**3,'memory_available_bytes':12*1024**3}
 
-def probe(work='compute',negative=False,timestamps=True):
+def probe(work='compute',negative=False,timestamps=True,driver_id=26):
     """Invented protocol values, never labelled as recorded hardware evidence."""
     result={'status':'pass','reason':'negative-control-detected' if negative else 'completed',
       'identity':{'protocol':1,'suite':1,'device_name':GPU,'vendor_id':0x10005,'device_id':6030,'device_type':1,
-        'driver_id':26,'api_version':4206592,'driver_version':1,'timestamp_bits':64 if timestamps else 0,
+        'driver_id':driver_id,'api_version':4206592,'driver_version':1,'timestamp_bits':64 if timestamps else 0,
         'timestamp_period_ps':1000,'source_sha256':HASH},
       'result':{'mismatches':1 if negative else 0,'width':1920 if work in ('raster','texture') else 0,
         'height':1080 if work in ('raster','texture') else 0,
@@ -81,12 +81,17 @@ class ProtocolTests(unittest.TestCase):
         for mutate in mutations:
             p=probe();mutate(p);self.assertEqual(gpu.parse_run(json.dumps(p),'compute')['status'],'fail')
     def test_mesa_honeykrisp_native_identity_is_a_required_pair(self):
-        self.assertEqual(gpu.parse_run(json.dumps(probe()),'compute')['status'],'pass')
+        self.assertEqual(gpu.parse_run(json.dumps(probe(driver_id=26)),'compute')['status'],'pass')
+        self.assertEqual(gpu.parse_run(json.dumps(probe(driver_id=35)),'compute')['status'],'pass')
         # No PCI-vendor override or arbitrary Mesa/software/MoltenVK admission.
         for update in ({'vendor_id':0x106b},{'vendor_id':0x1002},{'driver_id':14},
-                       {'driver_id':13},{'device_type':4},{'device_type':2},{'device_type':3},{'api_version':4194304},
+                       {'driver_id':13},{'driver_id':25},{'driver_id':34},{'driver_id':36},
+                       {'device_type':4},{'device_type':2},{'device_type':3},{'api_version':4194304},
                        {'device_name':'llvmpipe'},{'device_name':'Apple M1 translated'}):
             p=probe();p['identity'].update(update)
+            self.assertEqual(gpu.parse_run(json.dumps(p),'compute')['status'],'fail',update)
+        for update in ({'vendor_id':0x106b},{'device_type':4},{'api_version':4194304},{'device_name':'llvmpipe'}):
+            p=probe(driver_id=35);p['identity'].update(update)
             self.assertEqual(gpu.parse_run(json.dumps(p),'compute')['status'],'fail',update)
 
     def test_unequal_dispatch_work_is_rejected(self):
@@ -212,5 +217,68 @@ class LauncherGuards(unittest.TestCase):
 
     def test_source_tree_without_native_binary_never_starts_a_probe(self):
         self.assertEqual(self.operation.run('compute'), {'status':'unsupported','reason':'helper-not-built'})
+
+    def test_launcher_allows_honeykrisp_and_borealis_driver_ids(self):
+        import hashlib, os, tempfile
+        from unittest import mock
+        op = self.operation
+        self.assertEqual(op.NATIVE_DRIVER_IDS, (26, 35))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            src_names = ('benchmark.c', 'compute.comp', 'fullscreen.vert', 'raster.frag', 'texture.frag')
+            sources = {}
+            for name in src_names:
+                p = root / name
+                p.write_text(f'// {name}\n')
+                sources[name] = op.digest(p)
+            source_sha = hashlib.sha256(
+                json.dumps(sources, sort_keys=True, separators=(',', ':')).encode()
+            ).hexdigest()
+            binary = bin_dir / 'gpu-benchmark-vulkan'
+            # Minimal 20-byte ELF64 little-endian aarch64 header (e_machine=183)
+            binary.write_bytes(b'\x7fELF\x02\x01' + b'\x00' * 12 + (183).to_bytes(2, 'little'))
+            (bin_dir / 'gpu-benchmark-build.json').write_text(json.dumps({
+                'suite': 1, 'executable_sha256': op.digest(binary),
+                'sources': sources, 'source_sha256': source_sha,
+            }))
+            drivers = [
+                {'role': 'implementation', 'sha256': HASH, 'system_provider': True},
+                {'role': 'loader', 'sha256': HASH, 'system_provider': True},
+            ]
+            def run_with_driver_id(driver_id):
+                p = probe('compute', driver_id=driver_id)
+                id_rec = {'kind': 'identity', **p['identity'], 'source_sha256': source_sha}
+                res_rec = {'kind': 'result', 'workload': 'compute', **p['result']}
+                payload = (json.dumps(id_rec) + '\n' + json.dumps(res_rec) + '\n').encode()
+                r_out, w_out = os.pipe()
+                r_err, w_err = os.pipe()
+                os.write(w_out, payload); os.close(w_out); os.close(w_err)
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 4242
+                fake_proc.stdout = os.fdopen(r_out, 'rb', buffering=0)
+                fake_proc.stderr = os.fdopen(r_err, 'rb', buffering=0)
+                fake_proc.poll.return_value = 0
+                fake_proc.wait.return_value = 0
+                try:
+                    with mock.patch.object(op, 'ROOT', root), \
+                         mock.patch.object(op, 'snapshot', return_value=copy.deepcopy(HEALTH)), \
+                         mock.patch.object(op, 'fault_counts', return_value={'available': True, 'counts': {'gpu-fault': 0}}), \
+                         mock.patch.object(op, 'mappings', return_value=drivers), \
+                         mock.patch.object(op.subprocess, 'Popen', return_value=fake_proc):
+                        return op.run('compute')
+                finally:
+                    fake_proc.stdout.close()
+                    fake_proc.stderr.close()
+
+            for native_id in (26, 35):
+                res = run_with_driver_id(native_id)
+                self.assertEqual(res['status'], 'pass', native_id)
+                self.assertEqual(res['identity']['driver_id'], native_id)
+            for bad_id in (13, 14, 25, 34, 36):
+                res = run_with_driver_id(bad_id)
+                self.assertEqual(res['status'], 'fail', bad_id)
+                self.assertEqual(res['reason'], 'probe-protocol-or-correctness', bad_id)
 
 if __name__=='__main__':unittest.main()
