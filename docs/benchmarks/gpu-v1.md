@@ -62,7 +62,7 @@ Qualification before interpreting a comparison: build/load on supported AArch64 
 - [Vulkan physical device limits, including timestampPeriod](https://docs.vulkan.org/spec/latest/chapters/limits.html)
 - [Vulkan fences](https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-fences)
 - [Vulkan memory synchronization](https://docs.vulkan.org/spec/latest/chapters/synchronization.html)
-- [Pinned Honeykrisp vendor/driver properties](https://github.com/omacom/mesa/blob/147a62f619/src/asahi/vulkan/hk_physical_device.c#L971)
+- [Pinned Honeykrisp vendor/driver properties](https://github.com/omacom/mesa/blob/147a62f619/src/asahi/vulkan/hk_physical_device.c#L971) and [Pinned Aurora Borealis driver property (`VK_DRIVER_ID_AURORA_BOREALIS`, 35)](https://github.com/aurora-silicon/mesa/blob/09ae909729/src/asahi/vulkan/hk_physical_device.c#L1626)
 - [Vulkan driver identity](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceDriverProperties.html)
 - [Google Benchmark: repetitions and statistics](https://google.github.io/benchmark/user_guide.html#statistics-reporting-the-mean-median-and-standard-deviation-cv-of-repeated-benchmarks)
 - [SPEC CPU run/report rules: consistency and disclosure principles](https://www.spec.org/cpu2017/Docs/runrules.html)
