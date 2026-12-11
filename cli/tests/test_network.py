@@ -543,5 +543,99 @@ class GoldenTest(unittest.TestCase):
                 self.assertIn("answer: none (counted as skipped)", checks[network.PAIRING]["evidence"])
 
 
+class WaitReconnectScriptTest(unittest.TestCase):
+    def _run_script(
+        self,
+        interface: str,
+        conn_states: list[str],
+        dev_states: list[str],
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "calls.log")
+            conn_file = os.path.join(tmp, "conn_states")
+            dev_file = os.path.join(tmp, "dev_states")
+            with open(conn_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(conn_states) + ("\n" if conn_states else ""))
+            with open(dev_file, "w", encoding="utf-8") as f:
+                f.write("\n".join(dev_states) + ("\n" if dev_states else ""))
+
+            nmcli = os.path.join(tmp, "nmcli")
+            with open(nmcli, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/bin/sh\n"
+                    f'printf "nmcli %s\\n" "$*" >> "{log}"\n'
+                    'pop_line() {\n'
+                    '  [ -s "$1" ] || return 0\n'
+                    '  head -n 1 "$1"\n'
+                    '  tail -n +2 "$1" > "$1.tmp" && mv "$1.tmp" "$1"\n'
+                    '}\n'
+                    'if [ "$1" = "-g" ] && [ "$3" = "connection" ] && [ "$4" = "show" ]; then\n'
+                    f'  pop_line "{conn_file}"\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'if [ "$1" = "-g" ] && [ "$3" = "device" ] && [ "$4" = "show" ]; then\n'
+                    f'  pop_line "{dev_file}"\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'exit 0\n'
+                )
+            os.chmod(nmcli, 0o755)
+
+            fake_sleep = os.path.join(tmp, "sleep")
+            with open(fake_sleep, "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\nprintf "sleep %s\\n" "$*" >> "{log}"\n')
+            os.chmod(fake_sleep, 0o755)
+
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(
+                changes.reconnect_argv("test-conn", interface),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            calls = open(log, encoding="utf-8").read().splitlines() if os.path.exists(log) else []
+            return proc, calls
+
+    def test_already_active_connection_exits_without_waiting(self):
+        proc, calls = self._run_script("nonexistent_iface_test_0", ["activated"], [])
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls, ["nmcli -g GENERAL.STATE connection show test-conn"])
+
+    def test_absent_interface_waits_full_budget_then_brings_connection_up(self):
+        proc, calls = self._run_script(
+            "nonexistent_iface_test_0",
+            ["", ""],
+            ["30 (disconnected)"] * 15,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls.count("sleep 1"), 15)
+        self.assertEqual(calls[-1], "nmcli --wait 35 connection up test-conn")
+
+    def test_unavailable_states_wait_until_device_is_ready(self):
+        if not os.path.isdir("/sys/class/net/lo"):
+            self.skipTest("/sys/class/net/lo not present")
+        proc, calls = self._run_script(
+            "lo",
+            ["", ""],
+            ["10 (unmanaged)", "20 (unavailable)", "30 (disconnected)"],
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls.count("sleep 1"), 2)
+        self.assertEqual(calls[-1], "nmcli --wait 35 connection up test-conn")
+
+    def test_auto_activated_connection_skips_explicit_connection_up(self):
+        if not os.path.isdir("/sys/class/net/lo"):
+            self.skipTest("/sys/class/net/lo not present")
+        proc, calls = self._run_script(
+            "lo",
+            ["", "activated"],
+            ["20 (unavailable)", "100 (connected)"],
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls.count("sleep 1"), 1)
+        self.assertFalse(any("connection up" in call for call in calls))
+
+
 if __name__ == "__main__":
     unittest.main()
