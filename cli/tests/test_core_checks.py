@@ -16,7 +16,8 @@ import unittest
 from omarchy_m_test import hardware
 from omarchy_m_test.app import main
 from omarchy_m_test.consent import ACCEPT_PROMPT
-from omarchy_m_test.recording import ENDED, RecordedHost
+from omarchy_m_test.privacy import Scrubber
+from omarchy_m_test.recording import ENDED, RecordedHost, RecordingHost
 from omarchy_m_test.host import CommandResult
 from omarchy_m_test.packages import install_command
 from omarchy_m_test.safety import refusal
@@ -391,6 +392,355 @@ class KeyboardAutoTest(unittest.TestCase):
 
         self.assertNotIn(self.COMMAND, mac.commands_run)
         self.assertEqual(found["input.auto-keyboard-light"]["status"], "pass")
+
+
+class NotchStripTest(unittest.TestCase):
+    """Kernels from aurora-silicon/linux main drop appledrm's show_notch parameter: lab jobs j1202-133117-0188
+    (MacBook Air M1, J313, no notch) and j1203-020158-38a4 (MacBook Pro 16" M3 Max, J516C, 3456x2234) both
+    logged "appledrm: unknown parameter 'show_notch' ignored" and failed the script's line."""
+
+    DISPLAY_CHECK = ["bundled:apple-display-check", "--read-only"]
+    STRIP = "appledrm is showing the notch strip"
+    NO_PARAMETER = "this kernel has no appledrm show_notch parameter"
+    BOARDS = {
+        "j313": ("apple,j313\x00apple,t8103\x00apple,arm-platform\x00", "Apple MacBook Air (M1, 2020)\x00"),
+        "j516c": ("apple,j516c\x00apple,t6031\x00apple,arm-platform\x00", "Apple MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)\x00"),
+    }
+
+    def strip(self, board="j516c", parameter=None, chosen=None, aurora_chosen=None,
+              mode="3456x2234", notch=None, drm=None, script="FAIL") -> dict:
+        """The strip check on a Mac whose script printed `script` for the line, with the parameter's file
+        (None: absent), /chosen properties (None: absent; else their bytes), optional DRM notch sysfs state,
+        and the panel's preferred mode."""
+        rec = copy.deepcopy(M2_MAX)
+        compatible, model = self.BOARDS[board]
+        rec["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+        rec["files"]["/proc/device-tree/model"] = {"text": model}
+        rec["files"]["/sys/module/appledrm/parameters/show_notch"] = None if parameter is None else {"text": parameter}
+        rec["files"]["/proc/device-tree/chosen/aurora,show-notch"] = None if aurora_chosen is None else {"redacted_bytes": list(aurora_chosen)}
+        rec["files"]["/proc/device-tree/chosen/asahi,show-notch"] = None if chosen is None else {"redacted_bytes": list(chosen)}
+        if drm is None:
+            rec["dirs"]["/sys/class/drm"] = ["card1", "card1-DP-1", "card1-eDP-1"]
+            rec["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+            rec["files"]["/sys/class/drm/card1-eDP-1/modes"] = {"text": f"{mode}\n{mode.split('x')[0]}x1600\n"} if mode else None
+            rec["files"]["/sys/class/drm/card1-eDP-1/notch"] = None if notch is None else {"text": notch}
+        else:
+            entries, files = drm
+            rec["dirs"]["/sys/class/drm"] = list(entries)
+            for path, text in files.items():
+                rec["files"][path] = None if text is None else {"text": text}
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            f"{script} - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+        _, _, report = run(rec)
+
+        self.assertEqual(errors(SCHEMA, report), [])
+        return results(report)["display.notch-strip"]
+
+    def test_live_drm_notch_sysfs_takes_precedence_over_chosen_and_mode(self):
+        shown = self.strip(notch="shown\n", aurora_chosen=b"0\x00", chosen=b"0\x00", mode="3456x2160")
+        self.assertEqual((shown["status"], shown["classification"]["outcome"]), ("pass", "works"))
+        self.assertEqual(shown["evidence"], [
+            f"FAIL - {self.STRIP}",
+            f"{self.NO_PARAMETER}; /sys/class/drm/card1-eDP-1/notch is shown",
+        ])
+
+        hidden = self.strip(notch="hidden\n", aurora_chosen=b"1\x00", chosen=b"1\x00", mode="3456x2234")
+        self.assertEqual(hidden["status"], "fail")
+        self.assertEqual(hidden["evidence"][-1], f"{self.NO_PARAMETER}; /sys/class/drm/card1-eDP-1/notch is hidden")
+
+    def test_chosen_prefers_aurora_over_asahi_and_parses_nul_terminated_ascii(self):
+        found = self.strip(aurora_chosen=b"1\x00", chosen=b"0\x00", mode="3456x2160")
+        self.assertEqual((found["status"], found["classification"]["outcome"]), ("pass", "works"))
+        self.assertEqual(found["evidence"], [f"FAIL - {self.STRIP}", f"{self.NO_PARAMETER}; /chosen aurora,show-notch is 1"])
+
+        overridden = self.strip(aurora_chosen=b"0\x00", chosen=b"1\x00", mode="3456x2234")
+        self.assertEqual(overridden["status"], "fail")
+        self.assertEqual(overridden["evidence"][-1], f"{self.NO_PARAMETER}; /chosen aurora,show-notch is 0")
+
+        # Multi-string / trailing-byte properties match Linux of_property_read_string(): first C string wins.
+        trailing_zero = self.strip(aurora_chosen=b"0\x00extra", chosen=b"1\x00", mode="3456x2234")
+        self.assertEqual(trailing_zero["status"], "fail")
+        self.assertEqual(trailing_zero["evidence"][-1], f"{self.NO_PARAMETER}; /chosen aurora,show-notch is 0")
+
+        trailing_one = self.strip(aurora_chosen=b"1\x00\x00", chosen=b"0\x00", mode="3456x2160")
+        self.assertEqual(trailing_one["status"], "pass")
+        self.assertEqual(trailing_one["evidence"][-1], f"{self.NO_PARAMETER}; /chosen aurora,show-notch is 1")
+
+        legacy = self.strip(chosen=b"1\x00", mode="3456x2160")
+        self.assertEqual(legacy["status"], "pass")
+        self.assertEqual(legacy["evidence"][-1], f"{self.NO_PARAMETER}; /chosen asahi,show-notch is 1")
+
+    def test_unexpected_chosen_text_never_reaches_report_evidence(self):
+        secret = "my-private-host.local"
+        rec = copy.deepcopy(M2_MAX)
+        compatible, model = self.BOARDS["j516c"]
+        rec["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+        rec["files"]["/proc/device-tree/model"] = {"text": model}
+        rec["files"]["/sys/module/appledrm/parameters/show_notch"] = None
+        rec["files"]["/proc/device-tree/chosen/aurora,show-notch"] = None
+        rec["files"]["/proc/device-tree/chosen/asahi,show-notch"] = {"redacted_bytes": list(f"{secret}\x00".encode())}
+        rec["dirs"]["/sys/class/drm"] = ["card1-eDP-1"]
+        rec["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+        rec["files"]["/sys/class/drm/card1-eDP-1/notch"] = None
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+        _, _, report = run(rec)
+
+        self.assertEqual(errors(SCHEMA, report), [])
+        found = results(report)["display.notch-strip"]
+        self.assertEqual(found["status"], "fail")
+        self.assertEqual(found["evidence"][-1], f"{self.NO_PARAMETER}; /chosen asahi,show-notch does not enable the notch")
+        self.assertNotIn(secret, json.dumps(report))
+
+    def test_unreadable_parameter_and_unrecorded_replay_retain_script_failure(self):
+        # PermissionError on show_notch must not treat the parameter as missing.
+        rec_perm = copy.deepcopy(M2_MAX)
+        compatible, model = self.BOARDS["j516c"]
+        rec_perm["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+        rec_perm["files"]["/proc/device-tree/model"] = {"text": model}
+        rec_perm["files"]["/sys/module/appledrm/parameters/show_notch"] = {"error": "permission"}
+        rec_perm["dirs"]["/sys/class/drm"] = ["card1-eDP-1"]
+        rec_perm["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+        rec_perm["files"]["/sys/class/drm/card1-eDP-1/notch"] = {"text": "shown\n"}
+        edit_lines(rec_perm, self.DISPLAY_CHECK, lambda lines: [
+            f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+        _, _, report_perm = run(rec_perm)
+        found_perm = results(report_perm)["display.notch-strip"]
+        self.assertEqual(found_perm["status"], "fail")
+        self.assertNotIn(self.NO_PARAMETER, " ".join(found_perm["evidence"]))
+
+        # Older recording lacking show_notch / DRM probe entries keeps the recorded failure without RecordingMiss.
+        rec_old = copy.deepcopy(M2_MAX)
+        edit_lines(rec_old, self.DISPLAY_CHECK, lambda lines: [
+            f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+        _, _, report_old = run(rec_old)
+        found_old = results(report_old)["display.notch-strip"]
+        self.assertEqual(found_old["status"], "fail")
+        self.assertEqual(found_old["evidence"], [f"FAIL - {self.STRIP}"])
+
+    def test_unreadable_or_unrecorded_live_drm_notch_retains_script_failure(self):
+        # PermissionError, RecordingMiss, or unrecognized /notch content must not fall back to /chosen=1 and pass.
+        for label, notch_entry in (
+            ("permission", {"error": "permission"}),
+            ("unrecorded", ...),
+            ("empty", {"text": ""}),
+            ("unrecognized", {"text": "auto\n"}),
+        ):
+            with self.subTest(case=label):
+                rec = copy.deepcopy(M2_MAX)
+                compatible, model = self.BOARDS["j516c"]
+                rec["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+                rec["files"]["/proc/device-tree/model"] = {"text": model}
+                rec["files"]["/sys/module/appledrm/parameters/show_notch"] = None
+                rec["files"]["/proc/device-tree/chosen/aurora,show-notch"] = {"redacted_bytes": list(b"1\x00")}
+                rec["files"]["/proc/device-tree/chosen/asahi,show-notch"] = {"redacted_bytes": list(b"1\x00")}
+                rec["dirs"]["/sys/class/drm"] = ["card1-eDP-1"]
+                rec["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+                if notch_entry is not ...:
+                    rec["files"]["/sys/class/drm/card1-eDP-1/notch"] = notch_entry
+                edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+                    f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+                _, _, report = run(rec)
+                found = results(report)["display.notch-strip"]
+                self.assertEqual(found["status"], "fail")
+                self.assertEqual(found["evidence"], [f"FAIL - {self.STRIP}"])
+
+        # An error on the preferred connected eDP must not be bypassed by a later connector.
+        rec_two = copy.deepcopy(M2_MAX)
+        compatible, model = self.BOARDS["j516c"]
+        rec_two["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+        rec_two["files"]["/proc/device-tree/model"] = {"text": model}
+        rec_two["files"]["/sys/module/appledrm/parameters/show_notch"] = None
+        rec_two["dirs"]["/sys/class/drm"] = ["card1-eDP-1", "card2-eDP-1"]
+        rec_two["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+        rec_two["files"]["/sys/class/drm/card1-eDP-1/notch"] = {"error": "permission"}
+        rec_two["files"]["/sys/class/drm/card2-eDP-1/status"] = {"text": "connected\n"}
+        rec_two["files"]["/sys/class/drm/card2-eDP-1/notch"] = {"text": "shown\n"}
+        edit_lines(rec_two, self.DISPLAY_CHECK, lambda lines: [
+            f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+        _, _, report_two = run(rec_two)
+        found_two = results(report_two)["display.notch-strip"]
+        self.assertEqual(found_two["status"], "fail")
+        self.assertEqual(found_two["evidence"], [f"FAIL - {self.STRIP}"])
+
+    def test_enodev_on_drm_notch_falls_back_and_survives_recording_round_trip(self):
+        rec = copy.deepcopy(M2_MAX)
+        compatible, model = self.BOARDS["j516c"]
+        rec["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+        rec["files"]["/proc/device-tree/model"] = {"text": model}
+        rec["files"]["/sys/module/appledrm/parameters/show_notch"] = None
+        rec["files"]["/proc/device-tree/chosen/aurora,show-notch"] = {"redacted_bytes": list(b"1\x00")}
+        rec["files"]["/proc/device-tree/chosen/asahi,show-notch"] = None
+        rec["dirs"]["/sys/class/drm"] = ["card1-eDP-1"]
+        rec["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+        rec["files"]["/sys/class/drm/card1-eDP-1/notch"] = {"error": "nodev"}
+        edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+            f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+        recorder = RecordingHost(RecordedHost(rec, answers=[ENTER, ENDED]))
+        self.assertEqual(main(["--dry-run", "--unattended"], recorder, sections=(SECTIONS_BY_ID["display"],)), 0)
+        live_report = json.loads(recorder.inner.written[REPORT_FILE])
+        self.assertEqual(results(live_report)["display.notch-strip"]["status"], "pass")
+
+        saved = recorder.recording(Scrubber())
+        self.assertEqual(saved["files"]["/sys/class/drm/card1-eDP-1/notch"], {"error": "nodev"})
+
+        replayed_host = RecordedHost(saved, answers=[ENTER, ENDED])
+        self.assertEqual(main(["--dry-run", "--unattended"], replayed_host, sections=(SECTIONS_BY_ID["display"],)), 0)
+        replayed_report = json.loads(replayed_host.written[REPORT_FILE])
+        self.assertEqual(results(replayed_report)["display.notch-strip"]["status"], "pass")
+        self.assertEqual(results(replayed_report)["display.notch-strip"]["evidence"],
+                         results(live_report)["display.notch-strip"]["evidence"])
+
+    def test_recording_round_trip_preserves_chosen_verdict_and_scrubs_private_text(self):
+        cases = (
+            ("binary_trailing", b"1\x00\xff", b"0\x00", "pass", None),
+            ("private_trailing", b"1\x00lab-private-wlan", b"0\x00", "pass", "lab-private-wlan"),
+            ("private_value_wins", b"secret-host.local\x00", b"1\x00", "fail", "secret-host.local"),
+        )
+        for name, aurora_raw, asahi_raw, want_status, secret in cases:
+            with self.subTest(case=name):
+                rec = copy.deepcopy(M2_MAX)
+                compatible, model = self.BOARDS["j516c"]
+                rec["files"]["/proc/device-tree/compatible"] = {"text": compatible}
+                rec["files"]["/proc/device-tree/model"] = {"text": model}
+                rec["files"]["/sys/module/appledrm/parameters/show_notch"] = None
+                rec["files"]["/proc/device-tree/chosen/aurora,show-notch"] = {"redacted_bytes": list(aurora_raw)}
+                rec["files"]["/proc/device-tree/chosen/asahi,show-notch"] = {"redacted_bytes": list(asahi_raw)}
+                rec["dirs"]["/sys/class/drm"] = ["card1-eDP-1"]
+                rec["files"]["/sys/class/drm/card1-eDP-1/status"] = {"text": "connected\n"}
+                rec["files"]["/sys/class/drm/card1-eDP-1/notch"] = None
+                rec["files"]["/sys/class/drm/card1-eDP-1/modes"] = {"text": "3456x2160\n"}
+                edit_lines(rec, self.DISPLAY_CHECK, lambda lines: [
+                    f"FAIL - {self.STRIP}" if line.endswith(self.STRIP) else line for line in lines])
+
+                recorder = RecordingHost(RecordedHost(rec, answers=[ENTER, ENDED]))
+                self.assertEqual(main(["--dry-run", "--unattended"], recorder, sections=(SECTIONS_BY_ID["display"],)), 0)
+                live_report = json.loads(recorder.inner.written[REPORT_FILE])
+                self.assertEqual(results(live_report)["display.notch-strip"]["status"], want_status)
+
+                saved = recorder.recording(Scrubber())
+                if secret is not None:
+                    self.assertNotIn(secret, json.dumps(saved))
+
+                replayed_host = RecordedHost(saved, answers=[ENTER, ENDED])
+                self.assertEqual(main(["--dry-run", "--unattended"], replayed_host, sections=(SECTIONS_BY_ID["display"],)), 0)
+                replayed_report = json.loads(replayed_host.written[REPORT_FILE])
+                self.assertEqual(results(replayed_report)["display.notch-strip"]["status"], want_status)
+                self.assertEqual(results(replayed_report)["display.notch-strip"]["evidence"],
+                                 results(live_report)["display.notch-strip"]["evidence"])
+
+    def test_invalid_aurora_chosen_falls_back_to_asahi_matching_kernel_helper(self):
+        for raw in (b"", b"\x00", b"0"):
+            with self.subTest(aurora_chosen=raw):
+                found = self.strip(aurora_chosen=raw, chosen=b"1\x00", mode="3456x2160")
+                self.assertEqual(found["status"], "pass")
+                self.assertEqual(found["evidence"][-1], f"{self.NO_PARAMETER}; /chosen asahi,show-notch is 1")
+
+    def test_chosen_hidden_and_non_string_values_fail(self):
+        for raw in (b"0\x00", b"n\x00", b"false\x00", b"off\x00", b"yes\x00", b"10\x00",
+                    b"", b"\x00", b"1", b"\x00\x00\x00\x01", b"\x00\x00\x00\x00"):
+            with self.subTest(chosen=raw):
+                found = self.strip(chosen=raw, mode="3456x2234")
+                self.assertEqual(found["status"], "fail")
+                self.assertIn("/chosen asahi,show-notch", found["evidence"][-1])
+
+    def test_the_m3_max_passes_on_the_panels_full_height_when_chosen_says_nothing(self):
+        for mode in ("3024x1964", "3024x1986", "3456x2234", "3472x2266", "2560x1664", "2880x1864"):
+            with self.subTest(mode=mode):
+                found = self.strip(mode=mode)
+
+                self.assertEqual(found["status"], "pass")
+                self.assertEqual(found["evidence"][-1], f"{self.NO_PARAMETER}; the panel runs {mode}, the notch rows included")
+
+    def test_the_m3_max_fails_on_the_panels_short_mode_when_chosen_says_nothing(self):
+        found = self.strip(mode="3456x2160")
+
+        self.assertEqual(found["status"], "fail")
+        self.assertEqual(found["evidence"][-1],
+                         f"{self.NO_PARAMETER}; no DRM notch state or /chosen show-notch is set and the panel runs 3456x2160")
+
+    def test_the_m3_max_fails_when_nothing_tells_whether_the_strip_is_shown(self):
+        found = self.strip(mode=None)
+
+        self.assertEqual(found["status"], "fail")
+        self.assertIn("the panel runs an unknown mode", found["evidence"][-1])
+
+    def test_drm_connectors_are_sorted_and_prefer_connected_edp(self):
+        # M5 two-card DCP split: card1-eDP-1 disconnected, card2-eDP-1 connected (even if listed out of order).
+        drm = (
+            ["card2-eDP-1", "card1-eDP-1", "card1-DP-1", "card2"],
+            {
+                "/sys/class/drm/card1-eDP-1/status": "disconnected\n",
+                "/sys/class/drm/card1-eDP-1/notch": "hidden\n",
+                "/sys/class/drm/card1-eDP-1/modes": "3024x1890\n",
+                "/sys/class/drm/card2-eDP-1/status": "connected\n",
+                "/sys/class/drm/card2-eDP-1/notch": "shown\n",
+                "/sys/class/drm/card2-eDP-1/modes": "3024x1964\n",
+            },
+        )
+        found = self.strip(drm=drm)
+        self.assertEqual(found["status"], "pass")
+        self.assertEqual(found["evidence"][-1], f"{self.NO_PARAMETER}; /sys/class/drm/card2-eDP-1/notch is shown")
+
+        # When the connected eDP has no notch sysfs attribute, a disconnected eDP's notch must not override it.
+        drm_no_notch = (
+            ["card1-eDP-1", "card2-eDP-1"],
+            {
+                "/sys/class/drm/card1-eDP-1/status": "disconnected\n",
+                "/sys/class/drm/card1-eDP-1/notch": "hidden\n",
+                "/sys/class/drm/card1-eDP-1/modes": "3024x1890\n",
+                "/sys/class/drm/card2-eDP-1/status": "connected\n",
+                "/sys/class/drm/card2-eDP-1/notch": None,
+                "/sys/class/drm/card2-eDP-1/modes": "3024x1986\n",
+            },
+        )
+        found_mode = self.strip(drm=drm_no_notch)
+        self.assertEqual(found_mode["status"], "pass")
+        self.assertEqual(found_mode["evidence"][-1], f"{self.NO_PARAMETER}; the panel runs 3024x1986, the notch rows included")
+
+        # Multiple connected eDP connectors sort deterministically by card index (card2 before card10).
+        drm_sorted = (
+            ["card10-eDP-1", "card2-eDP-1"],
+            {
+                "/sys/class/drm/card10-eDP-1/status": "connected\n",
+                "/sys/class/drm/card10-eDP-1/notch": "hidden\n",
+                "/sys/class/drm/card2-eDP-1/status": "connected\n",
+                "/sys/class/drm/card2-eDP-1/notch": "shown\n",
+            },
+        )
+        found_sorted = self.strip(drm=drm_sorted)
+        self.assertEqual(found_sorted["status"], "pass")
+        self.assertEqual(found_sorted["evidence"][-1], f"{self.NO_PARAMETER}; /sys/class/drm/card2-eDP-1/notch is shown")
+
+    def test_the_m1_air_has_no_notch_so_the_strip_check_is_skipped(self):
+        for chosen, mode, notch in ((None, "2560x1600", None), (b"1\x00", "2560x1600", "hidden\n"), (None, None, None)):
+            with self.subTest(chosen=chosen, mode=mode, notch=notch):
+                found = self.strip(board="j313", chosen=chosen, mode=mode, notch=notch)
+
+                self.assertEqual(found["status"], "skip")
+                self.assertEqual(found["evidence"][0], f"FAIL - {self.STRIP}")
+                self.assertEqual(found["evidence"][-1], f"this Mac has no notch; {self.NO_PARAMETER}")
+
+    def test_the_parameter_still_decides_when_the_kernel_has_it(self):
+        for parameter, status in (("Y\n", "pass"), ("N\n", "fail")):
+            with self.subTest(parameter=parameter):
+                found = self.strip(parameter=parameter, chosen=b"1\x00", notch="shown\n",
+                                   script="ok" if parameter == "Y\n" else "FAIL")
+
+                self.assertEqual(found["status"], status)
+                self.assertNotIn(self.NO_PARAMETER, " ".join(found["evidence"]))
+
+    def test_a_passing_script_line_is_left_alone(self):
+        found = self.strip(script="ok", board="j313")
+
+        self.assertEqual((found["status"], found["evidence"]), ("pass", [f"ok - {self.STRIP}"]))
 
 
 class ScriptFailureTest(unittest.TestCase):

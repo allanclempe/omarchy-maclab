@@ -90,6 +90,7 @@ without ssh-keygen. Record mode passes signing straight through.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
@@ -245,7 +246,7 @@ class RecordedHost:
         if entry is None:
             raise FileNotFoundError(path)
         if "error" in entry:
-            raise READ_ERRORS.get(entry["error"], OSError)(path)
+            raise _read_error(entry["error"], path)
         if "text" in entry:
             return entry["text"].encode("utf-8")
         if "redacted_bytes" in entry:
@@ -262,7 +263,7 @@ class RecordedHost:
         if names is None:
             raise FileNotFoundError(path)
         if isinstance(names, dict):
-            raise READ_ERRORS.get(names.get("error"), OSError)(path)
+            raise _read_error(names.get("error"), path)
         return sorted(names)
 
     def regular_files(self, path: str) -> list[str]:
@@ -593,11 +594,19 @@ class ReadError:
 READ_ERRORS: dict[str, type[OSError]] = {"permission": PermissionError, "timeout": TimeoutError, "unreadable": OSError}
 
 
+def _read_error(kind: str | None, path: str) -> OSError:
+    if kind == "nodev":
+        return OSError(errno.ENODEV, "no such device", path)
+    return READ_ERRORS.get(kind or "", OSError)(path)
+
+
 def _error_kind(problem: OSError) -> str:
     if isinstance(problem, PermissionError):
         return "permission"
     if isinstance(problem, TimeoutError):
         return "timeout"
+    if problem.errno == errno.ENODEV:
+        return "nodev"
     return "unreadable"
 
 
@@ -639,9 +648,12 @@ def _projected(entry: dict[str, Any]) -> dict[str, Any]:
 
 def _file_projected(path: str, data: Any) -> Any:
     from .external_display import debugfs_projection, is_debugfs_state
+    from .scripts import is_notch_chosen_path, notch_chosen_projection
 
     if isinstance(data, bytes) and is_debugfs_state(path):
         return debugfs_projection(data.decode("utf-8", "replace")).encode("utf-8")
+    if isinstance(data, bytes) and is_notch_chosen_path(path):
+        return notch_chosen_projection(data)
     return data
 
 
