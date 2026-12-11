@@ -579,6 +579,13 @@ func TestLabLendCrashSafeBlockRetirementOnStartupAndNameReuseCleanup(t *testing.
 
 	// Simulate an interrupted Block: write Block policy to labd.db WITHOUT
 	// calling endEnrollmentsOf, then run startup reconcileBlockedDevices().
+	// At startup no device loop is running yet; here the lent Mac's is (its
+	// first baseline saves the device), so stop it first or it writes the
+	// retired row back.
+	v.mu.Lock()
+	v.forgotten = true
+	close(v.stop)
+	v.mu.Unlock()
 	if err := l.s.store.block(edithID, maintainerID, "policy violation", l.clock.Now()); err != nil {
 		t.Fatalf("store.block: %v", err)
 	}
