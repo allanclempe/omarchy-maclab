@@ -1,11 +1,13 @@
 """Synthetic host/protocol fixtures only; none is a GPU runtime measurement."""
 import copy
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 import tempfile
 import subprocess
 import importlib.util
@@ -86,7 +88,7 @@ class ProtocolTests(unittest.TestCase):
                    lambda p:p['driver_libraries'][0].update(system_provider=False)]
         for mutate in mutations:
             p=probe();mutate(p);self.assertEqual(gpu.parse_run(json.dumps(p),'compute')['status'],'fail')
-    def test_mesa_honeykrisp_native_identity_is_a_required_pair(self):
+    def test_native_apple_identity_is_a_required_pair(self):
         self.assertEqual(gpu.parse_run(json.dumps(probe(driver_id=26)),'compute')['status'],'pass')
         self.assertEqual(gpu.parse_run(json.dumps(probe(driver_id=35)),'compute')['status'],'pass')
         # No PCI-vendor override or arbitrary Mesa/software/MoltenVK admission.
@@ -450,8 +452,6 @@ class LauncherGuards(unittest.TestCase):
         self.assertEqual(self.operation.run('compute'), {'status':'unsupported','reason':'helper-not-built'})
 
     def test_launcher_allows_honeykrisp_and_borealis_driver_ids(self):
-        import hashlib, os, tempfile
-        from unittest import mock
         op = self.operation
         self.assertEqual(op.NATIVE_DRIVER_IDS, (26, 35))
         with tempfile.TemporaryDirectory() as tmp:
