@@ -63,10 +63,29 @@ def _axes(values: dict) -> str:
     return ", ".join(f"{axis} {value}" for axis, value in sorted(values.items()))
 
 
+def _orientation_only(found: dict) -> list[str]:
+    seen = [
+        device.get("name") or "unnamed"
+        for device in found["iio"]
+        if "accel" not in device
+        and "gyro" not in device
+        and (device.get("quaternion") or device.get("name") == "aop-sensors-devmotion6")
+    ]
+    return list(dict.fromkeys(seen))
+
+
 def _motion(found: dict, has_lid: bool | None) -> dict:
     accelerometers = _devices(found, "accel")
     if not accelerometers:
-        return _unexpected(MOTION, _why_absent(found, "accelerometer"), has_lid, "a desktop Mac has no motion sensors")
+        result = _unexpected(MOTION, _why_absent(found, "accelerometer"), has_lid, "a desktop Mac has no motion sensors")
+        if has_lid is not False:
+            fusion = _orientation_only(found)
+            if fusion:
+                verb = "exposes" if len(fusion) == 1 else "expose"
+                result["evidence"].append(
+                    f"{', '.join(fusion)} {verb} orientation quaternion only, not accelerometer or gyroscope channels"
+                )
+        return result
     device = accelerometers[0]
     evidence = []
     if not device["accel"]:
