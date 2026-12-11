@@ -552,9 +552,9 @@ func TestMineOnMacsHasTheSameCardsAndAnExternalVolunteerSeesOnlyTheirOwn(t *test
 	if body := grace.page("/macs") + grace.page("/macs/linus-air") + grace.page("/macs?show=mine"); strings.Contains(body, "topic-of-linus-air") || strings.Contains(body, "topic-of-ravis-air") {
 		t.Error("an M team member is shown the topic of a Mac they do not lend")
 	}
-	// All and Leased by me are the fleet's table still.
-	if page := mainOf(t, grace.page("/macs")); page.count(t, "section.mac-card") != 0 || page.count(t, "tr#mac-m1-pro") != 1 {
-		t.Error("Macs, All, is not the fleet's table")
+	// All and Leased by me are the fleet by Chip still.
+	if page := mainOf(t, grace.page("/macs")); page.count(t, "section.mac-card") != 0 || page.count(t, "article#mac-m1-pro") != 1 {
+		t.Error("Macs, All, is not the fleet by Chip")
 	}
 	// A Mac's own page leads back to where its cards are.
 	if own := linus.macPage("linus-air", ""); !strings.Contains(own, `<a href="/my-macs">My Macs</a>`) {

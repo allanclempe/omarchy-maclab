@@ -983,16 +983,55 @@ form.inline { display: inline; }
 @media (min-width: 1520px) { .split { align-items: start; grid-template-columns: minmax(0, 1fr) 22rem; } }
 .list .actions { justify-content: flex-end; white-space: nowrap; }
 
-/* the Macs table: a Mac's name and model, its state and why, its Lease */
+/* Macs: a row per generation, a slot per Chip, a card per Mac. Cards and
+   slots keep their width and wrap onto the next line when a row is full. */
 
-.macs-table td:first-child a { font-family: var(--mono); font-size: 0.92em; font-weight: 700; text-decoration: none; }
-.macs-table td:last-child, .macs-table th:last-child { padding-right: 0; text-align: right; }
-.macs-table .sub { color: var(--comment); display: block; font-size: 0.86em; margin-top: 0.15em; }
-.macs-table details { margin-top: 0.3em; }
-.macs-table summary { color: var(--comment); cursor: pointer; font-size: 0.86em; list-style: none; }
-.macs-table summary::-webkit-details-marker { display: none; }
-.macs-table summary:hover { color: var(--white); }
-.macs-table details .form-inline { margin-top: 0.4rem; }
+.macs-bar { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 0.6rem 1rem; justify-content: space-between; margin-bottom: 1.25rem; }
+.enroll { position: relative; }
+.enroll > summary { list-style: none; }
+.enroll > summary::-webkit-details-marker { display: none; }
+.enroll-body { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); margin-top: 0.5rem; max-width: 34rem; padding: 0.8rem 1rem; }
+.enroll-body p { color: var(--fg-dim); font-size: 0.9em; margin: 0 0 0.6em; }
+
+.mac-pics { height: 0; overflow: hidden; position: absolute; width: 0; }
+.chip-rows { display: flex; flex-direction: column; gap: 1.6rem; }
+.chip-row-title { font-family: var(--mono); font-size: 1rem; margin: 0 0 0.6rem; }
+.chip-slots { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.chip-slot { align-content: flex-start; background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-lg); box-sizing: border-box; display: flex; flex: none; flex-direction: column; gap: 0.6rem; padding: 0.6rem; width: calc(232px + 1.2rem + 2px); }
+.chip-slot-wide { flex: 1 1 100%; width: auto; }
+.chip-slot-none { background: transparent; border-style: dashed; min-height: 3.5rem; opacity: 0.45; }
+.chip-slot-title { color: var(--comment); font-family: var(--mono); font-size: 0.82rem; font-weight: 400; letter-spacing: normal; margin: 0 0.15rem; text-transform: none; }
+.chip-slot-macs { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.chip-slot-empty { border: 1px dashed var(--border); border-radius: var(--radius-lg); color: var(--comment); font-size: 0.87em; margin: 0; padding: 1.1rem 0.8rem; text-align: center; }
+
+.mac-tile { background: var(--night); border: 1.5px solid var(--green); border-radius: 12px; box-sizing: border-box; display: flex; flex-direction: column; gap: 0.25rem; overflow-wrap: anywhere; padding: 0.6rem 0.75rem 0.75rem; position: relative; width: 232px; }
+.mac-tile-head { display: flex; justify-content: center; position: relative; }
+.mac-pic { color: var(--state-colour, var(--fg-dim)); height: 77px; width: 112px; }
+.mac-tile.state-paused .mac-pic, .mac-tile.state-offline .mac-pic { opacity: 0.6; }
+.mac-tile-name { font-family: var(--mono); font-size: 0.92em; font-weight: 700; text-decoration: none; }
+.mac-tile .state { font-size: 0.9em; }
+.mac-tile .sub { color: var(--comment); display: block; font-size: 0.82em; }
+.mac-tile-lease { font-size: 0.86em; }
+.mac-tile .mac-handle { flex-wrap: wrap; white-space: normal; }
+
+.mac-menu { position: absolute; right: -0.35rem; top: -0.2rem; }
+.mac-menu > summary { align-items: center; border-radius: var(--radius); color: var(--comment); cursor: pointer; display: flex; height: 2.25rem; justify-content: center; list-style: none; width: 2.25rem; }
+.mac-menu > summary::-webkit-details-marker { display: none; }
+.mac-menu > summary:hover, .mac-menu[open] > summary { background: var(--storm); color: var(--white); }
+.mac-menu > summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+.mac-menu-list { background: var(--storm); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: 0 10px 30px rgb(0 0 0 / 0.45); display: flex; flex-direction: column; min-width: 16rem; padding: 0.35rem; position: absolute; right: 0; top: calc(100% + 0.25rem); z-index: 20; }
+.mac-menu-list form { margin: 0; }
+.mac-menu-list a, .mac-menu-item, .mac-menu-list .take button:not(.armed) { background: transparent; border: 0; border-radius: var(--radius); box-sizing: border-box; color: var(--text); cursor: pointer; display: block; font: inherit; font-size: 0.9rem; padding: 0.5rem 0.6rem; text-align: left; text-decoration: none; width: 100%; }
+.mac-menu-list .take button { display: block; text-align: left; width: 100%; }
+.mac-menu-list .take button:not(.armed) { color: var(--red); }
+.mac-menu-list a:hover, .mac-menu-item:hover, .mac-menu-list .take button:not(.armed):hover { background: var(--terminal-black); color: var(--white); }
+.mac-menu-lease { align-items: center; display: flex; gap: 0.4rem; }
+.mac-menu-lease label { color: var(--fg-dim); flex: none; font-size: 0.88rem; padding-left: 0.6rem; }
+.mac-menu-lease input { width: 2.6em; }
+.mac-menu-off { color: var(--comment); display: block; font-size: 0.9rem; padding: 0.5rem 0.6rem; }
+.mac-menu-why { color: var(--comment); display: block; font-size: 0.8rem; padding: 0 0.6rem 0.3rem; }
+.mac-menu-off .mac-menu-why { padding: 0.15rem 0 0; }
+.mac-menu-sep { border: 0; border-top: 1px solid var(--border); margin: 0.3rem 0; }
 
 .state { align-items: center; color: var(--state-colour, var(--fg-dim)); display: inline-flex; font-weight: 600; gap: 0.45em; white-space: nowrap; }
 .state::before { background: currentColor; border-radius: 50%; content: ""; flex: none; height: 7px; width: 7px; }
@@ -1105,7 +1144,6 @@ button.chip.current { background: var(--storm); }
   .stack tr.person-detail { padding: 0; }
   .stack tr.person-detail > td { padding: 1rem 0.6rem; }
   .stack .actions { justify-content: flex-start; padding: 0.4em 0.3em 0; white-space: normal; }
-  .macs-table td:last-child { text-align: left; }
   .stack td:has(> .actions:empty) { display: none; }
   .scroll:has(> .stack) { overflow: visible; }
 }

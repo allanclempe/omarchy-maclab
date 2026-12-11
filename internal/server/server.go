@@ -2018,48 +2018,63 @@ func (s *Server) hReset(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, said+"\n")
 }
 
+// hardResetRefusal is why p may send no Hard reset to v's Mac now, or nil:
+// what hardResetBy refuses, asked without sending one, so that Macs offers
+// only a Hard reset the lab would take.
+func (s *Server) hardResetRefusal(v *dev, p Person) error {
+	// A reset restarts the Mac, so a Lease fences it like a job.
+	if err := s.fence(v, p, fenceReset); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	switch noReset := v.noHardResetLocked(); {
+	case v.d.IsVolunteer():
+		return refuse(http.StatusForbidden, "no Hard reset was sent: %s", noReset)
+	case noReset != "":
+		return refuse(s.cables.status(), "no Hard reset was sent: %s", noReset)
+	}
+	return v.resetBlockedLocked()
+}
+
+// resetBlockedLocked is why v's Mac takes no Hard reset in its state now.
+// One at a time: a second press sends no second reset while the first is on
+// its way, nor while the lab waits for it to bring the Mac back.
+func (v *dev) resetBlockedLocked() error {
+	name := v.d.Name
+	switch {
+	case v.d.State == api.StateBusy:
+		return refuse(http.StatusConflict, "%s is busy; cancel its job instead", name)
+	case v.d.State == api.StateRecovering:
+		return refuse(http.StatusConflict, "%s is being recovered already (%s)", name, v.d.StateReason)
+	case v.resetting:
+		return refuse(http.StatusConflict, "a Hard reset of %s is on its way already", name)
+	case v.goneWhy != "":
+		return refuse(http.StatusNotFound, "no Hard reset was sent: %s", v.goneWhy)
+	case v.forgotten:
+		return refuse(http.StatusNotFound, "no Hard reset was sent: %s is leaving the lab", name)
+	}
+	return nil
+}
+
 // hardResetBy is p's Hard reset of v's Mac: allowed to a Maintainer and to
 // the holder of a Lease on it, never on a Volunteer's Mac, and only where
 // the lab can place the Mac. It returns what to tell p once it is sent.
 func (s *Server) hardResetBy(ctx context.Context, v *dev, p Person) (said string, err error) {
-	// A reset restarts the Mac, so a Lease fences it like a job.
-	if err := s.fence(v, p, fenceReset); err != nil {
+	if err := s.hardResetRefusal(v, p); err != nil {
 		return "", err
 	}
-	v.mu.Lock()
-	name, volunteers, noReset := v.d.Name, v.d.IsVolunteer(), v.noHardResetLocked()
-	v.mu.Unlock()
-	switch {
-	case volunteers:
-		return "", refuse(http.StatusForbidden, "no Hard reset was sent: %s", noReset)
-	case noReset != "":
-		return "", refuse(s.cables.status(), "no Hard reset was sent: %s", noReset)
-	}
+	name := v.snapshot().Name
 	why := "Hard reset by " + orStr(p.Handle, "a Maintainer")
 	back, err := s.rejoin(v, why)
 	if err != nil {
 		return "", refuse(http.StatusNotFound, "%v", err)
 	}
-	// One at a time: a second press sends no second reset while the first
-	// is on its way, nor while the lab waits for it to bring the Mac back.
 	v.mu.Lock()
-	prev, reason := v.d.State, v.d.StateReason
-	switch {
-	case prev == api.StateBusy:
+	prev := v.d.State
+	if err := v.resetBlockedLocked(); err != nil {
 		v.mu.Unlock()
-		return "", refuse(http.StatusConflict, "%s is busy; cancel its job instead", name)
-	case prev == api.StateRecovering:
-		v.mu.Unlock()
-		return "", refuse(http.StatusConflict, "%s is being recovered already (%s)", name, reason)
-	case v.resetting:
-		v.mu.Unlock()
-		return "", refuse(http.StatusConflict, "a Hard reset of %s is on its way already", name)
-	case v.goneWhy != "":
-		v.mu.Unlock()
-		return "", refuse(http.StatusNotFound, "no Hard reset was sent: %s", v.goneWhy)
-	case v.forgotten:
-		v.mu.Unlock()
-		return "", refuse(http.StatusNotFound, "no Hard reset was sent: %s is leaving the lab", name)
+		return "", err
 	}
 	v.resetting = true
 	v.mu.Unlock()

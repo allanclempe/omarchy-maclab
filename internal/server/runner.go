@@ -564,6 +564,7 @@ func (s *Server) runJobAsked(ctx context.Context, v *dev, j *api.Job, c *jobCanc
 	// For an incomplete job, queue the replacement before finishAt marks this
 	// attempt JobDone so queueFirstBaseline's unfinished scan always observes
 	// either this job or its replacement.
+	r.markLeasedOver()
 	if outcome == api.OutcomeIncomplete && gone == "" {
 		r.retry()
 	}
@@ -584,6 +585,20 @@ const jobsDrained = "jobs are drained for a Deploy or a Maintenance run: it is s
 // lab-agent stopped it by itself.
 func windowCut(what string) (string, string) {
 	return api.OutcomeIncomplete, "the Mac's Availability window closed " + what
+}
+
+// markLeasedOver says the job ran under a Lease when one was taken over it
+// while it ran: its holder, not labd, decides whether it runs again.
+func (r *jobRun) markLeasedOver() {
+	r.v.mu.Lock()
+	over := r.v.leasedOver == r.j.ID
+	if over {
+		r.v.leasedOver = ""
+	}
+	r.v.mu.Unlock()
+	if over && !r.j.UnderLease {
+		r.s.updateJob(r.j, func(j *api.Job) { j.UnderLease = true })
+	}
 }
 
 // retry queues an incomplete job again as a new job; like any job on a

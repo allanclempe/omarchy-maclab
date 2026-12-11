@@ -104,7 +104,7 @@ func TestAMacsPageIsForWhoeverSeesTheMac(t *testing.T) {
 		t.Errorf("a Volunteer's page does not lead back to My Macs: %s", own)
 	}
 	// Macs names each Mac as the link to its page.
-	if rows, _ := macRows(grace.macsPage("")); !strings.Contains(rows["m1-pro"], `<a href="/macs/m1-pro">m1-pro</a>`) {
+	if rows, _ := macRows(grace.macsPage("")); !strings.Contains(rows["m1-pro"], `href="/macs/m1-pro">m1-pro</a>`) {
 		t.Errorf("Macs does not link a Mac's page: %s", rows["m1-pro"])
 	}
 }

@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 110">
+ <defs>
+  <radialGradient id="three-air-15-shadow">
+   <stop offset="0" stop-color="#03050a" stop-opacity=".98"/>
+   <stop offset=".43" stop-color="#03050a" stop-opacity=".77"/>
+   <stop offset=".73" stop-color="#03050a" stop-opacity=".37"/>
+   <stop offset="1" stop-color="#03050a" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="three-air-15-lid" y2=".59">
+   <stop offset="0" stop-color="#f5ead7"/>
+   <stop offset="1" stop-color="#9a8770"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-bezel" x2=".88" y2="1">
+   <stop offset="0" stop-color="#212630"/>
+   <stop offset=".42" stop-color="#12151d"/>
+   <stop offset="1" stop-color="#090d15"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-glass" x1=".03" x2=".97" y2="1">
+   <stop offset="0" stop-color="#252f3d"/>
+   <stop offset=".29" stop-color="#161d2b"/>
+   <stop offset=".72" stop-color="#0d131d"/>
+   <stop offset="1" stop-color="#0b1019"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-sheen" x1=".11" x2=".8" y2=".87">
+   <stop offset="0" stop-color="#c5ddf1" stop-opacity=".15"/>
+   <stop offset=".38" stop-color="#abc8e6" stop-opacity=".04"/>
+   <stop offset="1" stop-color="#6b89b0" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-deck" x1=".02" y1=".06" x2=".9" y2=".98">
+   <stop offset="0" stop-color="#f8efdf"/>
+   <stop offset=".43" stop-color="#e7dac5"/>
+   <stop offset=".79" stop-color="#cbb99d"/>
+   <stop offset="1" stop-color="#d6c5ac"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-lip" x1=".07" y1=".11" x2=".8" y2=".9">
+   <stop offset="0" stop-color="#f0e4d1"/>
+   <stop offset=".43" stop-color="#cebca1"/>
+   <stop offset="1" stop-color="#8c7d6a"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-side" x1=".61" x2=".39" y2="1">
+   <stop offset="0" stop-color="#cbbca7"/>
+   <stop offset=".48" stop-color="#a39177"/>
+   <stop offset="1" stop-color="#70634f"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-pad" x1=".05" y1=".05" x2=".88" y2=".85">
+   <stop offset="0" stop-color="#e9ddc9"/>
+   <stop offset="1" stop-color="#cebea5"/>
+  </linearGradient>
+  <linearGradient id="three-air-15-keys" x2="0" y2="1">
+   <stop offset="0" stop-color="#4a505b"/>
+   <stop offset=".27" stop-color="#363c46"/>
+   <stop offset="1" stop-color="#232833"/>
+  </linearGradient>
+ </defs>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 76.078977 84.491262)">
+  <ellipse cx="2.4" cy="3.9" rx="62.43" ry="45.71" fill="url(#three-air-15-shadow)" opacity=".8"/>
+  <ellipse cx=".9" cy="4.5" rx="47.33" ry="35.26" fill="url(#three-air-15-shadow)" opacity=".78"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 -0.125478 0.991601 55.712955 6.115563)">
+  <path d="M4.7 0h91.3q4.7 0 4.7 4.7v55.85q0 2-2 2h-96.7q-2 0-2-2v-55.85q0-4.7 4.7-4.7Z" fill="url(#three-air-15-lid)" stroke="#8a7d69" stroke-width=".48"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 -0.125478 0.991601 55.113543 6.075442)">
+  <path d="M4.7 0h91.3q4.7 0 4.7 4.7v55.85q0 2-2 2h-96.7q-2 0-2-2v-55.85q0-4.7 4.7-4.7Z" fill="url(#three-air-15-lid)"/>
+  <path d="M4.84 .68h91.02q4.16 0 4.16 4.16v55.71q0 1.45-1.45 1.45h-96.44q-1.45 0-1.45-1.45v-55.71q0-4.16 4.16-4.16Z" fill="url(#three-air-15-bezel)"/>
+  <path d="M.47 30.65V4.7Q.48 .42 4.7 .43H96" fill="none" stroke="#fff4df" stroke-width=".48" stroke-opacity=".71" stroke-linecap="round"/>
+  <path d="M4.7 2.45H42.65V5.56Q42.65 6.61 43.7 6.61H57Q58.05 6.61 58.05 5.56V2.45H96Q98.1 2.45 98.1 4.55V56.7Q98.1 57.9 96.9 57.9H3.8Q2.6 57.9 2.6 56.7V4.55Q2.6 2.45 4.7 2.45Z" fill="url(#three-air-15-glass)" stroke="#05070b" stroke-width=".35"/>
+  <path d="M4.7 2.45H42.65V5.56Q42.65 6.61 43.7 6.61H57Q58.05 6.61 58.05 5.56V2.45H96Q98.1 2.45 98.1 4.55V56.7Q98.1 57.9 96.9 57.9H3.8Q2.6 57.9 2.6 56.7V4.55Q2.6 2.45 4.7 2.45Z" fill="currentColor" class="lit" fill-opacity="0.35"/>
+  <path d="M4.32 6.61Q4.32 3.84 7.57 3.67L24.18 3.67L66.68 56.9H45.96L4.32 22.13Z" fill="url(#three-air-15-sheen)"/>
+  <circle cx="50.35" cy="4.41" r=".91" fill="#080d15" stroke="#303a49" stroke-width=".25"/>
+  <circle cx="50.24" cy="4.29" r=".3" fill="#7892b4" opacity=".64"/>
+ </g>
+ <path d="M103.9 95.29Q105.26 95.19 106.23 94.73L134.01 81.76Q134.7 81.44 134.7 81.17L134.7 83.73Q134.7 84 134.01 84.32L106.23 97.29Q105.26 97.75 103.9 97.85Z" fill="url(#three-air-15-side)"/>
+ <path d="M17.46 82.69Q17.46 83.18 19.71 83.51L100.79 95.14Q102.54 95.39 103.9 95.29L103.9 97.85Q102.54 97.95 100.79 97.7L19.71 86.07Q17.46 85.74 17.46 85.25Z" fill="url(#three-air-15-lip)"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 47.870909 68.22282)">
+  <path d="M4 0h92.7q4 0 4 4v57.3q0 4-4 4h-92.7q-4 0-4-4v-57.3q0-4 4-4Z" fill="url(#three-air-15-deck)"/>
+ </g>
+ <path d="M17.46 82.69Q17.46 83.18 19.71 83.51L100.79 95.14Q102.54 95.39 103.9 95.29" fill="none" stroke="#fff4df" stroke-width=".48" stroke-opacity=".82" stroke-linecap="round"/>
+ <path d="M17.46 85.25Q17.46 85.74 19.71 86.07L100.79 97.7Q104.29 98.2 106.23 97.29L134.01 84.32" fill="none" stroke="#070b13" stroke-width=".37" stroke-opacity=".6" stroke-linecap="round"/>
+ <g transform="matrix(-0.48481 0.226368 0 0.965926 135.945113 80.858451)">
+  <circle cx="12.41" cy="1.23" r=".7" fill="#171e2b" stroke="#fff4df" stroke-opacity=".49" stroke-width=".25"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 47.870909 68.22282)">
+  <path d="M12 1.04h76.71q1.12 0 1.12 1.12v1.94q0 1.12-1.12 1.12h-76.71q-1.12 0-1.12-1.12v-1.94q0-1.12 1.12-1.12Z" fill="#202631" opacity=".85"/>
+  <path d="M11.98 1.67H88.72" fill="none" stroke="#657487" stroke-width=".47" stroke-opacity=".62" stroke-linecap="round"/>
+  <path d="M14.39 8.1h71.92q1.5 0 1.5 1.5v22.92q0 1.5-1.5 1.5h-71.92q-1.5 0-1.5-1.5v-22.92q0-1.5 1.5-1.5Z" fill="#12161e" stroke="#8a7d69" stroke-width=".48"/>
+  <path d="M14.76 9.3h71.18q.57 0 .57 .57v2.23q0 .57-.57 .57h-71.18q-.57 0-.57-.57v-2.23q0-.57 .57-.57ZM14.74 13.98h71.35q.57 0 .57 .57v2.23q0 .57-.57 .57h-71.35q-.57 0-.57-.57v-2.23q0-.57 .57-.57ZM15.81 18.67h70.22q.57 0 .57 .57v2.23q0 .57-.57 .57h-70.22q-.57 0-.57-.57v-2.23q0-.57 .57-.57ZM14.62 23.35h70.52q.57 0 .57 .57v2.23q0 .57-.57 .57h-70.52q-.57 0-.57-.57v-2.23q0-.57 .57-.57ZM15.18 28.04h14.74q.57 0 .57 .57v2.05q0 .57-.57 .57h-14.74q-.57 0-.57-.57v-2.05q0-.57 .57-.57ZM32.71 28.04h35.57q.57 0 .57 .57v2.05q0 .57-.57 .57h-35.57q-.57 0-.57-.57v-2.05q0-.57 .57-.57ZM71.22 28.04h14.37q.57 0 .57 .57v2.05q0 .57-.57 .57h-14.37q-.57 0-.57-.57v-2.05q0-.57 .57-.57Z" fill="url(#three-air-15-keys)"/>
+  <path d="M31.25 9.7v2.25M41.66 14.38v2.25M52.07 19.07v2.25M62.49 23.75v2.25" fill="none" stroke="#191e28" stroke-width=".54" stroke-opacity=".86" stroke-linecap="round"/>
+  <path d="M29.24 38.2h42.22q1.55 0 1.55 1.55v17.34q0 1.55-1.55 1.55h-42.21q-1.55 0-1.55-1.55v-17.34q0-1.55 1.55-1.55Z" fill="url(#three-air-15-pad)" stroke="#8a7d69" stroke-width=".47"/>
+  <path d="M28.29 57.59q0 .54 1 .54H71.96" fill="none" stroke="#fff4df" stroke-width=".42" stroke-opacity=".57" stroke-linecap="round"/>
+  <path d="M43.6 65.19Q45.72 63.65 47.23 63.62H53.47Q54.98 63.65 57.1 65.19Z" fill="#8a7d69" opacity=".75"/>
+ </g>
+</svg>

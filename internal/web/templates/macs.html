@@ -4,11 +4,24 @@
 {{- if .Flash}}
 <p class="flash flash-alert" role="alert">{{.Flash}}</p>
 {{- end}}
+<div class="macs-bar">
 <nav class="chips" aria-label="Which Macs">
 <a class="chip{{if eq .Show "all"}} current{{end}}" href="{{href "/macs"}}">All</a>
 <a class="chip{{if eq .Show "mine"}} current{{end}}" href="{{href "/macs?show=mine"}}">Mine</a>
 <a class="chip{{if eq .Show "leased"}} current{{end}}" href="{{href "/macs?show=leased"}}">Leased by me</a>
 </nav>
+{{- if .Maintainer}}
+<details class="enroll">
+<summary class="button button-small button-plain">Enroll a Mac</summary>
+<div class="enroll-body">
+<p>A Lab-owned Mac: run this where you use <code>lab</code>, then run the Join command it prints on the Mac within the hour.</p>
+{{template "copy-block" (copy "the enroll command" "lab enroll <name>")}}
+</div>
+</details>
+{{- else if .MayLend}}
+<a class="button button-small button-plain" href="{{href "/lend"}}">Lend a Mac</a>
+{{- end}}
+</div>
 {{- if .Mine}}
 {{template "my-macs" ($.With .Mine)}}
 {{- else if .Empty}}
@@ -24,34 +37,71 @@
 </ul>
 </section>
 {{- end}}
-<section class="card">
-<div class="scroll">
-<table class="list stack macs-table">
-<thead><tr><th>Mac</th><th>State</th><th>Lease</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
-<tbody>
+{{macpics .Pictures}}
+<div class="chip-rows">
+{{- range .Rows}}
+<section class="chip-row" aria-label="{{.Row}}">
+<h2 class="chip-row-title">{{.Row}}</h2>
+<div class="chip-slots">
+{{- range .Slots}}
+<div class="chip-slot{{if .Wide}} chip-slot-wide{{end}}{{if not .Made}} chip-slot-none{{end}}">
+{{- if and .Chip (not .Wide)}}<h3 class="chip-slot-title">{{.Chip}}</h3>{{end}}
+{{- if .Macs}}
+<div class="chip-slot-macs">
 {{- range .Macs}}
-<tr id="mac-{{.Name}}">
-<td data-label="Mac"><a href="{{href (print "/macs/" .Name)}}">{{.Name}}</a>
-<span class="sub">{{.Kind}}{{if .Volunteer}} of @{{.Volunteer}}{{end}} · {{.Configuration}}{{if .Cable}} <span class="badge">{{.Cable}}</span>{{if and .NoHardReset (eq .Cable "sighted")}} no Hard reset{{end}}{{end}}</span>
-<span class="sub">{{template "mac_handle" .Handle}}</span>
-</td>
-<td data-label="State"><span class="state state-{{.StateClass}}">{{.State}}</span>{{if .OldAgent}}<span class="sub">lab-agent {{.OldAgent}}, older than the lab's {{.LabAgent}}</span>{{end}}</td>
-<td data-label="Lease">{{if .Holder}}@{{.Holder}}{{if .HolderKind}} <span class="badge {{.HolderClass}}">{{.HolderKind}}</span>{{end}} <span class="dim nowrap">until {{.Until}}</span>{{else if and (eq .StateClass "baseline") (not .CanLease)}}<span class="dim">Leasable once its baseline passes</span>{{else if .Why}}<span class="dim">{{.Why}}</span>{{else}}<span class="dim">Free</span>{{end}}
-{{- if .Warning}}<span class="sub">{{.Warning}}</span>{{end}}</td>
-<td data-label="Actions"><div class="actions">
+<article class="mac-tile state-{{.StateClass}}" id="mac-{{.Name}}">
+<div class="mac-tile-head">
+<svg class="mac-pic" viewBox="0 0 160 110" aria-hidden="true" focusable="false"><use href="#macpic-{{.Picture}}"></use></svg>
+<details class="mac-menu">
+<summary aria-label="Actions for {{.Name}}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="3" cy="8" r="1.5" fill="currentColor"></circle><circle cx="8" cy="8" r="1.5" fill="currentColor"></circle><circle cx="13" cy="8" r="1.5" fill="currentColor"></circle></svg></summary>
+<div class="mac-menu-list">
 {{- if .Mine}}
-<form class="inline" method="post" action="{{href (print "/macs/" .Name "/renew")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="show" value="{{$.Data.Show}}"><button class="button button-small button-plain" type="submit">Renew</button></form>
+<form method="post" action="{{href (print "/macs/" .Name "/renew")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="show" value="{{$.Data.Show}}"><button class="mac-menu-item" type="submit">Renew</button></form>
 {{template "take" ($.Take (print "/macs/" .Name "/release") "Release" (print "Release: your Lease on " .Name " ends now") "show" $.Data.Show)}}
 {{- else if .CanLease}}
-<form class="form-inline" method="post" action="{{href (print "/macs/" .Name "/lease")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="show" value="{{$.Data.Show}}">{{if $.Data.Maintainer}}<label><input name="hours" inputmode="numeric" size="2" value="4"> hours</label> {{end}}<button class="button button-small" type="submit">Lease</button></form>
-{{- end -}}
-</div></td>
-</tr>
+<form class="mac-menu-lease" method="post" action="{{href (print "/macs/" .Name "/lease")}}"><input type="hidden" name="csrf_token" value="{{$.Viewer.CSRF}}"><input type="hidden" name="show" value="{{$.Data.Show}}">{{if $.Data.Maintainer}}<label><input name="hours" inputmode="numeric" size="2" value="4"> hours</label> <button class="mac-menu-item" type="submit">Lease</button>{{else}}<button class="mac-menu-item" type="submit">Lease 4 hours</button>{{end}}</form>
+{{- with .Warning}}<span class="mac-menu-why">{{.}}</span>{{end}}
+{{- else}}
+<span class="mac-menu-off">Lease<span class="mac-menu-why">{{if and (eq .StateClass "baseline") (not .CanLease)}}Leasable once its baseline passes{{else}}{{.Why}}{{end}}</span></span>
 {{- end}}
-</tbody>
-</table>
+{{- if .Menu.CancelJob}}
+{{template "take" ($.Take (print "/jobs/" .Menu.CancelJob "/cancel") "Cancel its job" .Menu.CancelSentence)}}
+{{- end}}
+{{- if .Menu.Reset}}
+{{- if .Menu.ResetWhy}}
+<span class="mac-menu-off">Hard reset<span class="mac-menu-why">{{.Menu.ResetWhy}}</span></span>
+{{- else}}
+{{template "take" ($.Take (print "/macs/" .Name "/hard-reset") "Hard reset" .Menu.ResetSentence "show" $.Data.Show)}}
+{{- end}}
+{{- end}}
+<hr class="mac-menu-sep">
+<a href="{{href (print "/macs/" .Name)}}">Open its page</a>
+{{- if .Menu.Live}}
+<a href="{{href (print "/macs/" .Name "?tab=live")}}">Live: screen and logs</a>
+{{- end}}
+<a href="{{href (print "/macs/" .Name "?tab=records")}}">Records</a>
+</div>
+</details>
+</div>
+<a class="mac-tile-name" href="{{href (print "/macs/" .Name)}}">{{.Name}}</a>
+<span class="state state-{{.StateClass}}">{{.State}}</span>
+<span class="sub">{{.Kind}}{{if .Volunteer}} of @{{.Volunteer}}{{end}} · {{.Configuration}}{{if .Cable}} <span class="badge">{{.Cable}}</span>{{if and .NoHardReset (eq .Cable "sighted")}} no Hard reset{{end}}{{end}}</span>
+<span class="sub">{{template "mac_handle" .Handle}}</span>
+<span class="mac-tile-lease">{{if .Holder}}@{{.Holder}}{{if .HolderKind}} <span class="badge {{.HolderClass}}">{{.HolderKind}}</span>{{end}} <span class="dim">until {{.Until}}</span>{{else if and (eq .StateClass "baseline") (not .CanLease)}}<span class="dim">Leasable once its baseline passes</span>{{else if .Why}}<span class="dim">{{.Why}}</span>{{else}}<span class="dim">Free</span>{{end}}</span>
+{{- if .Warning}}<span class="sub">{{.Warning}}</span>{{end}}
+{{- if .OldAgent}}<span class="sub">lab-agent {{.OldAgent}}, older than the lab's {{.LabAgent}}</span>{{end}}
+</article>
+{{- end}}
+</div>
+{{- else if and .Made .Chip}}
+<p class="chip-slot-empty">No Mac yet{{if $.Data.MayLend}} · <a href="{{href "/lend"}}">Lend one</a>{{end}}</p>
+{{- end}}
+</div>
+{{- end}}
 </div>
 </section>
+{{- end}}
+</div>
 {{- end}}
 {{- end}}
 {{- end}}

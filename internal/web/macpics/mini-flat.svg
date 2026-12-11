@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 110">
+ <defs>
+  <radialGradient id="three-mini-flat-shadow">
+   <stop offset="0" stop-color="#03050a" stop-opacity=".98"/>
+   <stop offset=".43" stop-color="#03050a" stop-opacity=".77"/>
+   <stop offset=".73" stop-color="#03050a" stop-opacity=".37"/>
+   <stop offset="1" stop-color="#03050a" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="three-mini-flat-pedestal" x2=".78" y2="1">
+   <stop offset="0" stop-color="#626976"/>
+   <stop offset=".45" stop-color="#303744"/>
+   <stop offset="1" stop-color="#0c1019"/>
+  </linearGradient>
+  <linearGradient id="three-mini-flat-top-metal" x1=".06" y1=".04" x2=".92" y2=".97">
+   <stop offset="0" stop-color="#f7f8fc"/>
+   <stop offset=".28" stop-color="#e1e4ec"/>
+   <stop offset=".65" stop-color="#c0c5d0"/>
+   <stop offset="1" stop-color="#9da6b6"/>
+  </linearGradient>
+  <linearGradient id="three-mini-flat-body" x1=".08" y1=".07" x2=".87" y2=".94">
+   <stop offset="0" stop-color="#e6e9f0"/>
+   <stop offset=".15" stop-color="#cdd2dd"/>
+   <stop offset=".57" stop-color="#b9bfcc"/>
+   <stop offset=".88" stop-color="#9da6b7"/>
+   <stop offset="1" stop-color="#858fa2"/>
+  </linearGradient>
+  <linearGradient id="three-mini-flat-side" x1=".29" x2=".83" y2="1">
+   <stop offset="0" stop-color="#b3bdcd"/>
+   <stop offset=".42" stop-color="#969fb0"/>
+   <stop offset=".78" stop-color="#778396"/>
+   <stop offset="1" stop-color="#59677c"/>
+  </linearGradient>
+  <linearGradient id="three-mini-flat-corner-reflection" x2=".81" y2=".9">
+   <stop offset="0" stop-color="#f2f5fc" stop-opacity=".46"/>
+   <stop offset=".36" stop-color="#eef2fa" stop-opacity=".12"/>
+   <stop offset="1" stop-color="#c3cdde" stop-opacity="0"/>
+  </linearGradient>
+  <radialGradient id="three-mini-flat-led-halo">
+   <stop offset="0" stop-color="#f9fdff" stop-opacity=".77"/>
+   <stop offset=".34" stop-color="#f0f7ff" stop-opacity=".38"/>
+   <stop offset="1" stop-color="#e2ecfa" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="three-mini-flat-front-glint">
+   <stop offset="0" stop-color="#f4f7fb" stop-opacity="0"/>
+   <stop offset=".17" stop-color="#f4f7fb" stop-opacity=".35"/>
+   <stop offset=".79" stop-color="#e8effa" stop-opacity=".23"/>
+   <stop offset="1" stop-color="#e8effa" stop-opacity="0"/>
+  </linearGradient>
+ </defs>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 80 84.829844)">
+  <ellipse cx="2.4" cy="3.9" rx="47.12" ry="53.2" fill="url(#three-mini-flat-shadow)" opacity=".8"/>
+  <ellipse cx=".9" cy="4.5" rx="35.72" ry="41.04" fill="url(#three-mini-flat-shadow)" opacity=".78"/>
+ </g>
+ <path d="M92.03 92.84Q94.12 92.68 95.61 91.99L121.06 80.1Q122.13 79.61 122.13 79.19L122.13 81.87Q122.13 82.28 121.06 82.78L95.61 94.66Q94.12 95.36 92.03 95.51Z" fill="#343c49"/>
+ <path d="M37.87 84.77Q37.87 85.52 41.33 86.02L87.25 92.61Q89.94 92.99 92.03 92.84L92.03 95.51Q89.94 95.67 87.25 95.28L41.33 88.7Q37.87 88.2 37.87 87.45Z" fill="url(#three-mini-flat-pedestal)"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 67.370153 70.580546)">
+  <path d="M6.15 0h52.5q6.15 0 6.15 6.15v52.5q0 6.15-6.15 6.15h-52.5q-6.15 0-6.15-6.15v-52.5q0-6.15 6.15-6.15Z" fill="url(#three-mini-flat-pedestal)"/>
+ </g>
+ <path d="M37.87 84.77Q37.87 85.52 41.33 86.02L87.25 92.61Q89.94 92.99 92.03 92.84" fill="none" stroke="#969caa" stroke-width=".3" stroke-opacity=".82" stroke-linecap="round"/>
+ <path d="M37.87 87.45Q37.87 88.2 41.33 88.7L87.25 95.28Q92.63 96.06 95.61 94.66L121.06 82.78" fill="none" stroke="#070b13" stroke-width=".37" stroke-opacity=".6" stroke-linecap="round"/>
+ <path d="M92.03 92.84Q94.12 92.68 95.61 91.99L121.06 80.1Q122.13 79.61 122.13 79.19" fill="none" stroke="#969caa" stroke-width=".46" stroke-opacity=".38" stroke-linecap="round"/>
+ <path d="M94.02 83.57Q96.79 83.37 98.76 82.45L127.71 68.93Q129.12 68.27 129.12 67.72L129.12 79.55Q129.12 80.11 127.71 80.76L98.76 94.28Q96.79 95.2 94.02 95.41Z" fill="url(#three-mini-flat-side)"/>
+ <path d="M30.88 74.12Q30.88 75.12 35.47 75.78L87.68 83.27Q91.25 83.78 94.02 83.57L94.02 95.41Q91.25 95.61 87.68 95.1L35.47 87.61Q30.88 86.95 30.88 85.95Z" fill="url(#three-mini-flat-body)"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 65.187217 57.550357)">
+  <path d="M8.15 0h59.7q8.15 0 8.15 8.15v59.7q0 8.15-8.15 8.15h-59.7q-8.15 0-8.15-8.15v-59.7q0-8.15 8.15-8.15Z" fill="url(#three-mini-flat-top-metal)"/>
+ </g>
+ <path d="M30.88 74.12Q30.88 75.12 35.47 75.78L87.68 83.27Q91.25 83.78 94.02 83.57" fill="none" stroke="#f6f9ff" stroke-width=".76" stroke-opacity=".82" stroke-linecap="round"/>
+ <path d="M30.88 85.95Q30.88 86.95 35.47 87.61L87.68 95.1Q94.81 96.12 98.76 94.28L127.71 80.76" fill="none" stroke="#070b13" stroke-width=".37" stroke-opacity=".6" stroke-linecap="round"/>
+ <path d="M94.02 83.57Q96.79 83.37 98.76 82.45L127.71 68.93Q129.12 68.27 129.12 67.72" fill="none" stroke="#f6f9ff" stroke-width=".46" stroke-opacity=".38" stroke-linecap="round"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 65.187217 57.549391)">
+  <path d="M.71 9.3Q.71 .75 8.87 .75H53.2Q31.92 1.59 9.55 1.51Q1.73 1.62 1.73 9.3V46.36Z" fill="url(#three-mini-flat-corner-reflection)"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 0 0.965926 28.339262 74.755475)">
+  <circle cx="13.6" cy="8.33" r="2.34" fill="url(#three-mini-flat-led-halo)"/>
+  <circle cx="13.6" cy="8.33" r=".99" fill="#f4f9ff"/>
+  <path d="M7.6 11.34Q11.93 10.81 16.72 10.82H59.66Q64.3 10.82 68.4 11.34Z" fill="url(#three-mini-flat-front-glint)"/>
+  <g class="lit" fill="currentColor" fill-opacity="0.35">
+   <circle cx="13.6" cy="8.33" r=".99"/>
+   <path d="M7.6 11.34Q11.93 10.81 16.72 10.82H59.66Q64.3 10.82 68.4 11.34Z"/>
+  </g>
+ </g>
+</svg>

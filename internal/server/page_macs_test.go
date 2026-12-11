@@ -20,9 +20,9 @@ func (b *browser) macsPage(query string) string {
 	return w.Body.String()
 }
 
-var reMacRow = regexp.MustCompile(`(?s)<tr id="mac-([a-z0-9-]+)">(.*?)</tr>`)
+var reMacRow = regexp.MustCompile(`(?s)<article class="mac-tile[^"]*" id="mac-([a-z0-9-]+)">(.*?)</article>`)
 
-// macRows are the page's rows by Mac, tags taken out, and their order.
+// macRows are the page's cards by Mac, with their ⋯ menus, and their order.
 func macRows(page string) (rows map[string]string, order []string) {
 	rows = map[string]string{}
 	for _, m := range reMacRow.FindAllStringSubmatch(page, -1) {
@@ -69,8 +69,8 @@ func TestMacsShowsTheFleetAndWhoHoldsWhat(t *testing.T) {
 
 	lease := grace.mustLease("m1-pro", "grace@laptop", 0)
 	rows, order := macRows(linus.macsPage(""))
-	if got := strings.Join(order, " "); got != "m1-pro m2-max vol-air" {
-		t.Fatalf("the fleet, by name, without the Mac that left: %q", got)
+	if got := strings.Join(order, " "); got != "vol-air m1-pro m2-max" {
+		t.Fatalf("the fleet, by Chip, without the Mac that left: %q", got)
 	}
 	pro := rowText(rows["m1-pro"])
 	for _, want := range []string{"Lab-owned", "j316s, 10 CPU and 16 GPU cores", "@grace", "M team", "until " + when(lease.Expires)} {
@@ -81,10 +81,10 @@ func TestMacsShowsTheFleetAndWhoHoldsWhat(t *testing.T) {
 	if got := buttons(rows["m1-pro"]); got != "" {
 		t.Errorf("another member's buttons on a Mac grace holds: %q", got)
 	}
-	if got := buttons(rows["m2-max"]); got != "Lease" {
+	if got := buttons(rows["m2-max"]); got != "Lease 4 hours" {
 		t.Errorf("a member's buttons on a free Mac: %q", got)
 	}
-	if air := rowText(rows["vol-air"]); !strings.Contains(air, "Volunteer") || !strings.Contains(air, "j313, core counts unknown") || buttons(rows["vol-air"]) != "Lease" {
+	if air := rowText(rows["vol-air"]); !strings.Contains(air, "Volunteer") || !strings.Contains(air, "j313, core counts unknown") || buttons(rows["vol-air"]) != "Lease 4 hours" {
 		t.Errorf("a Volunteer's Mac at Qualification, inside its window: %s", air)
 	}
 	if strings.Contains(linus.macsPage(""), `name="cpu"`) {
@@ -229,8 +229,8 @@ func TestMacsFiltersAllMineAndLeasedByMe(t *testing.T) {
 	}
 }
 
-// A row that takes no Lease says why.
-func TestAMacsRowThatTakesNoLeaseSaysWhy(t *testing.T) {
+// A Mac that takes no Lease says why, on its card and in its menu.
+func TestAMacThatTakesNoLeaseSaysWhy(t *testing.T) {
 	l := leaseLab(t)
 	l.lrMac("new-mac", "j274", func(d *api.Device) { d.KnownGood = "" })
 	l.lrMac("vol-closed", "j293", lrVolunteers(api.AccessQualification, time.Time{}))
@@ -260,7 +260,7 @@ func TestAMacsRowThatTakesNoLeaseSaysWhy(t *testing.T) {
 		t.Errorf("a leased Mac's row does not say until when: %s", text)
 	}
 
-	// A Maintainer is warned on the row and may go on.
+	// A Maintainer is warned on the card and may go on.
 	ravi.mustLease("pro-b", "ravi@mini", 0)
 	l.lrMac("pro-c", "j316s", nil)
 	rows, _ = macRows(ravi.macsPage(""))
@@ -273,18 +273,19 @@ func TestAMacsRowThatTakesNoLeaseSaysWhy(t *testing.T) {
 }
 
 // Macs puts what needs a person first: the Macs waiting for hands are said
-// above the table and lead it, then the rest by state, then by name.
+// above the Macs and lead their Chip's slot, then the rest by state, then by
+// name.
 func TestMacsLeadWithTheMacsThatNeedHands(t *testing.T) {
 	l := leaseLab(t)
 	l.lrMac("a-free", "j473", nil)
-	l.lrMac("b-new", "j274", func(d *api.Device) { d.KnownGood = "" })
-	l.lrMac("c-stuck", "j316s", func(d *api.Device) {
+	l.lrMac("b-new", "j473", func(d *api.Device) { d.KnownGood = "" })
+	l.lrMac("c-stuck", "j473", func(d *api.Device) {
 		d.State, d.StateReason = api.StateNeedsHands, "did not come back after a Hard reset"
 	})
-	l.lrMac("d-recovering", "j414c", func(d *api.Device) { d.State = api.StateRecovering })
+	l.lrMac("d-recovering", "j473", func(d *api.Device) { d.State = api.StateRecovering })
 	page := l.lrMaintainer().macsPage("")
 	if _, order := macRows(page); strings.Join(order, " ") != "c-stuck d-recovering b-new a-free" {
-		t.Errorf("the Macs table's order: %v", order)
+		t.Errorf("the order in M2's slot: %v", order)
 	}
 	card := part(t, page, `<section class="needs-hands" id="needs-hands"`, "</section>")
 	if !strings.Contains(card, "1 Mac needs hands") || !strings.Contains(card, `href="/macs/c-stuck"`) || !strings.Contains(card, "did not come back after a Hard reset") {

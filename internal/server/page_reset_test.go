@@ -37,7 +37,7 @@ func TestMacsShowsEachLabOwnedMacAsSightedNotSightedOrNoCable(t *testing.T) {
 	kind := func(mac string) string {
 		t.Helper()
 		rows, _ := macRows(ravi.macsPage(""))
-		return rowText(part(t, rows[mac], `<span class="sub">`, `</td>`))
+		return rowText(part(t, rows[mac], `<span class="sub">`, `<span class="mac-tile-lease">`))
 	}
 	if got := kind("m1-pro"); !strings.HasPrefix(got, "Lab-owned ·") || !strings.Contains(got, " sighted") || strings.Contains(got, "not sighted") {
 		t.Errorf("m1-pro: %q", got)
@@ -154,5 +154,49 @@ func TestLiveHasHardResetForALabOwnedMacAskingTwice(t *testing.T) {
 	}
 	if sent() != 1 {
 		t.Fatalf("%d resets sent, want the one", sent())
+	}
+}
+
+// A card's menu offers a Hard reset of a Lab-owned Mac to a Maintainer and
+// to the Lease holder, only as the lab would send it: greyed, with why,
+// where it would not, and never on a Volunteer's Mac.
+func TestAMacsMenuOffersHardResetAsTheLabWouldSendIt(t *testing.T) {
+	l, mini := resetLab(t)
+	defer mini.stop(true)
+	ravi, grace := l.lrMaintainer(), l.lrMember(lrGrace)
+	reset := func(b *browser, mac string) string {
+		t.Helper()
+		rows, _ := macRows(b.macsPage(""))
+		row := rows[mac]
+		switch {
+		case strings.Contains(row, `action="/macs/`+mac+`/hard-reset"`) && strings.Contains(row, `data-sentence="`+hardResetSentence(mac)+`"`):
+			return "offered"
+		case strings.Contains(row, `<span class="mac-menu-off">Hard reset`):
+			return "greyed: " + rowText(part(t, row, `<span class="mac-menu-why">`, "</span>"))
+		}
+		return "none"
+	}
+	if got := reset(ravi, "m1-pro"); got != "offered" {
+		t.Errorf("a Maintainer, a sighted Mac: %s", got)
+	}
+	if got := reset(ravi, "m2-max"); !strings.HasPrefix(got, "greyed: the lab has no Sighting of m2-max") {
+		t.Errorf("a Maintainer, a Mac not sighted: %s", got)
+	}
+	if got := reset(ravi, "vol-air"); got != "none" {
+		t.Errorf("a Volunteer's Mac: %s", got)
+	}
+	if got := reset(grace, "m1-pro"); got != "none" {
+		t.Errorf("a member without its Lease: %s", got)
+	}
+	grace.mustLease("m1-pro", "grace@laptop", 0)
+	if got := reset(grace, "m1-pro"); got != "offered" {
+		t.Errorf("the Lease holder: %s", got)
+	}
+	v := l.s.dev("m1-pro")
+	v.mu.Lock()
+	v.d.State = api.StateRecovering
+	v.mu.Unlock()
+	if got := reset(grace, "m1-pro"); !strings.Contains(got, "being recovered already") {
+		t.Errorf("a Mac being recovered: %s", got)
 	}
 }

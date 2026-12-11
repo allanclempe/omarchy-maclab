@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 110">
+ <defs>
+  <radialGradient id="three-imac-shadow">
+   <stop offset="0" stop-color="#03050a" stop-opacity=".98"/>
+   <stop offset=".43" stop-color="#03050a" stop-opacity=".77"/>
+   <stop offset=".73" stop-color="#03050a" stop-opacity=".37"/>
+   <stop offset="1" stop-color="#03050a" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="three-imac-stand" x1=".21" x2=".63" y2="1">
+   <stop offset="0" stop-color="#f2f8ed"/>
+   <stop offset=".36" stop-color="#c3dcd1"/>
+   <stop offset=".73" stop-color="#829f98"/>
+   <stop offset="1" stop-color="#a1c0b4"/>
+  </linearGradient>
+  <linearGradient id="three-imac-foot" x1=".05" y1=".12" x2=".86" y2=".88">
+   <stop offset="0" stop-color="#a7c7bb"/>
+   <stop offset=".43" stop-color="#c9e0d4"/>
+   <stop offset="1" stop-color="#a6c0b5"/>
+  </linearGradient>
+  <linearGradient id="three-imac-rear-green" y2="1">
+   <stop offset="0" stop-color="#a8cdac"/>
+   <stop offset=".36" stop-color="#70a78e"/>
+   <stop offset=".78" stop-color="#3b7367"/>
+   <stop offset="1" stop-color="#255a51"/>
+  </linearGradient>
+  <linearGradient id="three-imac-chin" x1=".06" y1=".15" x2=".94" y2=".93">
+   <stop offset="0" stop-color="#d9eedf"/>
+   <stop offset=".42" stop-color="#bedbd0"/>
+   <stop offset=".76" stop-color="#a6c6bb"/>
+   <stop offset="1" stop-color="#8bb1a5"/>
+  </linearGradient>
+  <linearGradient id="three-imac-white-bezel" y2=".82">
+   <stop offset="0" stop-color="#fcfff9"/>
+   <stop offset=".62" stop-color="#eaece7"/>
+   <stop offset="1" stop-color="#d9e2df"/>
+  </linearGradient>
+  <linearGradient id="three-imac-glass" x1=".03" x2=".97" y2="1">
+   <stop offset="0" stop-color="#252f3d"/>
+   <stop offset=".29" stop-color="#161d2b"/>
+   <stop offset=".72" stop-color="#0d131d"/>
+   <stop offset="1" stop-color="#0b1019"/>
+  </linearGradient>
+  <linearGradient id="three-imac-sheen" x1=".11" x2=".8" y2=".87">
+   <stop offset="0" stop-color="#c5ddf1" stop-opacity=".15"/>
+   <stop offset=".38" stop-color="#abc8e6" stop-opacity=".04"/>
+   <stop offset="1" stop-color="#6b89b0" stop-opacity="0"/>
+  </linearGradient>
+ </defs>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 75.621201 94.693293)">
+  <ellipse cx="2.4" cy="3.9" rx="22.58" ry="23.33" fill="url(#three-imac-shadow)" opacity=".8"/>
+  <ellipse cx=".9" cy="4.5" rx="17.12" ry="18" fill="url(#three-imac-shadow)" opacity=".78"/>
+ </g>
+ <path d="M80.9 97.73Q81.65 97.68 82.18 97.43L94.35 91.75Q94.73 91.57 94.73 91.42L94.73 92.85Q94.73 93 94.35 93.18L82.18 98.86Q81.65 99.11 80.9 99.16Z" fill="#677f78"/>
+ <path d="M57.48 94.27Q57.48 94.54 58.72 94.72L79.19 97.65Q80.15 97.79 80.9 97.73L80.9 99.16Q80.15 99.22 79.19 99.08L58.72 96.14Q57.48 95.97 57.48 95.7Z" fill="#9cb5ae"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 71.099739 87.761094)">
+  <path d="M2.2 0h23.4q2.2 0 2.2 2.2v25.1q0 2.2-2.2 2.2h-23.4q-2.2 0-2.2-2.2v-25.1q0-2.2 2.2-2.2Z" fill="url(#three-imac-foot)"/>
+ </g>
+ <path d="M57.48 94.27Q57.48 94.54 58.72 94.72L79.19 97.65Q80.15 97.79 80.9 97.73" fill="none" stroke="#edf8ee" stroke-width=".49" stroke-opacity=".82" stroke-linecap="round"/>
+ <path d="M57.48 95.7Q57.48 95.97 58.72 96.14L79.19 99.08Q81.11 99.36 82.18 98.86L94.35 93.18" fill="none" stroke="#070b13" stroke-width=".37" stroke-opacity=".6" stroke-linecap="round"/>
+ <path d="M80.9 97.73Q81.65 97.68 82.18 97.43L94.35 91.75Q94.73 91.57 94.73 91.42" fill="none" stroke="#edf8ee" stroke-width=".46" stroke-opacity=".38" stroke-linecap="round"/>
+ <path d="M71.77 60.41L91.88 63.3L92.87 88.1Q92.82 92.44 90.16 93.36L66.9 90.02Q68.51 88.95 69.43 84.73Z" fill="url(#three-imac-stand)"/>
+ <path d="M71.77 60.41L69.43 84.73Q68.51 88.9 66.9 89.98" fill="none" stroke="#f2f9ef" stroke-width=".56" stroke-opacity=".66" stroke-linecap="round"/>
+ <g transform="matrix(0.87462 0.125478 -0.021992 0.9752 29.420763 3.926492)">
+  <path d="M3.2 0h110.6q3.2 0 3.2 3.2v62.45q0 3.2-3.2 3.2h-110.6q-3.2 0-3.2-3.2v-62.45q0-3.2 3.2-3.2Z" fill="url(#three-imac-rear-green)" stroke="#6fa08d" stroke-width=".42"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 -0.021992 0.9752 28.248731 4.367702)">
+  <path d="M3.2 0h110.6q3.2 0 3.2 3.2v62.45q0 3.2-3.2 3.2h-110.6q-3.2 0-3.2-3.2v-62.45q0-3.2 3.2-3.2Z" fill="url(#three-imac-chin)"/>
+  <path d="M3.31 .56h110.38q2.72 0 2.72 2.72v54.97h-115.82v-54.97q0-2.72 2.72-2.72Z" fill="url(#three-imac-white-bezel)"/>
+  <path d="M.42 39.93V3.2Q.42 .44 3.2 .44H113.8" fill="none" stroke="#fafff9" stroke-width=".49" stroke-opacity=".78" stroke-linecap="round"/>
+  <path d="M6.08 4.77h104.84q1.43 0 1.43 1.43v47.44q0 1.28-1.28 1.28h-105.14q-1.28 0-1.28-1.28v-47.44q0-1.43 1.43-1.43Z" fill="url(#three-imac-glass)" stroke="#05070b" stroke-width=".35"/>
+  <path d="M6.08 4.77h104.84q1.43 0 1.43 1.43v47.44q0 1.28-1.28 1.28h-105.14q-1.28 0-1.28-1.28v-47.44q0-1.43 1.43-1.43Z" fill="currentColor" class="lit" fill-opacity="0.35"/>
+  <path d="M6.59 8.53Q6.59 6.02 10.25 5.87L28.99 5.87L76.92 54.02H53.55L6.59 22.57Z" fill="url(#three-imac-sheen)"/>
+  <circle cx="58.5" cy="2.7" r=".76" fill="#2e3a42"/>
+  <circle cx="58.39" cy="2.58" r=".3" fill="#90aeb8"/>
+  <path d="M.63 58.25H116.37" fill="none" stroke="#83a79f" stroke-width=".38" stroke-opacity=".52" stroke-linecap="round"/>
+  <path d="M4.2 68.42H112.8" fill="none" stroke="#e3f5e9" stroke-width=".37" stroke-opacity=".62" stroke-linecap="round"/>
+ </g>
+</svg>

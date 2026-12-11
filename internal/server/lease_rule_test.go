@@ -259,6 +259,52 @@ func TestOnlyAMacThatPassedItsBaselineAndHasNotLeftIsLeased(t *testing.T) {
 	}
 }
 
+// A Mac running a job takes no Lease until the job ends, save from the
+// person whose job it is, who keeps the Mac once it ends.
+func TestAMacRunningSomeoneElsesJobTakesNoLease(t *testing.T) {
+	l := leaseLab(t)
+	running := func(job string) func(*api.Device) {
+		return func(d *api.Device) { d.State, d.ActiveJob = api.StateBusy, job }
+	}
+	l.lrMac("theirs", "j316s", running("j-linus"))
+	l.lrMac("mine", "j314s", running("j-grace"))
+	l.lrMac("labs", "j414c", running("j-lab"))
+	l.lrMac("busy", "j473", running(""))
+	for id, j := range map[string]*api.Job{
+		"j-linus": {Spec: api.JobSpec{Device: "theirs"}, Maintainer: "linus", AccountID: lrLinus},
+		"j-grace": {Spec: api.JobSpec{Device: "mine"}, Maintainer: "grace", AccountID: lrGrace},
+		"j-lab":   {Spec: api.JobSpec{Device: "labs"}},
+	} {
+		j.ID, j.State, j.Created, j.Updated = id, api.JobTesting, l.s.now(), l.s.now()
+		if err := l.s.store.saveJob(j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grace, ravi := l.lrMember(lrGrace), l.lrMaintainer()
+	for _, b := range []*browser{grace, ravi} {
+		for _, mac := range []string{"theirs", "labs", "busy"} {
+			b.refusedLease(mac, "x@y", 0, http.StatusConflict, mac+" is running a job; it takes a Lease once the job ends")
+		}
+	}
+	ravi.refusedLease("mine", "x@y", 0, http.StatusConflict, "mine is running a job")
+	if got := grace.mustLease("mine", "grace@laptop", 0); got.Job != "j-grace" {
+		t.Fatalf("the Lease taken over grace's own job is not under it: %+v", got)
+	}
+
+	// Run out, it lasts until her job ends, as a Lease her job ran under.
+	mine := l.s.dev("mine")
+	l.clock.Advance(4*time.Hour + time.Second)
+	l.s.lapse(mine)
+	if q := mine.snapshot(); q.Lease == nil || !q.Lease.Extended || !l.s.leased(mine) {
+		t.Fatalf("the Lease ran out before grace's job ended: %+v", q.Lease)
+	}
+	mine.endJobLocked("j-grace")
+	l.s.lapse(mine)
+	if l.s.leased(mine) {
+		t.Fatal("the Lease outlasted the job it was extended for")
+	}
+}
+
 // A Volunteer's Mac is leased only inside its Availability window, at
 // either Access level, and the Lease is cut to the window's end.
 func TestAVolunteersMacIsLeasedInsideItsWindowAtEitherAccessLevel(t *testing.T) {

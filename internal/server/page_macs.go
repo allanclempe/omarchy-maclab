@@ -1,8 +1,11 @@
 package server
 
 // Macs: the fleet with who holds each Lease, for the M team and the
-// Maintainers. Lease, Renew and Release are its buttons, and a row that
-// takes no Lease says why.
+// Maintainers, grouped by Chip: a row per M generation with a slot per Chip,
+// a row per other Chip, and a row for Macs whose board the lab cannot tell.
+// Each Mac is a card whose ⋯ menu holds Lease, Renew and Release, Hard reset
+// and "Cancel its job" for who may, and links to its page; an action the
+// viewer cannot take now says why.
 
 import (
 	"net/http"
@@ -15,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
+	"github.com/omacom/omarchy-maclab/internal/reports"
 	"github.com/omacom/omarchy-maclab/internal/web"
 )
 
@@ -34,18 +38,50 @@ const (
 
 type macsData struct {
 	Show string
-	// Flash is a refusal, said above the table.
+	// Flash is a refusal, said above the Macs.
 	Flash string
-	// Maintainer adds the hours of a Lease.
-	Maintainer bool
-	Macs       []macRow
-	// NeedsHands are the Macs waiting for a person, said above the table.
+	// Maintainer adds the hours of a Lease, and Enroll a Mac; MayLend is
+	// "Lend a Mac" and "Lend one" for anyone else who may lend.
+	Maintainer, MayLend bool
+	Macs                []macRow
+	// Rows are the Macs grouped by Chip, and Pictures the pictures their
+	// cards show.
+	Rows     []macsRow
+	Pictures []string
+	// NeedsHands are the Macs waiting for a person, said above the Macs.
 	NeedsHands []handsRow
-	// Empty is said in place of the table.
+	// Empty is said in place of the Macs.
 	Empty string
 	// Mine, under the filter of that name, is the cards of the Macs the
-	// viewer lends, as My Macs shows them, in place of the table.
+	// viewer lends, as My Macs shows them.
 	Mine *myMacs
+}
+
+// macsRow is a row of Macs: an M generation ("M2") with a slot for each of
+// its Chips, another Chip ("Neo (A18 Pro)"), or "Board unknown".
+type macsRow struct {
+	Row   string
+	Slots []macsSlot
+}
+
+// macsSlot is one Chip's Macs. Made is whether the catalogue has a board
+// with the Chip, so that a slot with no Mac says "No Mac yet"; Wide is a
+// row's only slot.
+type macsSlot struct {
+	Chip       string
+	Made, Wide bool
+	Macs       []macRow
+}
+
+// macMenu is what a card's ⋯ menu adds to the Lease's buttons: Live for
+// who may watch the Mac, a Hard reset of a Lab-owned Mac for a Maintainer
+// or the Lease holder (ResetWhy is why the lab would take none now), and
+// "Cancel its job" for who may cancel its job.
+type macMenu struct {
+	Live                      bool
+	Reset                     bool
+	ResetWhy, ResetSentence   string
+	CancelJob, CancelSentence string
 }
 
 type macRow struct {
@@ -66,9 +102,13 @@ type macRow struct {
 	Holder, HolderKind, HolderClass, Until string
 	// CanLease, or Mine: the viewer holds its Lease, and renews or releases.
 	CanLease, Mine bool
-	// Why is why the row takes no Lease; Warning what a Maintainer is told
+	// Why is why the Mac takes no Lease; Warning what a Maintainer is told
 	// beside a Lease they may still take.
 	Why, Warning string
+	// Board is the Mac's board, "" when the lab cannot tell, and Picture
+	// the picture its card shows.
+	Board, Picture string
+	Menu           macMenu
 	// Handle is the Mac's GitHub handle and its state.
 	Handle *api.MacHandle
 }
@@ -103,7 +143,7 @@ func (s *Server) renderMacs(w http.ResponseWriter, r *http.Request, show string,
 
 func (s *Server) renderMacsWith(w http.ResponseWriter, r *http.Request, show string, refused error, lines map[string]*macOSLine) {
 	p := leaser(r)
-	data := macsData{Show: show, Maintainer: p.isMaintainer()}
+	data := macsData{Show: show, Maintainer: p.isMaintainer(), MayLend: p.MayLend() && !p.isMaintainer()}
 	page := web.Page{Title: "Macs", Nav: "macs"}
 	if refused != nil {
 		data.Flash, page.Status = refused.Error(), statusOf(refused)
@@ -149,7 +189,9 @@ func (s *Server) renderMacsWith(w http.ResponseWriter, r *http.Request, show str
 		if show == showLeased && !mine {
 			continue
 		}
-		data.Macs = append(data.Macs, s.macRow(v, d, p, mine))
+		row := s.macRow(v, d, p, mine)
+		row.Menu = s.macMenuOf(v, d, p, mine)
+		data.Macs = append(data.Macs, row)
 		if d.State == api.StateNeedsHands {
 			data.NeedsHands = append(data.NeedsHands, handsRow{d.Name, d.StateReason})
 		}
@@ -157,6 +199,7 @@ func (s *Server) renderMacsWith(w http.ResponseWriter, r *http.Request, show str
 	if len(data.Macs) == 0 {
 		data.Empty = map[string]string{showAll: "No Mac is enrolled.", showLeased: "You hold no Lease."}[show]
 	}
+	data.Rows, data.Pictures = s.macsByChip(data.Macs, show == showAll)
 	page.Data = data
 	s.render(w, r, "macs", page)
 }
@@ -177,7 +220,8 @@ func (s *Server) macRow(v *dev, d DeviceView, p Person, mine bool) macRow {
 		}
 	}
 	conf := s.configuration(v)
-	row.Configuration = conf.String()
+	row.Configuration, row.Board = conf.String(), conf.Board
+	row.Picture = s.catalogue.BoardPicture(conf.Board)
 	if l := d.Lease; l != nil {
 		row.Holder, row.Until = orStr(l.Owner(), l.Holder), when(l.Expires)
 		if l.Extended {
@@ -199,6 +243,8 @@ func (s *Server) macRow(v *dev, d DeviceView, p Person, mine bool) macRow {
 		if held, _ := s.heldOfConfiguration(v, p); found.warning != "" && held != "" {
 			row.Warning = "you hold " + held + ", the same Configuration: an M team member would be refused"
 		}
+	case d.Lease == nil && (d.ActiveJob != "" || d.State == api.StateBusy):
+		row.Why = "running a job; it takes a Lease once the job ends"
 	case d.Lease != nil:
 		row.Why = "leased by @" + row.Holder + " until " + row.Until
 	case d.KnownGood == "":
@@ -217,7 +263,68 @@ func (s *Server) macRow(v *dev, d DeviceView, p Person, mine bool) macRow {
 	return row
 }
 
-// macStateOrder is the order of the Macs table's rows by state: a Mac
+// macsByChip groups macs, in their order, by Chip, and names the pictures
+// their cards show. With empty, a row keeps its slots that have no Mac,
+// but for its Ultra: "No Mac yet" for a Chip the catalogue has, an empty
+// slot for one Apple never made; without, it keeps only slots with a Mac.
+func (s *Server) macsByChip(macs []macRow, empty bool) (rows []macsRow, pictures []string) {
+	type at struct {
+		row  string
+		rank int
+	}
+	placed := map[at][]macRow{}
+	var unknown []macRow
+	seen := map[string]bool{}
+	for _, m := range macs {
+		if !seen[m.Picture] {
+			seen[m.Picture] = true
+			pictures = append(pictures, m.Picture)
+		}
+		chip, ok := s.catalogue.BoardChip(m.Board)
+		if !ok {
+			unknown = append(unknown, m)
+			continue
+		}
+		placed[at{chip.Row, chip.Rank}] = append(placed[at{chip.Row, chip.Rank}], m)
+	}
+	for _, r := range s.catalogue.ChipRows() {
+		row, has := macsRow{Row: r.Row}, false
+		for rank, chip := range r.Slots {
+			in := placed[at{r.Row, rank}]
+			has = has || len(in) > 0
+			if chip == "" || (!r.M && !r.Made[rank]) || ((!empty || rank == reports.UltraRank) && len(in) == 0) {
+				continue
+			}
+			row.Slots = append(row.Slots, macsSlot{Chip: chip, Made: r.Made[rank], Wide: !r.M, Macs: in})
+		}
+		if has {
+			rows = append(rows, row)
+		}
+	}
+	if len(unknown) > 0 {
+		rows = append(rows, macsRow{Row: "Board unknown", Slots: []macsSlot{{Made: true, Wide: true, Macs: unknown}}})
+	}
+	return rows, pictures
+}
+
+// macMenuOf is what v's card's ⋯ menu offers p beyond the Lease's buttons.
+func (s *Server) macMenuOf(v *dev, d DeviceView, p Person, mine bool) macMenu {
+	m := macMenu{Live: s.mayDo(callerAs(p), v, actWatch) == nil}
+	if d.Cable != nil && !d.IsVolunteer() && (p.isMaintainer() || mine) {
+		m.Reset, m.ResetSentence = true, hardResetSentence(d.Name)
+		if err := s.hardResetRefusal(v, p); err != nil {
+			m.ResetWhy = strings.TrimPrefix(err.Error(), "no Hard reset was sent: ")
+		}
+	}
+	if d.ActiveJob != "" {
+		if j, err := s.store.job(d.ActiveJob); err == nil && mayCancel(p, j) == nil {
+			m.CancelJob, m.CancelSentence = j.ID, cancelSentence(j)
+		}
+	}
+	return m
+}
+
+// macStateOrder is the order of Macs by state, in each Chip's slot: a Mac
 // waiting for a person first, one that left the lab last.
 var macStateOrder = []string{"hands", "recovering", "running", "baseline", "ready", "paused", "offline", "left"}
 

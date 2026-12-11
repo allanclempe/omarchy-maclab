@@ -136,6 +136,10 @@ _Avoid_: Audit log, transcript, session log
 A Mac's board together with its CPU and GPU core counts. Memory and storage size are not part of it.
 _Avoid_: Model, spec, variant
 
+**Chip**:
+The Apple chip of a Mac's board, named as Apple names it: M2, M2 Pro, M2 Max, M2 Ultra, A18 Pro. Macs groups the fleet by it.
+_Avoid_: Tier, SoC (the board's part number, t6021), chip generation (the catalogue's key, m2-pro-max-ultra)
+
 **Known-good kernel**:
 The kernel a Mac returns to after every boot the lab asked for. On a Volunteer's Mac it is the kernel their own system boots by default.
 _Avoid_: Default kernel, stable kernel

@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 110">
+ <defs>
+  <radialGradient id="three-pro-tower-shadow">
+   <stop offset="0" stop-color="#03050a" stop-opacity=".98"/>
+   <stop offset=".43" stop-color="#03050a" stop-opacity=".77"/>
+   <stop offset=".73" stop-color="#03050a" stop-opacity=".37"/>
+   <stop offset="1" stop-color="#03050a" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="three-pro-tower-steel" y2="1">
+   <stop offset="0" stop-color="#747e8e"/>
+   <stop offset=".12" stop-color="#f9fbff"/>
+   <stop offset=".31" stop-color="#bfc8d7"/>
+   <stop offset=".57" stop-color="#8997ac"/>
+   <stop offset=".82" stop-color="#eff5ff"/>
+   <stop offset="1" stop-color="#6e7a8d"/>
+  </linearGradient>
+  <linearGradient id="three-pro-tower-top" x1=".05" x2=".88" y2=".97">
+   <stop offset="0" stop-color="#f8f9fb"/>
+   <stop offset=".29" stop-color="#dbe0e8"/>
+   <stop offset=".78" stop-color="#aeb8c8"/>
+   <stop offset="1" stop-color="#909bad"/>
+  </linearGradient>
+  <linearGradient id="three-pro-tower-side" x1=".22" y1=".04" x2=".85" y2=".93">
+   <stop offset="0" stop-color="#c2cad7"/>
+   <stop offset=".17" stop-color="#aeb8c7"/>
+   <stop offset=".54" stop-color="#909bae"/>
+   <stop offset=".91" stop-color="#78869c"/>
+   <stop offset="1" stop-color="#69768a"/>
+  </linearGradient>
+  <linearGradient id="three-pro-tower-body" y2=".88">
+   <stop offset="0" stop-color="#e0e5ec"/>
+   <stop offset=".24" stop-color="#bbc4d2"/>
+   <stop offset=".66" stop-color="#a1adbe"/>
+   <stop offset="1" stop-color="#77869b"/>
+  </linearGradient>
+  <g id="three-pro-tower-foot">
+   <path d="M0-9.4V-1q0 .67 .62 .49" fill="none" stroke="#293444" stroke-width="3.72" stroke-linecap="round"/>
+   <path d="M0-9.4V-1q0 .67 .62 .49" fill="none" stroke="url(#three-pro-tower-steel)" stroke-width="2.98" stroke-linecap="round"/>
+   <path d="M-.53-7.47v5.88" fill="none" stroke="#ebf2fc" stroke-width=".44" stroke-opacity=".77" stroke-linecap="round"/>
+  </g>
+  <g id="three-pro-tower-handle">
+   <path d="M-19.9 1v-3.8q0-5.35 5.1-5.35h29.6q5.1 0 5.1 5.35V1" fill="none" stroke="#465368" stroke-width="3.72" stroke-linecap="round"/>
+   <path d="M-19.9 1v-3.8q0-5.35 5.1-5.35h29.6q5.1 0 5.1 5.35V1" fill="none" stroke="url(#three-pro-tower-steel)" stroke-width="2.85" stroke-linecap="round"/>
+   <path d="M-19.45-3.65q.26-5.28 4.65-5.28h29.6q3.1 0 4.47 3.4" fill="none" stroke="#eaf2ff" stroke-width=".65" stroke-opacity=".94" stroke-linecap="round"/>
+  </g>
+  <linearGradient id="three-pro-tower-lattice-rim" x2=".99" y2=".91">
+   <stop offset="0" stop-color="#8291a8"/>
+   <stop offset=".3" stop-color="#dae1ea"/>
+   <stop offset=".69" stop-color="#cbd5e2"/>
+   <stop offset="1" stop-color="#edf3fb"/>
+  </linearGradient>
+  <radialGradient id="three-pro-tower-lattice-cavity" cx=".37" cy=".35" r=".67" fx=".33" fy=".3">
+   <stop offset="0" stop-color="#141b27"/>
+   <stop offset=".47" stop-color="#202a39"/>
+   <stop offset=".73" stop-color="#3e4b61"/>
+   <stop offset="1" stop-color="#74849a"/>
+  </radialGradient>
+  <g id="three-pro-tower-hole">
+   <circle cx="0" cy="0" r="3.06" fill="url(#three-pro-tower-lattice-rim)"/>
+   <circle cx="-.1" cy="-.19" r="2.47" fill="url(#three-pro-tower-lattice-cavity)"/>
+   <path d="M-1.59 1.83Q.19 3.01 1.98 1.51" fill="none" stroke="#f2f6fc" stroke-width=".37" stroke-opacity=".81" stroke-linecap="round"/>
+  </g>
+  <g id="three-pro-tower-row1">
+   <use href="#three-pro-tower-hole" x="6.4"/>
+   <use href="#three-pro-tower-hole" x="14.15"/>
+   <use href="#three-pro-tower-hole" x="21.9"/>
+   <use href="#three-pro-tower-hole" x="29.65"/>
+   <use href="#three-pro-tower-hole" x="37.4"/>
+  </g>
+  <g id="three-pro-tower-row2">
+   <use href="#three-pro-tower-hole" x="10.28"/>
+   <use href="#three-pro-tower-hole" x="18.02"/>
+   <use href="#three-pro-tower-hole" x="25.77"/>
+   <use href="#three-pro-tower-hole" x="33.52"/>
+  </g>
+  <radialGradient id="three-pro-tower-led-halo">
+   <stop offset="0" stop-color="#f9fdff" stop-opacity=".77"/>
+   <stop offset=".34" stop-color="#f0f7ff" stop-opacity=".38"/>
+   <stop offset="1" stop-color="#e2ecfa" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="three-pro-tower-front-glint">
+   <stop offset="0" stop-color="#f4f7fb" stop-opacity="0"/>
+   <stop offset=".17" stop-color="#f4f7fb" stop-opacity=".35"/>
+   <stop offset=".79" stop-color="#e8effa" stop-opacity=".23"/>
+   <stop offset="1" stop-color="#e8effa" stop-opacity="0"/>
+  </linearGradient>
+ </defs>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 80 95.35713)">
+  <ellipse cx="2.4" cy="3.9" rx="29.64" ry="40.25" fill="url(#three-pro-tower-shadow)" opacity=".8"/>
+  <ellipse cx=".9" cy="4.5" rx="22.47" ry="31.05" fill="url(#three-pro-tower-shadow)" opacity=".78"/>
+ </g>
+ <use href="#three-pro-tower-foot" x="74.55" y="87.28"/>
+ <use href="#three-pro-tower-foot" x="109.36" y="92.27"/>
+ <use href="#three-pro-tower-foot" x="50.01" y="98.73"/>
+ <use href="#three-pro-tower-foot" x="84.82" y="103.73"/>
+ <g transform="matrix(0.87462 0.125478 0 0.965926 91.950557 15.400864)">
+  <use href="#three-pro-tower-handle"/>
+ </g>
+ <path d="M85.19 29.88Q86.14 29.81 86.82 29.49L111.49 17.97Q111.98 17.74 111.98 17.55L111.98 85.26Q111.98 85.45 111.49 85.68L86.82 97.2Q86.14 97.52 85.19 97.59Z" fill="url(#three-pro-tower-side)"/>
+ <path d="M48.02 24.41Q48.02 24.75 49.6 24.98L83.01 29.77Q84.23 29.95 85.19 29.88L85.19 97.59Q84.23 97.66 83.01 97.48L49.6 92.69Q48.02 92.46 48.02 92.12Z" fill="url(#three-pro-tower-body)"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 74.5417 11.837971)">
+  <path d="M2.8 0h38.2q2.8 0 2.8 2.8v50.9q0 2.8-2.8 2.8h-38.2q-2.8 0-2.8-2.8v-50.9q0-2.8 2.8-2.8Z" fill="url(#three-pro-tower-top)"/>
+ </g>
+ <path d="M48.02 24.41Q48.02 24.75 49.6 24.98L83.01 29.77Q84.23 29.95 85.19 29.88" fill="none" stroke="#f5f7fb" stroke-width=".72" stroke-opacity=".82" stroke-linecap="round"/>
+ <path d="M48.02 92.12Q48.02 92.46 49.6 92.69L83.01 97.48Q85.46 97.84 86.82 97.2L111.49 85.68" fill="none" stroke="#070b13" stroke-width=".37" stroke-opacity=".6" stroke-linecap="round"/>
+ <path d="M85.19 29.88Q86.14 29.81 86.82 29.49L111.49 17.97Q111.98 17.74 111.98 17.55" fill="none" stroke="#f5f7fb" stroke-width=".46" stroke-opacity=".38" stroke-linecap="round"/>
+ <g transform="matrix(0.87462 0.125478 -0.48481 0.226368 74.5417 11.828312)">
+  <path d="M18.7 16.38h6.41q.65 0 .65 .65v4.41q0 .65-.65 .65h-6.41q-.65 0-.65-.65v-4.41q0-.65 .65-.65Z" fill="#a2afc2" stroke="#e7eef8" stroke-width=".45"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 0 0.965926 67.41919 26.855097)">
+  <use href="#three-pro-tower-handle"/>
+ </g>
+ <g transform="matrix(0.87462 0.125478 0 0.965926 47.144139 24.630493)">
+  <path d="M2.1 3.9V66.7" fill="none" stroke="#f0f4fb" stroke-width=".68" stroke-opacity=".69" stroke-linecap="round"/>
+  <use href="#three-pro-tower-row1" y="7.9"/>
+  <use href="#three-pro-tower-row2" y="13.17"/>
+  <use href="#three-pro-tower-row1" y="18.44"/>
+  <use href="#three-pro-tower-row2" y="23.71"/>
+  <use href="#three-pro-tower-row1" y="28.98"/>
+  <use href="#three-pro-tower-row2" y="34.25"/>
+  <use href="#three-pro-tower-row1" y="39.52"/>
+  <use href="#three-pro-tower-row2" y="44.79"/>
+  <use href="#three-pro-tower-row1" y="50.06"/>
+  <use href="#three-pro-tower-row2" y="55.33"/>
+  <use href="#three-pro-tower-row1" y="60.6"/>
+  <circle cx="36.57" cy="65.05" r="2.15" fill="url(#three-pro-tower-led-halo)"/>
+  <circle cx="36.57" cy="65.05" r=".91" fill="#f4f9ff"/>
+  <path d="M4.38 68.77Q6.88 68.24 9.64 68.25H34.38Q37.05 68.25 39.42 68.77Z" fill="url(#three-pro-tower-front-glint)"/>
+  <g class="lit" fill="currentColor" fill-opacity="0.35">
+   <circle cx="36.57" cy="65.05" r=".91"/>
+   <path d="M4.38 68.77Q6.88 68.24 9.64 68.25H34.38Q37.05 68.25 39.42 68.77Z"/>
+  </g>
+ </g>
+</svg>

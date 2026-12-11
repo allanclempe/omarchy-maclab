@@ -125,7 +125,7 @@ func (e *endsLab) labLines(want ...string) []string {
 	for {
 		var got []string
 		for _, line := range e.sig.lines() {
-			if line.group == testLabGroup && (strings.Contains(line.text, "Lease") || strings.Contains(line.text, "leased") || strings.Contains(line.text, "released")) {
+			if line.group == testLabGroup && !dailySummary(line.text) && (strings.Contains(line.text, "Lease") || strings.Contains(line.text, "leased") || strings.Contains(line.text, "released")) {
 				got = append(got, line.text)
 			}
 		}
@@ -432,11 +432,17 @@ func (e *endsLab) labLines2() []string {
 	}
 	var got []string
 	for _, line := range e.sig.lines() {
-		if line.group == testLabGroup {
+		if line.group == testLabGroup && !dailySummary(line.text) {
 			got = append(got, line.text)
 		}
 	}
 	return got
+}
+
+// dailySummary is whether a Lab group line is the summary of 08:00
+// Brisbane, which a test on the real clock may run across.
+func dailySummary(text string) bool {
+	return strings.HasPrefix(text, "Omarchy Mac Lab, ")
 }
 
 // A job that ran under a Lease is never queued again by labd itself: not
@@ -468,6 +474,25 @@ func TestAJobThatRanUnderALeaseIsNeverRetriedByLabd(t *testing.T) {
 	// The window's end ended the Lease with it: an expiry, recorded with why.
 	l.noLease("the window ended")
 	l.wantLeaseEvents("taken", "expired: the Availability window ended")
+}
+
+// A Lease taken over its person's running job makes it a job that ran
+// under a Lease: the window's end that cuts it short does not queue it again.
+func TestAJobLeasedMidRunIsNeverRetriedByLabd(t *testing.T) {
+	l, clock := windowEndLab(t, labConfig{})
+	id, _ := l.longJob("7.2-leased-mid-run")
+	l.takeLease("ada@laptop", time.Hour)
+	end := l.endOpenNowSoon(clock)
+	advanceTo(clock, end.Add(time.Second))
+	j := l.jobAPI(id, 60*time.Second)
+	l.expect(j, api.OutcomeIncomplete)
+	if !j.UnderLease {
+		t.Fatalf("the job does not say it ran under a Lease: %+v", j)
+	}
+	time.Sleep(2 * time.Second)
+	if hasEvent(l.jobAPI(id, time.Second), "retried in a later window") {
+		t.Fatalf("labd queued a job again that ran under a Lease: %v", j.Events)
+	}
 }
 
 // A renewal and an extension are in the record and not in the Lab group; a

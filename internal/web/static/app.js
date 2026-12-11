@@ -120,3 +120,33 @@
     toggle.setAttribute("aria-expanded", row.hidden ? "false" : "true");
   });
 })();
+
+// A Mac's ⋯ menu on Macs is a <details> that works without script. Here
+// only one is open at a time, and a click elsewhere or Escape closes it,
+// Escape putting the focus back on its ⋯.
+(function () {
+  "use strict";
+  if (!document.querySelector("details.mac-menu")) return;
+
+  function closeAll(except) {
+    var open = document.querySelectorAll("details.mac-menu[open]");
+    for (var i = 0; i < open.length; i++) if (open[i] !== except) open[i].open = false;
+  }
+
+  document.addEventListener("toggle", function (event) {
+    var menu = event.target;
+    if (menu.matches && menu.matches("details.mac-menu") && menu.open) closeAll(menu);
+  }, true);
+
+  document.addEventListener("click", function (event) {
+    if (!(event.target.closest && event.target.closest("details.mac-menu"))) closeAll(null);
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    var menu = document.querySelector("details.mac-menu[open]");
+    if (!menu) return;
+    menu.open = false;
+    menu.querySelector("summary").focus();
+  });
+})();

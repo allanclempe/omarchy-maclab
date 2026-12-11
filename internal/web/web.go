@@ -190,7 +190,7 @@ func New(base string) (*Site, error) {
 	if err := s.loadAssets(); err != nil {
 		return nil, err
 	}
-	funcs := template.FuncMap{"href": s.Href, "asset": s.Asset, "copy": copyOf}
+	funcs := template.FuncMap{"href": s.Href, "asset": s.Asset, "copy": copyOf, "macpics": MacPics}
 	shared := template.New("shared").Funcs(funcs)
 	var pages []string
 	err := fs.WalkDir(templateFiles, "templates", func(f string, d fs.DirEntry, err error) error {

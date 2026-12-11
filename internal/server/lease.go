@@ -117,13 +117,16 @@ func (s *Server) holdsLease(v *dev, p Person) bool {
 type leaseAsked struct {
 	renews  bool
 	warning string
+	// running is the job of p's the Mac runs, which a new Lease runs over.
+	running string
 }
 
 // mayLease is the Lease rule for p taking or renewing a Lease on v under
 // this holder label: a refusal, or what was found. Only a Maintainer or an
 // M team member; only a Mac that passed its baseline and has not left; a
 // Volunteer's Mac only inside its Availability window, at either Access
-// level; not while someone else holds it; and one Lease per Configuration
+// level; not while someone else holds it; not while it runs a job other
+// than p's own; and one Lease per Configuration
 // for an M team member, where a Maintainer is only warned.
 func (s *Server) mayLease(v *dev, p Person, holder string) (leaseAsked, error) {
 	var found leaseAsked
@@ -134,6 +137,8 @@ func (s *Server) mayLease(v *dev, p Person, holder string) (leaseAsked, error) {
 	v.mu.Lock()
 	name := v.d.Name
 	var err error
+	var running string
+	var busy bool
 	switch l := v.liveLeaseLocked(); {
 	case v.forgotten || v.d.State == api.StateLeft:
 		err = refuse(409, "%s has left the lab", name)
@@ -149,11 +154,17 @@ func (s *Server) mayLease(v *dev, p Person, holder string) (leaseAsked, error) {
 		err = refuse(409, "%s is leased by %s %s", name, l.Who(), until(l))
 	case l != nil:
 		found.renews = true
+	case v.d.ActiveJob != "" || v.d.State == api.StateBusy:
+		running, busy = v.d.ActiveJob, true
 	}
 	v.mu.Unlock()
 	if err != nil || found.renews {
 		return found, err
 	}
+	if busy && !s.runsJobOf(running, p) {
+		return found, runningRefusal(name)
+	}
+	found.running = running
 	if held, same := s.heldOfConfiguration(v, p); held != "" {
 		if !p.isMaintainer() {
 			return found, refuse(409, "@%s already holds a Lease on %s: one Lease per Configuration for an M team member. Release %s first", p.Handle, same, held)
@@ -161,6 +172,20 @@ func (s *Server) mayLease(v *dev, p Person, holder string) (leaseAsked, error) {
 		found.warning = "you already hold a Lease on " + same + "; an M team member would be refused a second"
 	}
 	return found, nil
+}
+
+func runningRefusal(name string) error {
+	return refuse(409, "%s is running a job; it takes a Lease once the job ends", name)
+}
+
+// runsJobOf is whether job is p's own, so p may lease the Mac it runs on
+// and keep it once the job ends.
+func (s *Server) runsJobOf(job string, p Person) bool {
+	if job == "" {
+		return false
+	}
+	j, err := s.store.job(job)
+	return err == nil && j.AccountID != 0 && j.AccountID == p.AccountID
 }
 
 // heldOfConfiguration names a Mac other than v that p leases now and that
@@ -215,8 +240,17 @@ func (s *Server) takeLease(v *dev, p Person, holder string, ttl time.Duration) (
 		return api.Lease{}, err
 	}
 	lease := &api.Lease{Holder: holder, Maintainer: p.Handle, By: p.Handle, AccountID: p.AccountID, Expires: s.now().Add(ttl)}
-	if had := v.liveLeaseLocked(); had != nil {
+	switch had, own := v.liveLeaseLocked(), found.running != "" && v.d.ActiveJob == found.running; {
+	case had != nil:
 		lease.Job = had.Job // a renewal keeps the job running under it, and is no longer an extension
+	case own:
+		lease.Job = found.running // so the Lease, run out, lasts until p's job ends
+		v.leasedOver = found.running
+	case v.d.ActiveJob != "" || v.d.State == api.StateBusy:
+		// a job started since mayLease looked
+		name := v.d.Name
+		v.mu.Unlock()
+		return api.Lease{}, runningRefusal(name)
 	}
 	v.d.Lease, v.leaseCut = lease, ""
 	v.capLeaseLocked()
