@@ -137,9 +137,24 @@ def _cooling(host: Host) -> list[dict]:
     return found
 
 
+_SOC_BUS = re.compile(r"soc(@[0-9a-fA-F]+)?")
+
+
+def _dt_aop_node(host: Host) -> bool:
+    """Whether an AOP node sits at the device-tree root or under a soc / soc@* bus."""
+    root = names(host, DEVICE_TREE) or []
+    entries = list(root)
+    for entry in root:
+        if _SOC_BUS.fullmatch(entry):
+            entries.extend(names(host, f"{DEVICE_TREE}/{entry}") or [])
+    if "soc" not in root:
+        entries.extend(names(host, f"{DEVICE_TREE}/soc") or [])
+    return any(entry.startswith("aop@") for entry in entries)
+
+
 def _sensors(host: Host) -> dict:
     return {"iio": [_iio_device(host, device) for device in names(host, IIO) or [] if re.fullmatch(r"iio:device[0-9]{1,3}", device)],
-            "aop_node": any(entry.startswith("aop@") for entry in (names(host, f"{DEVICE_TREE}/soc") or []) + (names(host, DEVICE_TREE) or []))}
+            "aop_node": _dt_aop_node(host)}
 
 
 def _iio_device(host: Host, device: str) -> dict:
@@ -160,6 +175,8 @@ def _iio_device(host: Host, device: str) -> dict:
         if axes or unreadable:
             found[key] = axes
             found[f"{key}_unreadable"] = unreadable
+    if {"in_rot_quaternion_raw", "in_rot_quaternion_input"} & entries:
+        found["quaternion"] = True
     for entry in sorted(entries):
         if match := re.fullmatch(r"(in_angl[0-9]?)_(raw|input)", entry):
             value = _channel(host, path, entries, match[1], "in_angl")
