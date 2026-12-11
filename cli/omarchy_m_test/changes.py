@@ -14,18 +14,23 @@ radio is back. Never over SSH or without a local seat (presence.py), even if
 the section forgot to say it's disruptive. rfkill works for the user at the
 local seat (systemd gives them /dev/rfkill), so no sudo is needed.
 
-Wi-Fi driver (wifi_link, reload_wifi_driver): the Broadcom driver is
+Wi-Fi driver (wifi_link, reload_wifi_driver): the Mac's Wi-Fi driver is
 unloaded and loaded again (`sudo -n modprobe -r brcmfmac_wcc brcmfmac`, then
-`sudo -n modprobe brcmfmac`), as a boot or omarchy-mac's resume recovery
-starts it. Only with a rejoin path: presence allows it (never over SSH, so
-never over an SSH session carried by this Wi-Fi, and only at a local seat),
-the interface is brcmfmac's and associated, and NetworkManager has it
-activated on a saved connection set to connect automatically, so
+`sudo -n modprobe brcmfmac` on Broadcom Macs; `sudo -n modprobe -r
+btcentauri_t6050 apple_centauri_t6050`, then `sudo -n modprobe
+apple_centauri_t6050` on T6050 Apple N1 Macs whose device tree and kernel
+support warm-reset reload via aurora-silicon/linux#3955, with `btcentauri_t6050`
+loaded again by its restorer after the rejoin watch ends), as a boot or
+omarchy-mac's resume recovery starts it. Only with a rejoin path: presence allows it (never over SSH, so never over
+an SSH session carried by this Wi-Fi, and only at a local seat), the interface
+is driven by a supported Mac Wi-Fi driver and associated, and NetworkManager
+has it activated on a saved connection set to connect automatically, so
 NetworkManager joins that network again by itself once the driver is back.
-Two restorers are registered before the driver is unloaded: load the driver
-(a no-op when it's loaded) and, after it, bring the original connection back
-up if it isn't activated (`nmcli connection up UUID`). The connection is
-known by its UUID only; its network name is never read.
+Restorers are registered before the driver is unloaded: load the Wi-Fi driver
+(and any unloaded Bluetooth companion driver, both no-ops when already loaded)
+and, after them, bring the original connection back up if it isn't activated
+(`nmcli connection up UUID`). The connection is known by its UUID only; its
+network name is never read.
 
 Each helper returns a reason when it didn't make the change, for the check's
 evidence; None when it did.
@@ -48,12 +53,53 @@ WIFI_ON = ["rfkill", "unblock", "wlan"]
 WIFI_DRIVER = "brcmfmac"
 WIFI_DRIVER_MODULES = ("brcmfmac_wcc", "brcmfmac")  # unloaded in this order; brcmfmac_wcc only when loaded
 LOAD_WIFI_DRIVER = ["sudo", "-n", "modprobe", WIFI_DRIVER]
+CENTAURI_T6050_DRIVER = "apple_centauri_t6050"
+CENTAURI_DRIVER = "apple_centauri"
+CENTAURI_WARM_RESET_PROPERTIES = ("apple,function-warm-reset", "apple,warm-reset-writes")
+# Unload order per supported Mac Wi-Fi driver: companion/holder modules first, Wi-Fi driver last.
+WIFI_DRIVERS: dict[str, tuple[str, ...]] = {
+    WIFI_DRIVER: WIFI_DRIVER_MODULES,
+    CENTAURI_T6050_DRIVER: ("btcentauri_t6050", CENTAURI_T6050_DRIVER),
+}
+# Companion modules that must be loaded back if they were unloaded alongside the Wi-Fi driver.
+WIFI_COMPANION_RELOAD: dict[str, tuple[str, ...]] = {
+    CENTAURI_T6050_DRIVER: ("btcentauri_t6050",),
+}
+# Run as `sh -c SCRIPT`: checks whether the running kernel's apple_centauri_t6050 module carries
+# aurora-silicon/linux#3955 ("N1 not in its ROM"), which warm-resets the N1 on module reload.
+CENTAURI_T6050_RELOAD_CHECK_SCRIPT = (
+    'p=$(modinfo -F filename apple_centauri_t6050 2>/dev/null); '
+    '[ -n "$p" ] && [ -r "$p" ] || { echo missing; exit 1; }; '
+    'case "$p" in '
+    '*.zst) command -v zstd >/dev/null 2>&1 || { echo "nodecompressor zstd"; exit 1; }; '
+    'zstd -t -- "$p" >/dev/null 2>&1 || { echo "decompress_error zstd"; exit 1; }; '
+    'zstd -dc -- "$p" 2>/dev/null | grep -aF "N1 not in its ROM" >/dev/null ;; '
+    '*.xz) command -v xz >/dev/null 2>&1 || { echo "nodecompressor xz"; exit 1; }; '
+    'xz -t -- "$p" >/dev/null 2>&1 || { echo "decompress_error xz"; exit 1; }; '
+    'xz -dc -- "$p" 2>/dev/null | grep -aF "N1 not in its ROM" >/dev/null ;; '
+    '*.gz) command -v gzip >/dev/null 2>&1 || { echo "nodecompressor gzip"; exit 1; }; '
+    'gzip -t -- "$p" >/dev/null 2>&1 || { echo "decompress_error gzip"; exit 1; }; '
+    'gzip -dc -- "$p" 2>/dev/null | grep -aF "N1 not in its ROM" >/dev/null ;; '
+    '*) grep -aF "N1 not in its ROM" -- "$p" >/dev/null ;; '
+    'esac && echo supported || echo unsupported'
+)
 # Run as `sh -c SCRIPT sh INTERFACE`: prints the associated channel's frequency in MHz, nothing else (no network name).
 FREQUENCY_SCRIPT = 'iw dev "$1" link 2>/dev/null | awk \'/freq:/ { print int($2); exit }\''
 # Run as `sh -c SCRIPT sh INTERFACE`: how many IPv4 addresses (not link-local) the interface has; never the addresses.
 ADDRESSES_SCRIPT = 'ip -4 -o address show dev "$1" 2>/dev/null | grep -v " inet 169\\.254\\." | grep -c " inet "'
 # Run as `sh -c SCRIPT sh UUID`: brings the connection up unless it's activated already.
 RECONNECT_SCRIPT = '[ "$(nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] || nmcli --wait 45 connection up "$1"'
+# Run as `sh -c SCRIPT sh UUID INTERFACE`: waits briefly for an interface whose driver warm-resets
+# asynchronously and for NetworkManager/iwd to leave unmanaged/unavailable (10/20), then reconnects.
+WAIT_RECONNECT_SCRIPT = (
+    '[ "$(nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] && exit 0; '
+    'i=0; while [ "$i" -lt 15 ]; do '
+    's=$(nmcli -g GENERAL.STATE device show "$2" 2>/dev/null); '
+    'if [ -d "/sys/class/net/$2" ] && [ -n "$s" ]; then '
+    'case "$s" in "10 "*|"20 "*) ;; *) break ;; esac; '
+    'fi; sleep 1; i=$((i + 1)); done; '
+    '[ "$(nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] || nmcli --wait 35 connection up "$1"'
+)
 
 _VOLUME = re.compile(r"^Volume:\s+([0-9]+(?:\.[0-9]+)?)(\s+\[MUTED\])?\s*$")
 _NODE = re.compile(r"^id\s+([0-9]+),")
@@ -140,6 +186,7 @@ class WifiLink:
     interface: str
     connection: str  # NetworkManager's UUID for it: never reported
     frequency: int | None  # MHz, None if iw couldn't say
+    driver: str = WIFI_DRIVER
 
 
 def frequency_argv(interface: str) -> list[str]:
@@ -150,12 +197,22 @@ def addresses_argv(interface: str) -> list[str]:
     return ["sh", "-c", ADDRESSES_SCRIPT, "sh", interface]
 
 
-def reconnect_argv(connection: str) -> list[str]:
-    return ["sh", "-c", RECONNECT_SCRIPT, "sh", connection]
+def reconnect_argv(connection: str, interface: str | None = None) -> list[str]:
+    if interface is None:
+        return ["sh", "-c", RECONNECT_SCRIPT, "sh", connection]
+    return ["sh", "-c", WAIT_RECONNECT_SCRIPT, "sh", connection, interface]
 
 
 def unload_wifi_driver_argv(modules: list[str]) -> list[str]:
     return ["sudo", "-n", "modprobe", "-r", *modules]
+
+
+def load_wifi_driver_argv(module: str = WIFI_DRIVER) -> list[str]:
+    return ["sudo", "-n", "modprobe", module]
+
+
+def centauri_t6050_reload_check_argv() -> list[str]:
+    return ["sh", "-c", CENTAURI_T6050_RELOAD_CHECK_SCRIPT]
 
 
 def _driver(ctx: Context, interface: str) -> str | None:
@@ -164,6 +221,69 @@ def _driver(ctx: Context, interface: str) -> str | None:
     except OSError:
         return None
     return next((line.partition("=")[2].strip() for line in uevent.splitlines() if line.startswith("DRIVER=")), None)
+
+
+def _is_live_module(ctx: Context, module: str) -> bool:
+    try:  # a loaded module says "live"; a built-in one has no initstate and can't be unloaded
+        return ctx.host.read_file(f"/sys/module/{module}/initstate").decode("ascii", "replace").strip() == "live"
+    except OSError:
+        return False
+
+
+def _unexpected_holders(ctx: Context, driver: str) -> list[str]:
+    allowed = set(WIFI_DRIVERS.get(driver, ()))
+    try:
+        holders = ctx.host.list_dir(f"/sys/module/{driver}/holders")
+    except OSError:
+        return []
+    return [holder for holder in holders if holder not in allowed]
+
+
+def _centauri_t6050_reload_reason(ctx: Context, interface: str) -> str | None:
+    if not _is_live_module(ctx, CENTAURI_T6050_DRIVER):
+        return f"{CENTAURI_T6050_DRIVER} isn't loaded as a module, so it can't be reloaded"
+    extra = _unexpected_holders(ctx, CENTAURI_T6050_DRIVER)
+    if extra:
+        return f"{CENTAURI_T6050_DRIVER} is held by {', '.join(extra)}, so it can't be unloaded safely"
+    try:
+        dt_props = set(ctx.host.list_dir(f"{NET}/{interface}/device/../of_node"))
+    except OSError:
+        dt_props = set()
+    if not all(prop in dt_props for prop in CENTAURI_WARM_RESET_PROPERTIES):
+        return (
+            f"this Mac's device tree has no warm-reset description for {CENTAURI_T6050_DRIVER}, "
+            "so unloading it would leave Wi-Fi and Bluetooth down until reboot"
+        )
+    probe = ctx.host.run(centauri_t6050_reload_check_argv())
+    verdict = probe.stdout.strip()
+    if probe.returncode == 0 and verdict == "supported":
+        return None
+    if verdict == "missing":
+        return (
+            f"{CENTAURI_T6050_DRIVER}'s module file isn't readable for this running kernel, "
+            "so unloading it could leave Wi-Fi and Bluetooth down"
+        )
+    if verdict.startswith("nodecompressor "):
+        tool = verdict.partition(" ")[2].strip() or "a decompressor"
+        return (
+            f"couldn't inspect {CENTAURI_T6050_DRIVER}'s compressed module file (needs {tool}), "
+            "so unloading it was skipped"
+        )
+    if verdict.startswith("decompress_error "):
+        tool = verdict.partition(" ")[2].strip() or "the decompressor"
+        return (
+            f"couldn't decompress {CENTAURI_T6050_DRIVER}'s module file with {tool}, "
+            "so unloading it was skipped"
+        )
+    if probe.returncode == 0 and verdict == "unsupported":
+        return (
+            f"{CENTAURI_T6050_DRIVER} on this kernel doesn't warm-reset on reload "
+            "(needs aurora-silicon/linux#3955), so unloading it would leave Wi-Fi and Bluetooth down until reboot"
+        )
+    return (
+        f"couldn't verify whether {CENTAURI_T6050_DRIVER} supports warm-reset reload, "
+        "so unloading it was skipped"
+    )
 
 
 def wifi_link(ctx: Context) -> tuple[str | None, WifiLink | None]:
@@ -176,15 +296,37 @@ def wifi_link(ctx: Context) -> tuple[str | None, WifiLink | None]:
     except OSError:
         return "no network interfaces to look at", None
     interface = None
+    driver = None
+    centauri_seen = False
     for name in names:
         try:
-            if "wireless" in ctx.host.list_dir(f"{NET}/{name}") and _driver(ctx, name) == WIFI_DRIVER:
-                interface = name
-                break
+            if "wireless" not in ctx.host.list_dir(f"{NET}/{name}"):
+                continue
         except OSError:
             continue
-    if interface is None:
-        return f"no Wi-Fi interface driven by {WIFI_DRIVER} (the Mac's Broadcom Wi-Fi)", None
+        found_driver = _driver(ctx, name)
+        if found_driver in WIFI_DRIVERS:
+            interface = name
+            driver = found_driver
+            break
+        if found_driver == CENTAURI_DRIVER:
+            centauri_seen = True
+    if interface is None or driver is None:
+        if centauri_seen:
+            return (
+                f"{CENTAURI_DRIVER} doesn't warm-reset and re-boot its firmware on module reload yet, "
+                "so unloading it would leave Wi-Fi down until reboot",
+                None,
+            )
+        return (
+            f"no Wi-Fi interface driven by {WIFI_DRIVER} or {CENTAURI_T6050_DRIVER} "
+            "(the Mac's Broadcom or Apple N1 Wi-Fi)",
+            None,
+        )
+    if driver == CENTAURI_T6050_DRIVER:
+        why = _centauri_t6050_reload_reason(ctx, interface)
+        if why:
+            return why, None
     if not wifi_connected(ctx):
         return "Wi-Fi isn't connected, so there's no network to rejoin", None
 
@@ -202,7 +344,7 @@ def wifi_link(ctx: Context) -> tuple[str | None, WifiLink | None]:
     if not addresses.isdigit() or int(addresses) == 0:
         return "Wi-Fi has no IPv4 address now, so there's nothing to compare a rejoin with", None
     found = ctx.host.run(frequency_argv(interface)).stdout.strip()
-    return None, WifiLink(interface, connection, int(found) if found.isdigit() else None)
+    return None, WifiLink(interface, connection, int(found) if found.isdigit() else None, driver=driver)
 
 
 def reload_wifi_driver(ctx: Context, link: WifiLink) -> tuple[str | None, bool]:
@@ -215,22 +357,31 @@ def reload_wifi_driver(ctx: Context, link: WifiLink) -> tuple[str | None, bool]:
         return blocked, False
     if not packages.sudo_ready(ctx):
         return "reloading the Wi-Fi driver needs sudo, and it wasn't given", False
-    modules = []
-    for module in WIFI_DRIVER_MODULES:
-        try:  # a loaded module says "live"; a built-in one has no initstate and can't be unloaded
-            if ctx.host.read_file(f"/sys/module/{module}/initstate").decode("ascii", "replace").strip() == "live":
-                modules.append(module)
-        except OSError:
-            continue
-    if WIFI_DRIVER not in modules:
-        return f"{WIFI_DRIVER} isn't loaded as a module, so it can't be reloaded", False
-    ctx.changes.register("the Wi-Fi connection (brought back up if it isn't)", reconnect_argv(link.connection))
-    ctx.changes.register("the Wi-Fi driver (loaded again)", LOAD_WIFI_DRIVER, sudo=True)
+    driver = link.driver
+    if driver not in WIFI_DRIVERS:
+        return f"reloading {driver} isn't supported", False
+    modules = [module for module in WIFI_DRIVERS[driver] if _is_live_module(ctx, module)]
+    if driver not in modules:
+        return f"{driver} isn't loaded as a module, so it can't be reloaded", False
+    if driver == CENTAURI_T6050_DRIVER:
+        extra = _unexpected_holders(ctx, driver)
+        if extra:
+            return f"{driver} is held by {', '.join(extra)}, so it can't be unloaded safely", False
+    companions = [module for module in WIFI_COMPANION_RELOAD.get(driver, ()) if module in modules]
+    reconnect = reconnect_argv(link.connection, link.interface if driver == CENTAURI_T6050_DRIVER else None)
+    ctx.changes.register("the Wi-Fi connection (brought back up if it isn't)", reconnect)
+    for companion in reversed(companions):
+        ctx.changes.register(f"the Bluetooth driver ({companion}, loaded again)", load_wifi_driver_argv(companion), sudo=True)
+    load_driver = load_wifi_driver_argv(driver)
+    ctx.changes.register("the Wi-Fi driver (loaded again)", load_driver, sudo=True)
     unloaded = ctx.host.run(unload_wifi_driver_argv(modules))
     if unloaded.returncode != 0:
         return f"modprobe couldn't unload the Wi-Fi driver ({(unloaded.stderr or unloaded.stdout).strip() or unloaded.returncode})", False
     ctx.host.run(["sleep", "1"])
-    loaded = ctx.host.run(LOAD_WIFI_DRIVER)
+    loaded = ctx.host.run(load_driver)
     if loaded.returncode != 0:
         return f"modprobe couldn't load the Wi-Fi driver again ({(loaded.stderr or loaded.stdout).strip() or loaded.returncode})", True
+    # Companion Bluetooth drivers (e.g. btcentauri_t6050) are restored by the registered LIFO
+    # restorer after the Wi-Fi rejoin watch finishes (and on Ctrl-C), so Bluetooth probe timing or
+    # failure never shifts the Wi-Fi rejoin clock or masks the Wi-Fi first-join verdict.
     return None, False
