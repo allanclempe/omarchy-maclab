@@ -877,7 +877,6 @@ static void self_test(void) {
   CHECK(native_identity(&properties, &driver));
   properties.vendorID = 0x106b;
   CHECK(!native_identity(&properties, &driver));
-  properties.vendorID = VK_VENDOR_ID_MESA;
   driver.driverID = BENCH_DRIVER_ID_MESA_HONEYKRISP;
   properties.vendorID = 0x106b;
   CHECK(!native_identity(&properties, &driver));
