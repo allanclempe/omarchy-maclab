@@ -23,7 +23,7 @@ from tests.desktop import CHECKPOINT, TERMINAL, omarchy_desktop
 from tests.live_mac import (
     AWAKE_AGAIN, BEFORE_CLAMSHELL, BEFORE_FAILED_CLAMSHELL, BEFORE_SUSPEND, CATALOGUE_PATH, CLAMSHELL_AT, FAILED_AFTER,
     FAILED_CLAMSHELL_JOURNAL, FAILED_CLAMSHELL_WATCH, GOOD_CLAMSHELL_JOURNAL, GOOD_CLAMSHELL_WATCH, GOOD_SUSPEND_JOURNAL,
-    GOOD_SUSPEND_WATCH, LOGIND_DOCKED, LOGIND_UNDOCKED, SUSPEND_AT, USB_C_DISPLAY, LiveMac, MacState, journal, links,
+    GOOD_SUSPEND_WATCH, LOGIND_DOCKED, LOGIND_EXTERNAL_POWER, LOGIND_UNDOCKED, SUSPEND_AT, USB_C_DISPLAY, LiveMac, MacState, journal, links,
     live_recording, watch,
 )
 from tests.test_audio_display import SECTIONS, run
@@ -100,6 +100,8 @@ class SuspendTest(unittest.TestCase):
                 self.assertIn("never puts the Mac to sleep", refusal(argv))
         self.assertIsNone(refusal(["rtcwake", "-m", "show"]))
         self.assertIsNone(refusal(["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanSuspend"]))
+        self.assertIsNone(refusal(sleep.LOGIND))
+        self.assertIsNone(refusal(sleep.unplug_power_argv()))
 
     def test_nothing_is_watched_or_read_until_the_human_says_yes(self):
         for reply in ("n", EOF):
@@ -118,7 +120,7 @@ class SuspendTest(unittest.TestCase):
         result = check(host, sleep.LID_SUSPEND)
         self.assertEqual((result["status"], result["classification"]["outcome"]), ("fail", "fails"))
         self.assertEqual(result["evidence"][1:], [
-            "logind: Docked=no, HandleLidSwitch=suspend, HandleLidSwitchDocked=ignore",
+            "logind: Docked=no, HandleLidSwitch=suspend, HandleLidSwitchDocked=ignore, HandleLidSwitchExternalPower=ignore, OnExternalPower=no",
             "lid closed: the Mac didn't go to sleep in the 10.0 s it was closed",
         ])
         self.assertEqual(check(host, sleep.WIFI_AFTER)["status"], "skip")
@@ -129,14 +131,105 @@ class SuspendTest(unittest.TestCase):
         no_sleep = journal(("lid-closed", SUSPEND_AT + 3.6))
         for state, why in (
             (suspend_only(lid_watches=[docked], journal=no_sleep), "an external display was on (HDMI-A-1), so the Mac is meant to stay awake"),
-            (suspend_only(lid_watches=[stayed], journal=no_sleep, logind=['b false\ns "ignore"\ns "ignore"\n']),
+            (suspend_only(lid_watches=[stayed], journal=no_sleep, logind=['b false\ns "ignore"\ns "ignore"\ns "ignore"\nb false\n']),
+             "logind is set not to sleep on the lid (HandleLidSwitch=ignore)"),
+            (suspend_only(lid_watches=[stayed], journal=no_sleep, logind=['b false\ns "ignore"\ns "ignore"\ns "ignore"\nb true\n']),
              "logind is set not to sleep on the lid (HandleLidSwitch=ignore)"),
         ):
             with self.subTest(why=why):
-                result = check(sleep_run(["y", "n"], state), sleep.LID_SUSPEND)
+                host = sleep_run(["y", "n"], state)
+                result = check(host, sleep.LID_SUSPEND)
 
                 self.assertEqual(result["status"], "skip")
                 self.assertIn(why, result["evidence"][-1])
+                self.assertFalse(any(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host.commands_run))
+
+    def test_external_power_ignore_asks_to_unplug_and_passes_once_on_battery(self):
+        host = sleep_run(["y", "n"], suspend_only(logind=[LOGIND_EXTERNAL_POWER], unplug_power="unplugged"))
+
+        result = check(host, sleep.LID_SUSPEND)
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(check(host, sleep.WIFI_AFTER)["status"], "pass")
+        self.assertIn("HandleLidSwitchExternalPower=ignore", host.output)
+        self.assertIn("keep the lid open while you unplug the charger", host.output)
+        self.assertNotIn("When you answer y, close the lid", host.output)
+        unplug_prompt = sleep.SUSPEND_UNPLUG_QUESTION + " [Y/n] "
+        self.assertLess(host.output.index("keep the lid open while you unplug the charger"), host.output.index(unplug_prompt))
+        self.assertIn(sleep.ON_BATTERY, host.output)
+        self.assertIn(sleep.PLUG_BACK, host.output)
+        self.assertEqual(sum(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host.commands_run), 1)
+        self.assertEqual(watches(host), 1)
+
+        declined = sleep_run(["n", "n"], suspend_only(logind=[LOGIND_EXTERNAL_POWER]))
+        self.assertEqual(check(declined, sleep.LID_SUSPEND)["evidence"], ["skipped: you chose not to close the lid"])
+        self.assertFalse(any(argv[:3] == sleep.unplug_power_argv()[:3] for argv in declined.commands_run))
+
+    def test_external_power_ignore_skips_when_charger_stays_plugged_in(self):
+        for outcome, phrase in (
+            ("timeout", f"the charger stayed plugged in for {sleep.UNPLUG_POWER_SECONDS} s"),
+            ("skipped", "you chose not to unplug the charger"),
+            ("unknown", "OnExternalPower couldn't be confirmed"),
+        ):
+            with self.subTest(outcome=outcome):
+                host = sleep_run(["y", "n"], suspend_only(logind=[LOGIND_EXTERNAL_POWER], unplug_power=outcome))
+                result = check(host, sleep.LID_SUSPEND)
+
+                self.assertEqual(result["status"], "skip")
+                self.assertIn("OnExternalPower=yes", result["evidence"][0])
+                self.assertIn("HandleLidSwitchExternalPower=ignore", result["evidence"][-1])
+                self.assertIn(phrase, result["evidence"][-1])
+                self.assertEqual(watches(host), 0)
+                self.assertNotIn(sleep.PLUG_BACK, host.output)
+
+    def test_external_power_suspend_or_docked_does_not_ask_to_unplug(self):
+        ac_suspend = 'b false\ns "suspend"\ns "ignore"\ns "suspend"\nb true\n'
+        host = sleep_run(["y", "n"], suspend_only(logind=[ac_suspend]))
+
+        self.assertEqual(check(host, sleep.LID_SUSPEND)["status"], "pass")
+        self.assertFalse(any(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host.commands_run))
+
+        docked_ac = 'b true\ns "suspend"\ns "ignore"\ns "ignore"\nb true\n'
+        docked = watch(SUSPEND_AT + 0.5, (0, "monitors eDP-1=on HDMI-A-1=on"), (3.0, "closed"), (13.0, "open"))
+        no_sleep = journal(("lid-closed", SUSPEND_AT + 3.6))
+        host_docked = sleep_run(["y", "n"], suspend_only(lid_watches=[docked], journal=no_sleep, logind=[docked_ac]))
+        self.assertEqual(check(host_docked, sleep.LID_SUSPEND)["status"], "skip")
+        self.assertIn("an external display was on (HDMI-A-1)", check(host_docked, sleep.LID_SUSPEND)["evidence"][-1])
+        self.assertFalse(any(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host_docked.commands_run))
+
+    def test_judge_suspend_skips_on_external_power_ignore_and_uses_timeout_duration(self):
+        # Direct judge_suspend call on external power with HandleLidSwitchExternalPower=ignore/lock skips instead of failing.
+        lid = sleep.parse_lid(
+            f"start {int((SUSPEND_AT + 0.5) * 1e9)}\n"
+            "monitors 0 eDP-1=on \n"
+            "closed 300\n"
+            "monitors 860 eDP-1=off \n"
+            "timeout 2300\n"
+        )
+        no_sleep = sleep.parse_journal(journal(("lid-closed", SUSPEND_AT + 3.6)))
+        ac_logind = {
+            "Docked": "false", "HandleLidSwitch": "suspend", "HandleLidSwitchDocked": "ignore",
+            "HandleLidSwitchExternalPower": "ignore", "OnExternalPower": "true",
+        }
+        skipped = sleep.judge_suspend(lid, no_sleep, ac_logind)
+        self.assertEqual(skipped["status"], "skip")
+        self.assertIn("HandleLidSwitchExternalPower=ignore", skipped["evidence"][-1])
+        self.assertIn("OnExternalPower=yes", skipped["evidence"][-2])
+
+        # Docked=true takes precedence over HandleLidSwitchExternalPower, so it does not trigger the external-power skip.
+        docked_suspend_logind = {**ac_logind, "Docked": "true", "HandleLidSwitchDocked": "suspend"}
+        docked_failed = sleep.judge_suspend(lid, no_sleep, docked_suspend_logind)
+        self.assertEqual(docked_failed["status"], "fail")
+        self.assertIn("in the 20.0 s it was closed", docked_failed["evidence"][-1])
+
+        # If the Mac actually suspended despite external power, it still passes.
+        slept = sleep.parse_journal(GOOD_SUSPEND_JOURNAL)
+        self.assertEqual(sleep.judge_suspend(lid, slept, ac_logind)["status"], "pass")
+
+        # On battery, a watch that timed out at +20.0 s after an earlier eDP-1=off at +5.6 s reports 20.0 s, not 5.6 s.
+        bat_logind = {**ac_logind, "OnExternalPower": "false"}
+        failed = sleep.judge_suspend(lid, no_sleep, bat_logind)
+        self.assertEqual(failed["status"], "fail")
+        self.assertIn("in the 20.0 s it was closed", failed["evidence"][-1])
 
     def test_a_lid_that_isnt_closed_or_a_log_that_cant_be_read_is_skipped(self):
         not_closed = watch(SUSPEND_AT + 0.5, (0, "monitors eDP-1=on"), end="timeout")
@@ -186,7 +279,7 @@ class ClamshellTest(unittest.TestCase):
         self.assertEqual((result["classification"]["feature"], result["classification"]["layer"]), ("clamshell", "omarchy"))
         self.assertEqual(result["evidence"], [
             "before: eDP-1 on, USB-2 on",
-            "logind: Docked=no, HandleLidSwitch=suspend, HandleLidSwitchDocked=ignore",
+            "logind: Docked=no, HandleLidSwitch=suspend, HandleLidSwitchDocked=ignore, HandleLidSwitchExternalPower=ignore, OnExternalPower=no",
             "lid closed: the Mac went to sleep 0.74 s later (s2idle), with USB-2 on",
             "while the lid was closed: eDP-1 off, USB-2 on",
             "woke up after 31.6 s asleep",
@@ -225,7 +318,7 @@ class ClamshellTest(unittest.TestCase):
         self.assertEqual((result["status"], result["classification"]["outcome"]), ("pass", "works"))
         self.assertEqual(result["evidence"], [
             "before: eDP-1 on, HDMI-A-1 on",
-            "logind: Docked=yes, HandleLidSwitch=suspend, HandleLidSwitchDocked=ignore",
+            "logind: Docked=yes, HandleLidSwitch=suspend, HandleLidSwitchDocked=ignore, HandleLidSwitchExternalPower=ignore, OnExternalPower=no",
             "lid closed for 11.0 s: the Mac stayed awake",
             "while the lid was closed: eDP-1 off, HDMI-A-1 on",
             "after the lid opened: eDP-1 on, HDMI-A-1 on",
@@ -387,6 +480,39 @@ class TerminalTest(unittest.TestCase):
         self.assertIn("\033[2K  Sleep: close the lid now, 1", cut.stderr)
         self.assertTrue(all(len(line.replace("\033[2K", "")) <= 29 for line in cut.stderr.split("\n")), cut.stderr)
         self.assertTrue(argv[2].startswith(LONG_RUNNING))  # the host gives it more than a command's 60 s
+
+    def test_the_unplug_power_script_polls_on_external_power_and_handles_key_timeout_unknown(self):
+        import os, shutil, subprocess, tempfile
+        def fractional(bash):
+            return bash and subprocess.run([bash, "-c", "read -t 0.1 x"], input="", capture_output=True, text=True).stderr == ""
+        bash = next((b for b in (shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/bin/bash") if b and os.path.exists(b) and fractional(b)), None)
+        if bash is None:
+            self.skipTest("needs a bash whose read takes fractional timeouts (bash 4+, as on Arch)")
+        with tempfile.TemporaryDirectory() as stubs:
+            with open(os.path.join(stubs, "sleep"), "w") as f:
+                f.write("#!/bin/sh\ntrue\n")
+            os.chmod(os.path.join(stubs, "sleep"), 0o755)
+            busctl = os.path.join(stubs, "busctl")
+            env = {**os.environ, "PATH": stubs + os.pathsep + os.environ["PATH"]}
+            argv = sleep.unplug_power_argv(seconds=1, tty=120, label="  Sleep")
+            self.assertTrue(argv[2].startswith(LONG_RUNNING))
+
+            for reply, inp, expected in (
+                ("echo 'b false'", "", "unplugged"),
+                ("echo 'b true'", "x", "skipped"),
+                ("echo 'b true'", "", "timeout"),
+                ("echo 'error'", "", "unknown"),
+            ):
+                with self.subTest(expected=expected):
+                    with open(busctl, "w") as f:
+                        f.write(f"#!/bin/sh\n{reply}\n")
+                    os.chmod(busctl, 0o755)
+                    res = subprocess.run([bash, "--posix", *argv[1:]], input=inp, capture_output=True, text=True, env=env, timeout=20)
+                    self.assertEqual(res.returncode, 0)
+                    self.assertEqual(res.stdout.strip(), expected)
+                    if expected in ("skipped", "timeout"):
+                        self.assertIn("  Sleep: unplug the charger now,", res.stderr)
+                        self.assertTrue(res.stderr.endswith("\033[2K"))
 
 
 # -- Wi-Fi and Thunderbolt after the resume --------------------------------------------------
