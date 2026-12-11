@@ -512,8 +512,9 @@ def _suspend(ctx: Context, progress: dict, results: dict) -> None:
         if not ui.confirm(SUSPEND_QUESTION):
             results[LID_SUSPEND] = _result(LID_SUSPEND, "skip", ["skipped: you chose not to close the lid"])
             return
+    logind = _logind(ctx)
     unplugged = False
-    if needs_unplug:
+    if _external_power_blocks_lid(logind):
         handle = logind["HandleLidSwitchExternalPower"]
         outcome = _wait_for_unplug_power(ctx)
         if outcome != "unplugged":

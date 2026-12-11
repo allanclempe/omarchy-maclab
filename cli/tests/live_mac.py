@@ -227,7 +227,7 @@ class MacState:
     journal: str = WHOLE_JOURNAL
     links: list[str] = field(default_factory=lambda: [BEFORE_SUSPEND, AWAKE_AGAIN, BEFORE_CLAMSHELL])
     monitors: str = "eDP-1=on HDMI-A-1=on "  # Hyprland's, when the clamshell step looks for an external display
-    logind: list[str] = field(default_factory=lambda: [LOGIND_UNDOCKED, LOGIND_DOCKED])  # in turn
+    logind: list[str] = field(default_factory=lambda: [LOGIND_UNDOCKED, LOGIND_UNDOCKED, LOGIND_DOCKED])  # in turn
     unplug_power: str | None = None  # what UNPLUG_POWER_SCRIPT returns ("unplugged", "timeout", "skipped", "unknown")
     boot_id: str | None = BOOT
     # The Power section: macsmc-battery's status, the SMC's end threshold (it takes 80 or 100), the saved limit

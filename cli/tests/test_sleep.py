@@ -196,6 +196,25 @@ class SuspendTest(unittest.TestCase):
         self.assertIn("an external display was on (HDMI-A-1)", check(host_docked, sleep.LID_SUSPEND)["evidence"][-1])
         self.assertFalse(any(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host_docked.commands_run))
 
+        # Starting docked on AC, unplugging the external display as instructed updates Docked=false before lid watch.
+        host_undocked = sleep_run(
+            ["y", "n"],
+            suspend_only(logind=[docked_ac, LOGIND_EXTERNAL_POWER], unplug_power="unplugged"),
+        )
+        self.assertEqual(check(host_undocked, sleep.LID_SUSPEND)["status"], "pass")
+        self.assertEqual(sum(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host_undocked.commands_run), 1)
+        self.assertIn(sleep.ON_BATTERY, host_undocked.output)
+        self.assertIn(sleep.PLUG_BACK, host_undocked.output)
+
+        host_undocked_timeout = sleep_run(
+            ["y", "n"],
+            suspend_only(logind=[docked_ac, LOGIND_EXTERNAL_POWER], unplug_power="timeout"),
+        )
+        res_timeout = check(host_undocked_timeout, sleep.LID_SUSPEND)
+        self.assertEqual(res_timeout["status"], "skip")
+        self.assertIn("HandleLidSwitchExternalPower=ignore", res_timeout["evidence"][-1])
+        self.assertEqual(watches(host_undocked_timeout), 0)
+
     def test_judge_suspend_skips_on_external_power_ignore_and_uses_timeout_duration(self):
         # Direct judge_suspend call on external power with HandleLidSwitchExternalPower=ignore/lock skips instead of failing.
         lid = sleep.parse_lid(
