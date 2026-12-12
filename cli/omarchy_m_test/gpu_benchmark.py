@@ -261,7 +261,7 @@ def cli(args,host:Host):
         start=snapshot(host)
         ac=start.get('ac')
         if ac=='offline':
-            host.show('GPU benchmarks require AC power, but this Mac is on battery. Plug in AC power and run again. Nothing ran.');return 2
+            host.show('GPU benchmarks require AC power, but AC power is not confirmed. Plug in AC power and run again. Nothing ran.');return 2
         if ac!='online':
             host.show('GPU benchmarks require confirmed AC power, but AC status could not be determined. Plug in AC power and run again. Nothing ran.');return 2
         document=execute(host,args.benchmark_block,args.benchmark_seed,args.benchmark_repetitions,machine=machine,start=start)

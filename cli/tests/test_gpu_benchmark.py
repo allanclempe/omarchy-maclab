@@ -210,7 +210,7 @@ class CliTests(unittest.TestCase):
                 mac = Mac(ac='offline')
                 self.assertEqual(main(argv, mac), 2)
                 joined = '\n'.join(mac.output)
-                self.assertIn('on battery', joined)
+                self.assertIn('AC power is not confirmed', joined)
                 self.assertIn('Plug in AC power', joined)
                 self.assertIn('Nothing ran.', joined)
                 self.assertNotIn('privacy/schema boundary', joined)
@@ -304,7 +304,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(res['cmp_status'], 0)
         self.assertEqual(res['bat_status'], 2)
         bat_text = '\n'.join(res['bat_output'])
-        self.assertIn('on battery', bat_text)
+        self.assertIn('AC power is not confirmed', bat_text)
         self.assertNotIn('privacy/schema boundary', bat_text)
         self.assertFalse(any(c[0] == 'bundled:gpu-benchmark' and c[1] != 'snapshot' for c in res['bat_calls']))
         self.assertEqual(res['bat_written'], [])
@@ -408,6 +408,18 @@ class LauncherGuards(unittest.TestCase):
             ps = root / 'desktop_ups'
             self._write_supply(ps, 'hid-ups', {'type': 'Battery', 'scope': 'System', 'present': '1'})
             self.assertEqual(op.read_ac(ps, mini_model), 'unknown')
+
+            # Desktop with a system-scoped type=UPS reporting online=0 -> authoritative offline
+            ps = root / 'desktop_ups_type'
+            self._write_supply(ps, 'ups-0', {'type': 'UPS', 'scope': 'System', 'online': '0'})
+            self.assertEqual(op.read_ac(ps, mini_model), 'offline')
+
+    def test_desktop_models_match_catalogue_battery_flag(self):
+        cat = json.loads((Path(__file__).resolve().parents[2] / 'catalogue' / 'catalogue.json').read_text())
+        for board in cat['boards'].values():
+            dt_model = f"Apple {board['name']}"
+            is_desktop = dt_model.startswith(self.operation.DESKTOP_MODELS)
+            self.assertEqual(is_desktop, board['hardware'].get('battery') is False, dt_model)
 
     def test_source_tree_without_native_binary_never_starts_a_probe(self):
         self.assertEqual(self.operation.run('compute'), {'status':'unsupported','reason':'helper-not-built'})

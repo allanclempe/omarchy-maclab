@@ -43,6 +43,7 @@ def read_text(path):
     except OSError:return ''
 
 def read_ac(power_supply=Path('/sys/class/power_supply'),model_path=Path('/proc/device-tree/model')):
+    # Matches system-battery selection in omarchy_m_test/hardware.py.
     try:entries=sorted(power_supply.iterdir())
     except OSError:return 'unknown'
     mains=[];ac=[];has_system_battery=False
@@ -55,7 +56,7 @@ def read_ac(power_supply=Path('/sys/class/power_supply'),model_path=Path('/proc/
         value=integer(entry/'online')
         if value in (0,1):
             ac.append(value)
-            if kind=='Mains':mains.append(value)
+            if kind in ('Mains','UPS'):mains.append(value)
     if mains:return 'online' if 1 in mains else 'offline'
     if 1 in ac:return 'online'
     if has_system_battery:return 'offline' if ac else 'unknown'
