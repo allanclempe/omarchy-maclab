@@ -168,12 +168,44 @@ class GoldenInventoryTest(unittest.TestCase):
         sep, dart = Node(("apple,sep",), "okay", "unbound"), Node(("apple,t8140-dart",), "okay", "unbound")
         for config, opt_in in (({"CONFIG_APPLE_SEP": "m"}, True), ({"CONFIG_APPLE_SEP": "y"}, False), ({}, False), (None, False)):
             with self.subTest(config=config):
-                marked_sep, marked_dart = _mark_opt_in([sep, dart], config)
+                marked_sep, marked_dart = _mark_opt_in([sep, dart], config, RecordedHost(M1_PRO))
                 self.assertEqual((marked_sep.opt_in, marked_sep.unclaimed), (opt_in, not opt_in))
                 self.assertEqual(_state(marked_sep), "opt-in" if opt_in else "unbound")
                 self.assertTrue(marked_dart.unclaimed)
-        bound = _mark_opt_in([Node(("apple,sep",), "okay", "bound")], {"CONFIG_APPLE_SEP": "m"})[0]
+        bound = _mark_opt_in([Node(("apple,sep",), "okay", "bound")], {"CONFIG_APPLE_SEP": "m"}, RecordedHost(M1_PRO))[0]
         self.assertEqual(_state(bound), "bound")
+
+    def test_fingerprint_sensor_inventory_when_touch_id_is_off(self):
+        sensor = "apple,mesa-fingerprint"
+        rec = copy.deepcopy(M1_PRO)
+        command(rec, NODE_PROPERTIES)["stdout"] += (
+            f"{DT}/soc/fingerprint@0/compatible:{sensor}\0\n"
+            f"{DT}/soc/sep@0/compatible:apple,sep\0\n"
+        )
+        command(rec, DEVICES)["stdout"] += (
+            "/sys/devices/platform/spi1/spi1.0/uevent:OF_FULLNAME=/soc/fingerprint@0\n"
+            "/sys/devices/platform/sep/uevent:OF_FULLNAME=/soc/sep@0\n"
+        )
+        answer(rec, KERNEL_CONFIG, stdout="CONFIG_APPLE_SEP=m\n")
+        _, _, old_report = run(rec)
+        self.assertIn(sensor, {n["compatible"] for n in old_report["inventory"]["unclaimed"]})
+        for disabled, unloaded, parameter, deferred, unclaimed in (
+            (0, 0, "sensor_spi_mode:uint", "", False),
+            (1, 0, "sensor_spi_mode:uint", "", True),  # enabled but failed to load
+            (0, 0, "sensor_spi_mode:uint", "spi1.0\t\n", True),
+            (0, 0, "sensor_spi_mode:uint", "sep\tsupplier unavailable\n", True),
+            (0, 1, "sensor_spi_mode:uint", "", True),  # loaded but sensor unbound
+            (0, 0, "", "", True),                     # no evidence of a sensor driver
+        ):
+            with self.subTest(disabled=disabled, unloaded=unloaded, parameter=parameter, deferred=deferred):
+                answer(rec, inventory.DEFERRED, stdout=deferred)
+                answer(rec, ["test", "!", "-e", "/etc/omarchy-mac/touchid-on"], returncode=disabled)
+                answer(rec, ["test", "!", "-e", "/sys/module/apple_sep"], returncode=unloaded)
+                answer(rec, ["modinfo", "-F", "parmtype", "apple-sep"], stdout=parameter)
+                _, _, report = run(rec)
+                missing = {n["compatible"] for n in report["inventory"]["unclaimed"]}
+                self.assertEqual(sensor in missing, unclaimed)
+                self.assertEqual("apple,sep" in missing, deferred.startswith("sep\t"))
 
     def test_the_m2_max_on_the_converged_image_has_a_driver_for_every_node(self):
         rec = json.loads(open(os.path.join(HERE, "recordings", "m2-max-converged.json"), encoding="utf-8").read())
