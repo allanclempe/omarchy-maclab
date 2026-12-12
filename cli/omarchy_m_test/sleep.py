@@ -216,7 +216,7 @@ SUSPEND_UNPLUG_WARNING = (
 )
 SUSPEND_QUESTION = "Close the lid to put the Mac to sleep now?"
 SUSPEND_UNPLUG_QUESTION = "Unplug the charger and close the lid to put the Mac to sleep now?"
-ON_BATTERY = "On battery. Close the lid now."
+ON_BATTERY = "On battery. Keep the charger out until the Mac has woken up, and close the lid now."
 PLUG_BACK = "You can plug the charger back in."
 CLAMSHELL_CONNECT = (
     "Clamshell: connect an external display (USB-C or HDMI) and wait until the desktop shows on it. Is it showing?"
@@ -516,6 +516,11 @@ def _suspend(ctx: Context, progress: dict, results: dict) -> None:
     unplugged = False
     if _external_power_blocks_lid(logind):
         handle = logind["HandleLidSwitchExternalPower"]
+        if not needs_unplug:
+            ui.text(
+                f"On external power (HandleLidSwitchExternalPower={handle}): "
+                f"unplug the charger (waiting up to {UNPLUG_POWER_SECONDS} s) before closing the lid."
+            )
         outcome = _wait_for_unplug_power(ctx)
         if outcome != "unplugged":
             line = _logind_line(logind)
@@ -703,8 +708,8 @@ def judge_suspend(lid: Lid, journal: Journal | None, logind: dict[str, str], sto
     if handle in ("ignore", "lock"):
         return _result(LID_SUSPEND, "skip", [*evidence, f"skipped: logind is set not to sleep on the lid (HandleLidSwitch={handle})"])
     line = _logind_line(logind)
-    ext_handle = logind.get("HandleLidSwitchExternalPower")
-    if logind.get("Docked") != "true" and logind.get("OnExternalPower") == "true" and ext_handle in ("ignore", "lock"):
+    if _external_power_blocks_lid(logind):
+        ext_handle = logind["HandleLidSwitchExternalPower"]
         return _result(LID_SUSPEND, "skip", [
             *evidence, *([line] if line else []),
             f"skipped: the Mac is on external power and logind is set not to sleep on the lid then "
@@ -766,6 +771,12 @@ def judge_clamshell(lid: Lid, journal: Journal | None, before: dict[str, bool], 
         evidence.append(f"after the lid opened: {describe(after_view or {})}")
         if not any(on for name, on in (after_view or {}).items() if built_in(name)):
             problems.append(f"the built-in screen didn't come back within {AFTER_OPEN_SECONDS} s of the lid opening")
+    elif not problems:
+        return _result(CLAMSHELL, "skip", [
+            *evidence,
+            f"skipped: the lid was still closed when the watch stopped after {closed_for:.0f} s, "
+            "so the built-in screen coming back wasn't seen; open it after about ten seconds",
+        ])
     return _result(CLAMSHELL, "fail" if problems else "pass", [*evidence, *problems])
 
 

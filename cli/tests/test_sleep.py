@@ -152,6 +152,7 @@ class SuspendTest(unittest.TestCase):
         self.assertEqual(check(host, sleep.WIFI_AFTER)["status"], "pass")
         self.assertIn("HandleLidSwitchExternalPower=ignore", host.output)
         self.assertIn("keep the lid open while you unplug the charger", host.output)
+        self.assertNotIn("unplug the charger (waiting up to", host.output)
         self.assertNotIn("When you answer y, close the lid", host.output)
         unplug_prompt = sleep.SUSPEND_UNPLUG_QUESTION + " [Y/n] "
         self.assertLess(host.output.index("keep the lid open while you unplug the charger"), host.output.index(unplug_prompt))
@@ -203,6 +204,10 @@ class SuspendTest(unittest.TestCase):
         )
         self.assertEqual(check(host_undocked, sleep.LID_SUSPEND)["status"], "pass")
         self.assertEqual(sum(argv[:3] == sleep.unplug_power_argv()[:3] for argv in host_undocked.commands_run), 1)
+        self.assertIn(
+            f"unplug the charger (waiting up to {sleep.UNPLUG_POWER_SECONDS} s) before closing the lid.",
+            host_undocked.output,
+        )
         self.assertIn(sleep.ON_BATTERY, host_undocked.output)
         self.assertIn(sleep.PLUG_BACK, host_undocked.output)
 
@@ -345,6 +350,31 @@ class ClamshellTest(unittest.TestCase):
         # It didn't sleep, so there's no resume to check Wi-Fi and Thunderbolt after.
         self.assertEqual(check(host, sleep.WIFI_AFTER)["status"], "skip")
         self.assertEqual(host.commands_run.count(sleep.LINKS), 1)
+
+    def test_a_timed_out_clamshell_skips_when_closed_ok_and_fails_on_closed_lid_errors(self):
+        at = CLAMSHELL_AT + 0.5
+        ok_timeout = (
+            f"start {int(at * 1e9)}\n"
+            "monitors 0 eDP-1=on HDMI-A-1=on \n"
+            "closed 100\n"
+            "monitors 150 eDP-1=off HDMI-A-1=on \n"
+            "timeout 2100\n"
+        )
+        j = journal(("lid-closed", at + 1.0))
+        _, skipped = self.clamshell(clamshell_only(lid_watches=[ok_timeout], journal=j))
+        self.assertEqual(skipped["status"], "skip")
+        self.assertIn("built-in screen coming back wasn't seen", skipped["evidence"][-1])
+
+        bad_timeout = (
+            f"start {int(at * 1e9)}\n"
+            "monitors 0 eDP-1=on HDMI-A-1=on \n"
+            "closed 100\n"
+            "monitors 150 eDP-1=on HDMI-A-1=on \n"
+            "timeout 2100\n"
+        )
+        _, failed = self.clamshell(clamshell_only(lid_watches=[bad_timeout], journal=j))
+        self.assertEqual(failed["status"], "fail")
+        self.assertIn("the built-in screen stayed on with the lid closed", failed["evidence"][-1])
 
     def test_screens_in_the_wrong_state_fail(self):
         at = CLAMSHELL_AT + 0.5
