@@ -885,12 +885,17 @@ func TestCompareFailsWhenBootLoaderRestoreFails(t *testing.T) {
 		}, "/api/sets"); code != 200 {
 			t.Fatalf("set: %d %s", code, body)
 		}
-		l.sim.RebootDelay = 400 * time.Millisecond
+		// The candidate reboot stays down until labd has taken the cancel
+		// and waits for that boot before restoring.
+		release := l.sim.HoldBoots()
+		defer release()
 		code, queued, body := l.compare(harnessToken, api.CompareRequest{Before: api.CompareCurrent, After: "new-aura"})
 		if code != 200 {
 			t.Fatalf("compare: %d %s", code, body)
 		}
 		l.cancelWhen(queued.ID, "one-shot armed, rebooting into the candidate")
+		l.logged(queued.ID, "to finish rebooting before restoring")
+		release()
 		j := l.wait(queued.ID, 60*time.Second)
 		l.expect(j, api.OutcomeCanceled)
 		ops := l.sim.CandidateOps()
@@ -939,13 +944,18 @@ func TestCompareFailsWhenBootLoaderRestoreFails(t *testing.T) {
 		}, "/api/sets"); code != 200 {
 			t.Fatalf("set: %d %s", code, body)
 		}
-		l.sim.RebootDelay = 400 * time.Millisecond
+		// The candidate reboot stays down until labd has taken the cancel
+		// and waits for that boot before restoring.
+		release := l.sim.HoldBoots()
+		defer release()
 		l.sim.SetCleanupErr(errors.New("mesa cleanup failed"))
 		code, queued, body := l.compare(harnessToken, api.CompareRequest{Before: api.CompareCurrent, After: "new-aura"})
 		if code != 200 {
 			t.Fatalf("compare: %d %s", code, body)
 		}
 		l.cancelWhen(queued.ID, "one-shot armed, rebooting into the candidate")
+		l.logged(queued.ID, "to finish rebooting before restoring")
+		release()
 		j := l.wait(queued.ID, 60*time.Second)
 		l.expect(j, api.OutcomeInfra)
 		ops := l.sim.CandidateOps()

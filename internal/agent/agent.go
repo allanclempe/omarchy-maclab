@@ -613,7 +613,7 @@ func (a *Agent) poll(ctx context.Context) error {
 		a.takeWindow(*resp.Window)
 	}
 	for _, c := range resp.Commands {
-		a.start(a.life, c)
+		a.startOn(a.life, c, bootID) // labd sends a command only to the boot that checked in
 	}
 	return nil
 }
@@ -917,6 +917,12 @@ type runningCmd struct {
 }
 
 func (a *Agent) start(ctx context.Context, c api.Command) {
+	bootID, _, _ := a.sys.Identity()
+	a.startOn(ctx, c, bootID)
+}
+
+// startOn starts c, sent to the boot bootID.
+func (a *Agent) startOn(ctx context.Context, c api.Command, bootID string) {
 	a.mu.Lock()
 	if a.seen[c.ID] {
 		a.mu.Unlock()
@@ -924,7 +930,6 @@ func (a *Agent) start(ctx context.Context, c api.Command) {
 	}
 	a.seen[c.ID] = true
 	ctx, stop := context.WithCancelCause(ctx)
-	bootID, _, _ := a.sys.Identity()
 	a.running[c.ID] = runningCmd{c: c, stop: stop, bootID: bootID}
 	a.mu.Unlock()
 	a.keepAwake()
@@ -1065,7 +1070,10 @@ func (a *Agent) exec(ctx context.Context, c api.Command) (any, *afterAck, error)
 		}
 		return nil, a.labBootAfterAck(args.Entry), nil
 	case api.CmdReboot:
-		return nil, &afterAck{run: a.rebootLater}, nil
+		a.mu.Lock()
+		boot := a.running[c.ID].bootID
+		a.mu.Unlock()
+		return nil, &afterAck{run: func() { a.rebootOn(boot) }}, nil
 	case api.CmdCrash:
 		var args api.CrashArgs
 		if err := json.Unmarshal(c.Args, &args); err != nil {
@@ -1391,6 +1399,22 @@ func (a *Agent) labBootAfterAck(entry string) *afterAck {
 			resume()
 		}
 	}}
+}
+
+// rebootOn reboots the Mac if it is still on boot, the one the reboot was
+// asked of. The Sim's lab-agent outlives its boots, as a real one never does:
+// a reboot it heard just as the Sim went down must not reboot the next boot.
+func (a *Agent) rebootOn(boot string) {
+	if s, ok := a.sys.(*Sim); ok {
+		a.log.Printf("rebooting")
+		if did, err := s.RebootOn(boot); err != nil {
+			a.log.Printf("reboot: %v", err)
+		} else if !did {
+			a.log.Printf("not rebooting: boot %s, which asked for it, has ended", boot)
+		}
+		return
+	}
+	a.rebootLater() // a real lab-agent ends with its boot
 }
 
 func (a *Agent) rebootLater() {

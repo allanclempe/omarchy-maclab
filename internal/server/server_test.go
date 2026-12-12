@@ -1844,13 +1844,19 @@ func TestCancelWhileBootingRestoresKnownGood(t *testing.T) {
 // cancelWhen cancels job id once one of its events contains msg.
 func (l *lab) cancelWhen(id, msg string) {
 	l.t.Helper()
+	l.logged(id, msg)
+	if r, body := l.get("POST", "/api/jobs/"+id+"/cancel"); r.StatusCode != 200 {
+		l.t.Fatalf("cancel: %s %s", r.Status, body)
+	}
+}
+
+// logged waits until job id has logged an event holding msg.
+func (l *lab) logged(id, msg string) {
+	l.t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		cur, _ := l.s.store.job(id)
 		if slices.ContainsFunc(cur.Events, func(e api.JobEvent) bool { return strings.Contains(e.Msg, msg) }) {
-			if r, body := l.get("POST", "/api/jobs/"+id+"/cancel"); r.StatusCode != 200 {
-				l.t.Fatalf("cancel: %s %s", r.Status, body)
-			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
