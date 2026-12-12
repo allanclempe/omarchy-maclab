@@ -92,13 +92,16 @@ RECONNECT_SCRIPT = '[ "$(nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null
 # Run as `sh -c SCRIPT sh UUID INTERFACE`: waits briefly for an interface whose driver warm-resets
 # asynchronously and for NetworkManager/iwd to leave unmanaged/unavailable (10/20), then reconnects.
 WAIT_RECONNECT_SCRIPT = (
-    '[ "$(nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] && exit 0; '
-    'i=0; while [ "$i" -lt 15 ]; do '
-    's=$(nmcli -g GENERAL.STATE device show "$2" 2>/dev/null); '
+    'now=$(date +%s); end=$((now + 50)); poll_end=$((now + 15)); '
+    '[ "$(timeout 5 nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] && exit 0; '
+    'i=0; while [ "$i" -lt 15 ] && [ "$(date +%s)" -lt "$poll_end" ]; do '
+    's=$(timeout 5 nmcli -g GENERAL.STATE device show "$2" 2>/dev/null); '
     'if [ -d "/sys/class/net/$2" ] && [ -n "$s" ]; then '
     'case "$s" in "10 "*|"20 "*) ;; *) break ;; esac; '
     'fi; sleep 1; i=$((i + 1)); done; '
-    '[ "$(nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] || nmcli --wait 35 connection up "$1"'
+    '[ "$(timeout 5 nmcli -g GENERAL.STATE connection show "$1" 2>/dev/null)" = activated ] && exit 0; '
+    'rem=$((end - $(date +%s))); [ "$rem" -gt 35 ] && rem=35; [ "$rem" -lt 1 ] && rem=1; '
+    'nmcli --wait "$rem" connection up "$1"'
 )
 
 _VOLUME = re.compile(r"^Volume:\s+([0-9]+(?:\.[0-9]+)?)(\s+\[MUTED\])?\s*$")
@@ -230,12 +233,12 @@ def _is_live_module(ctx: Context, module: str) -> bool:
         return False
 
 
-def _unexpected_holders(ctx: Context, driver: str) -> list[str]:
+def _unexpected_holders(ctx: Context, driver: str) -> list[str] | None:
     allowed = set(WIFI_DRIVERS.get(driver, ()))
     try:
         holders = ctx.host.list_dir(f"/sys/module/{driver}/holders")
     except OSError:
-        return []
+        return None
     return [holder for holder in holders if holder not in allowed]
 
 
@@ -243,6 +246,8 @@ def _centauri_t6050_reload_reason(ctx: Context, interface: str) -> str | None:
     if not _is_live_module(ctx, CENTAURI_T6050_DRIVER):
         return f"{CENTAURI_T6050_DRIVER} isn't loaded as a module, so it can't be reloaded"
     extra = _unexpected_holders(ctx, CENTAURI_T6050_DRIVER)
+    if extra is None:
+        return f"couldn't read {CENTAURI_T6050_DRIVER}'s module holders, so it can't be unloaded safely"
     if extra:
         return f"{CENTAURI_T6050_DRIVER} is held by {', '.join(extra)}, so it can't be unloaded safely"
     try:
@@ -350,6 +355,7 @@ def wifi_link(ctx: Context) -> tuple[str | None, WifiLink | None]:
 def reload_wifi_driver(ctx: Context, link: WifiLink) -> tuple[str | None, bool]:
     """Unload and load the Wi-Fi driver; the driver and the connection are put back when the section ends.
 
+    Trusts a WifiLink returned by wifi_link (which already verified device-tree and kernel reload gates).
     Returns (why it wasn't reloaded, or None; whether the driver was unloaded and wouldn't load again).
     """
     blocked = presence.of(ctx.host, ctx.cache).blocks()
@@ -365,6 +371,8 @@ def reload_wifi_driver(ctx: Context, link: WifiLink) -> tuple[str | None, bool]:
         return f"{driver} isn't loaded as a module, so it can't be reloaded", False
     if driver == CENTAURI_T6050_DRIVER:
         extra = _unexpected_holders(ctx, driver)
+        if extra is None:
+            return f"couldn't read {driver}'s module holders, so it can't be unloaded safely", False
         if extra:
             return f"{driver} is held by {', '.join(extra)}, so it can't be unloaded safely", False
     companions = [module for module in WIFI_COMPANION_RELOAD.get(driver, ()) if module in modules]

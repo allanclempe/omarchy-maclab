@@ -82,7 +82,7 @@ RELOAD_WARNING = (
 )
 RELOAD_WARNING_CENTAURI = (
     RELOAD_WARNING
-    + f" On Apple N1 Macs this also warm-resets the shared radio, so Bluetooth drops during the check and is loaded again once the rejoin watch ends (up to {WATCH_SECONDS} s)."
+    + " On Apple N1 Macs this also warm-resets the shared radio, so Bluetooth drops during the check and is loaded again when the check ends."
 )
 RELOAD_QUESTION = "Reload the Wi-Fi driver now?"
 PAIRING_QUESTION = (

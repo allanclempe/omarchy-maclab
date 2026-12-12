@@ -324,7 +324,7 @@ class CentauriFirstJoinTest(unittest.TestCase):
         self.assertLess(commands.index(CENTAURI_LOAD), commands.index(WATCH))
         # Companion Bluetooth driver is restored after WATCH so BT never delays or masks Wi-Fi first-join.
         self.assertLess(commands.index(WATCH), commands.index(CENTAURI_BT_LOAD))
-        self.assertIn("Bluetooth drops during the check and is loaded again once the rejoin watch ends", host.output)
+        self.assertIn("Bluetooth drops during the check and is loaded again when the check ends.", host.output)
         self.assertTrue(host.state.wifi_driver)
         self.assertTrue(host.bt_driver)
         self.assertTrue(host.state.connection_active)
@@ -393,6 +393,11 @@ class CentauriFirstJoinTest(unittest.TestCase):
                 "unexpected module holder",
                 centauri_t6050_recording(holders=["btcentauri_t6050", "other_holder"]),
                 f"{CENTAURI_T6050} is held by other_holder",
+            ),
+            (
+                "unreadable holders directory",
+                (lambda r: (r["dirs"].__setitem__(f"/sys/module/{CENTAURI_T6050}/holders", None), r)[1])(centauri_t6050_recording()),
+                f"couldn't read {CENTAURI_T6050}'s module holders",
             ),
         ):
             with self.subTest(label=label):
@@ -635,6 +640,55 @@ class WaitReconnectScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(calls.count("sleep 1"), 1)
         self.assertFalse(any("connection up" in call for call in calls))
+
+    def test_slow_nmcli_stays_within_single_deadline_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "calls.log")
+            clock = os.path.join(tmp, "clock")
+            with open(clock, "w", encoding="utf-8") as f:
+                f.write("1000\n")
+
+            fake_date = os.path.join(tmp, "date")
+            with open(fake_date, "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\ncat "{clock}"\n')
+            os.chmod(fake_date, 0o755)
+
+            fake_sleep = os.path.join(tmp, "sleep")
+            with open(fake_sleep, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/bin/sh\n"
+                    f'printf "sleep %s\\n" "$*" >> "{log}"\n'
+                    f't=$(cat "{clock}"); echo $((t + $1)) > "{clock}"\n'
+                )
+            os.chmod(fake_sleep, 0o755)
+
+            nmcli = os.path.join(tmp, "nmcli")
+            with open(nmcli, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/bin/sh\n"
+                    f'printf "nmcli %s\\n" "$*" >> "{log}"\n'
+                    f't=$(cat "{clock}"); echo $((t + 4)) > "{clock}"\n'
+                    'exit 0\n'
+                )
+            os.chmod(nmcli, 0o755)
+
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(
+                changes.reconnect_argv("test-conn", "nonexistent_iface_test_0"),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            calls = open(log, encoding="utf-8").read().splitlines()
+            self.assertEqual(proc.returncode, 0)
+            self.assertLess(calls.count("sleep 1"), 15)
+            # Final --wait should receive remaining budget < 35 s (50 - elapsed)
+            last = calls[-1]
+            self.assertTrue(last.startswith("nmcli --wait "), last)
+            wait_secs = int(last.split()[2])
+            self.assertGreaterEqual(wait_secs, 1)
+            self.assertLess(wait_secs, 35)
 
 
 if __name__ == "__main__":
