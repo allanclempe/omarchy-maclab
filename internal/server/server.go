@@ -1191,6 +1191,7 @@ func (s *Server) routes() []route {
 		{"POST /api/builders", maintainers, s.hAddBuilder},
 		{"DELETE /api/builders/{name}", maintainers, s.hRemoveBuilder},
 		{"POST /api/devices/{name}/exec", team, s.hExec},
+		{"POST /api/devices/{name}/display", team, s.hDisplay},
 		{"GET /api/devices/{name}/audit", macNamed, s.hAudit},
 		{"GET /api/devices/{name}/execs", macNamed, s.hExecRecord},
 		{"GET /api/maintainers", maintainers, s.hMaintainersGone},

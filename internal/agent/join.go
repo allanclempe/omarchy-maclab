@@ -443,6 +443,9 @@ func join(ctx context.Context, o SetupOptions, m SetupMac, f JoinFacts, policy l
 		if err := refuseOnVolunteer(o.Autologin, o.StayAwake); err != nil {
 			return nil, err
 		}
+		if o.IdleDisplayOffSec != nil {
+			return nil, fmt.Errorf("--idle-display-off is refused on a Volunteer's Mac: it manages its own display")
+		}
 	}
 	if pre.Other != nil {
 		err := m.LeaveOther(ctx, pre.Other)

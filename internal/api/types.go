@@ -394,6 +394,7 @@ type Health struct {
 	JobTag      string  `json:"job_tag,omitempty"`    // maclab.job= from the running cmdline
 	OnBattery   bool    `json:"on_battery,omitempty"` // unplugged from AC power
 	Power       *Power  `json:"power,omitempty"`
+	DisplayOn   *bool   `json:"display_on,omitempty"` // DPMS power state of active display(s), nil when unknown
 }
 
 // PowerTrouble reports whether the Mac's power state risks an unplanned
@@ -686,6 +687,9 @@ const (
 	// the Mac's desktop user, for `lab sign-in <mac>`: no job, no Lease, no
 	// token on the Mac. A Volunteer's Mac signs only when its Volunteer asked.
 	CmdSignIn = "sign_in"
+	// CmdDisplay sets a Lab-owned Mac's display power mode (auto, on, or off)
+	// inside lab-agent without changing Omarchy or Hyprland settings.
+	CmdDisplay = "display"
 )
 
 // SignInNamespace is the SSHSIG namespace of what lab-agent signs for
@@ -1915,9 +1919,40 @@ type BuildResult struct {
 }
 
 // ExecArgs runs a shell command on the Mac.
+// Display power modes for lab-agent's idle DPMS controller on Lab-owned Macs.
+const (
+	DisplayAuto = "auto"
+	DisplayOn   = "on"
+	DisplayOff  = "off"
+)
+
+// ValidDisplayMode reports whether mode is empty (defaulting to auto) or one
+// of auto, on, off.
+func ValidDisplayMode(mode string) bool {
+	switch mode {
+	case "", DisplayAuto, DisplayOn, DisplayOff:
+		return true
+	}
+	return false
+}
+
+// DisplayArgs sets a Lab-owned Mac's display power mode through lab-agent.
+type DisplayArgs struct {
+	Mode string `json:"mode"` // auto, on, or off
+}
+
+// DisplayResult reports the display mode and current DPMS state after a
+// CmdDisplay command.
+type DisplayResult struct {
+	Mode       string `json:"mode"`
+	DisplayOn  *bool  `json:"display_on,omitempty"`
+	IdleOffSec int    `json:"idle_off_sec"`
+}
+
 type ExecArgs struct {
 	Command    string `json:"command"`
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	Display    string `json:"display,omitempty"` // auto (default), on, or off
 }
 
 type ExecResult struct {

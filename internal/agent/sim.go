@@ -185,6 +185,12 @@ type Sim struct {
 
 	benchAnswer func(run int64, metric string) (float64, string) // see SetBenchAnswer
 	benchRuns   [][]string                                       // see BenchRuns
+
+	displayEnabled    bool
+	displayOn         bool
+	displayNoAutoWake bool
+	displayChanges    []bool
+	inputCh           chan struct{}
 }
 
 // simDisk is what a snapper snapshot holds of the simulated @ (packages and
@@ -857,6 +863,95 @@ func (s *Sim) HoldTests() (release func()) {
 			s.mu.Unlock()
 			close(hold)
 		})
+	}
+}
+
+// EnableDisplay turns on simulated DPMS display state (initially on) so tests
+// can observe idle blanking, wake on visual work, and local input events.
+func (s *Sim) EnableDisplay() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.displayEnabled = true
+	s.displayOn = true
+	if s.inputCh == nil {
+		s.inputCh = make(chan struct{}, 8)
+	}
+}
+
+// SetDisplayAutoWake controls whether TriggerInput wakes the display directly
+// (as Hyprland's mouse_move_enables_dpms does). Default is true.
+func (s *Sim) SetDisplayAutoWake(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.displayNoAutoWake = !on
+}
+
+// DisplayOn reports the simulated display's current DPMS state.
+func (s *Sim) DisplayOn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.displayOn
+}
+
+// DisplayChanges returns a copy of every SetDisplayPower transition recorded.
+func (s *Sim) DisplayChanges() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.displayChanges...)
+}
+
+// TriggerInput simulates local mouse or keyboard activity at the Mac.
+func (s *Sim) TriggerInput() {
+	s.mu.Lock()
+	if s.displayEnabled && !s.displayNoAutoWake {
+		s.displayOn = true
+	}
+	ch := s.inputCh
+	s.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Sim) DisplayStatus(context.Context) (bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.displayEnabled {
+		return false, false
+	}
+	return s.displayOn, true
+}
+
+func (s *Sim) SetDisplayPower(_ context.Context, on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.displayEnabled {
+		return errors.New("no active Wayland session")
+	}
+	if s.displayOn != on {
+		s.displayOn = on
+		s.displayChanges = append(s.displayChanges, on)
+	}
+	return nil
+}
+
+func (s *Sim) WatchInput(ctx context.Context, onActivity func()) {
+	s.mu.Lock()
+	if s.inputCh == nil {
+		s.inputCh = make(chan struct{}, 8)
+	}
+	ch := s.inputCh
+	s.mu.Unlock()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			onActivity()
+		}
 	}
 }
 

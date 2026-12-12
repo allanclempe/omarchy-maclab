@@ -91,9 +91,13 @@ const usage = `lab: run kernels and tests on the Macs of Omarchy Mac Lab
                                       (extended) list and omarchy-m-test; per metric better, worse or no change by
                                       its tolerance in the set. Private until published
   lab compare done|publish|show <job> a person is done at the Mac; publish the report; print it
-  lab exec <device> <command...>      run a command on a Mac as root, through lab-agent. It needs your own Lease on
-                                      the Mac, a Maintainer's too. The command's text is kept in the Exec record
-                                      for 12 months: never put a secret in a command
+  lab exec <device> [--display auto|on|off] <command...>
+                                      run a command on a Mac as root, through lab-agent. It needs your own Lease on
+                                      the Mac, a Maintainer's too. Idle Lab-owned Macs keep their displays off until
+                                      needed; pass --display on to wake the display for visual/GUI commands. The
+                                      command's text is kept in the Exec record for 12 months: never put a secret in a command
+  lab display <device> on|off|auto    set a Lab-owned Mac's display power mode through lab-agent: wake it, turn it
+                                      off, or return to automatic idle blanking (reverts to auto when the Lease ends)
   lab run <device> [--kernel <file|sha256|build-id|github-url>] [--cmdline ".."] [--cmdline-base known-good|default|"<cmdline>"] [--cmdline-strip "glob .."] [--verbose-boot] [--test boot-health] [--gui-test gui-smoke]
                    [--script t.sh] [--gui-script t.sh] [--boot-timeout 240] [--script-timeout 90m] [--publish] [--omt-allow ids] [--no-wait]
   lab crashtest <device>              deliberately panic the Mac and check it recovers by itself
@@ -167,7 +171,7 @@ var version = "dev"
 var (
 	commands = []string{
 		"boot-test", "login", "builder", "status", "enroll", "remove", "device", "baseline", "build", "package",
-		"builds", "build-log", "build-get", "exec", "run", "crashtest", "pack", "jobs", "job", "wait", "cancel",
+		"builds", "build-log", "build-get", "exec", "display", "run", "crashtest", "pack", "jobs", "job", "wait", "cancel",
 		"logs", "gate", "exclude", "retry", "publish", "lease", "release", "installed", "reset", "oob", "audit",
 		"upload", "agent-update", "macos", "controller", "mcp", "version", "set", "compare", "bench", "perf",
 		"sign-in", "test", "lend", "autounlock",
@@ -701,6 +705,7 @@ func dispatch(ctx context.Context, c *client.Client, cmd string, args []string) 
 
 	case "exec":
 		timeout := fs.Int("timeout", 120, "seconds")
+		display := fs.String("display", "", "display power for this command: auto (default, stay off), on (wake), or off")
 		fs.Usage = func() {
 			fmt.Fprintln(fs.Output(), "usage:", execUsage)
 			fs.PrintDefaults()
@@ -709,13 +714,39 @@ func dispatch(ctx context.Context, c *client.Client, cmd string, args []string) 
 		if err := need(pos, 2, execUsage); err != nil {
 			return err
 		}
-		res, err := c.Exec(ctx, pos[0], api.ExecArgs{Command: strings.Join(pos[1:], " "), TimeoutSec: *timeout})
+		if !api.ValidDisplayMode(*display) {
+			return fmt.Errorf("display must be auto, on, or off (got %q)", *display)
+		}
+		res, err := c.Exec(ctx, pos[0], api.ExecArgs{Command: strings.Join(pos[1:], " "), TimeoutSec: *timeout, Display: *display})
 		if err != nil {
 			return err
 		}
 		os.Stdout.WriteString(res.Stdout)
 		os.Stderr.WriteString(res.Stderr)
 		os.Exit(res.ExitCode)
+		return nil
+
+	case "display":
+		pos := parse(fs, args)
+		if err := need(pos, 2, "lab display <device> on|off|auto"); err != nil {
+			return err
+		}
+		if len(pos) != 2 || !api.ValidDisplayMode(pos[1]) {
+			return fmt.Errorf("usage: lab display <device> on|off|auto")
+		}
+		res, err := c.SetDisplay(ctx, pos[0], api.DisplayArgs{Mode: pos[1]})
+		if err != nil {
+			return err
+		}
+		state := "unknown"
+		if res.DisplayOn != nil {
+			if *res.DisplayOn {
+				state = "on"
+			} else {
+				state = "off"
+			}
+		}
+		fmt.Printf("%s display mode=%s state=%s (idle_off=%ds)\n", pos[0], res.Mode, state, res.IdleOffSec)
 		return nil
 
 	case "jobs":
@@ -1524,6 +1555,13 @@ func showDevice(ctx context.Context, c *client.Client, name string) error {
 	if pw := d.Health.PowerSummary(); pw != "" {
 		fmt.Printf("  power:       %s\n", pw)
 	}
+	if d.Health.DisplayOn != nil {
+		if *d.Health.DisplayOn {
+			fmt.Printf("  display:     on\n")
+		} else {
+			fmt.Printf("  display:     off\n")
+		}
+	}
 	if d.BootID != "" {
 		fmt.Printf("  boot:        %s\n", d.BootID)
 	}
@@ -1591,11 +1629,12 @@ func trunc(s string, n int) string {
 }
 
 // execUsage is lab exec's help.
-const execUsage = `lab exec <device> [--timeout 120] <command...>
+const execUsage = `lab exec <device> [--timeout 120] [--display auto|on|off] <command...>
   Runs the command on the Mac as root, through lab-agent. It needs your own Lease on the Mac
-  (lab lease <device>), a Maintainer's too. The command's text, its exit code and how long it ran
-  are kept in the Exec record for 12 months, and the text shows on the Mac while it runs:
-  never put a secret in a command.`
+  (lab lease <device>), a Maintainer's too. Idle Lab-owned Macs keep their displays off via DPMS;
+  pass --display on when the command needs an active display (Hyprland, camera preview, visual checks).
+  The command's text, its exit code and how long it ran are kept in the Exec record for 12 months,
+  and the text shows on the Mac while it runs: never put a secret in a command.`
 
 // retired is what a command the lab no longer has says, nil for any other.
 func retired(cmd string) error {

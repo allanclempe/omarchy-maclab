@@ -138,6 +138,10 @@ func describe(c api.Command) string {
 		var a api.ExecArgs
 		_ = json.Unmarshal(c.Args, &a)
 		return fmt.Sprintf("lab exec as root: %q", a.Command)
+	case api.CmdDisplay:
+		var a api.DisplayArgs
+		_ = json.Unmarshal(c.Args, &a)
+		return fmt.Sprintf("set display power mode to %q", a.Mode)
 	case api.CmdRunTest:
 		var t api.TestSpec
 		_ = json.Unmarshal(c.Args, &t)

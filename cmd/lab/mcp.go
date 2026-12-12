@@ -533,10 +533,20 @@ func newMCP(c *client.Client) *mcp.Server {
 		Device     string `json:"device"`
 		Command    string `json:"command" jsonschema:"shell command, run as root with bash -c"`
 		TimeoutSec int    `json:"timeout_sec,omitempty"`
+		Display    string `json:"display,omitempty" jsonschema:"display power for this command on a Lab-owned Mac: auto (default, keep off for headless work), on (wake DPMS for Hyprland/camera/visual checks), or off (blank DPMS)"`
 	}
-	mcp.AddTool(s, &mcp.Tool{Name: "lab_exec", Description: "Run a shell command on a Mac as root, through lab-agent, and get stdout, stderr and the exit code. Use this instead of ssh. It needs your own Lease on the Mac (lab_lease), a Maintainer's too. The command's text is kept in the Exec record for 12 months: never put a secret in a command."},
+	mcp.AddTool(s, &mcp.Tool{Name: "lab_exec", Description: "Run a shell command on a Mac as root, through lab-agent, and get stdout, stderr and the exit code. Use this instead of ssh. It needs your own Lease on the Mac (lab_lease), a Maintainer's too. Idle Lab-owned Macs power their displays off via DPMS: GUI tests and screenshots wake them automatically, while headless lab_exec leaves the display off unless you set display=\"on\" (use when testing Hyprland, display output, camera preview, or anything visual). The command's text is kept in the Exec record for 12 months: never put a secret in a command."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, a execArg) (*mcp.CallToolResult, any, error) {
-			r, err := c.Exec(ctx, a.Device, api.ExecArgs{Command: a.Command, TimeoutSec: a.TimeoutSec})
+			r, err := c.Exec(ctx, a.Device, api.ExecArgs{Command: a.Command, TimeoutSec: a.TimeoutSec, Display: a.Display})
+			return text(r), nil, err
+		})
+	type displayArg struct {
+		Device string `json:"device"`
+		Mode   string `json:"mode" jsonschema:"display power mode: on (wake and hold awake), off (blank DPMS), or auto (return to automatic idle blanking)"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "lab_display", Description: "Set a Lab-owned Mac's display power mode (on, off, or auto) through lab-agent without changing Omarchy or Hyprland settings. Idle Lab-owned Macs turn their displays off automatically via DPMS (mouse movement or keyboard input wakes them, and GUI tests/screenshots wake them automatically). Use this when you want to hold a display on across multiple commands or explicitly blank it; any explicit hold reverts to auto when the Lease ends. Refused on a Volunteer's Mac."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, a displayArg) (*mcp.CallToolResult, any, error) {
+			r, err := c.SetDisplay(ctx, a.Device, api.DisplayArgs{Mode: a.Mode})
 			return text(r), nil, err
 		})
 

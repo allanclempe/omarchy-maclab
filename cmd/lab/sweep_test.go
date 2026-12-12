@@ -39,6 +39,7 @@ var specTable = map[string]string{
 	"compare show":              "added",
 	"login":                     "changed",
 	"exec":                      "changed",
+	"display":                   "added",
 	"installed freeze-entry":    "changed",
 	"wait":                      "changed",
 	"build-log":                 "changed",

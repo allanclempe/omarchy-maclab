@@ -355,8 +355,9 @@ type fenced struct {
 }
 
 var (
-	fenceJobs  = fenced{what: "jobs"}
-	fenceReset = fenced{what: "a reset"}
+	fenceJobs    = fenced{what: "jobs"}
+	fenceReset   = fenced{what: "a reset"}
+	fenceDisplay = fenced{what: "lab display"}
 	// fenceExec is lab exec: the one exception to "a Maintainer may do
 	// everything on any Mac".
 	fenceExec = fenced{what: "lab exec", own: true}

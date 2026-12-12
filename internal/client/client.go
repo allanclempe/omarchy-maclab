@@ -489,6 +489,13 @@ func (c *Client) Exec(ctx context.Context, device string, a api.ExecArgs) (*api.
 	return &out, c.once(ctx, "POST", "/api/devices/"+url.PathEscape(device)+"/exec", jsonBody(a), &out, "the command")
 }
 
+// SetDisplay sets a Lab-owned Mac's display power mode (auto, on, or off)
+// through lab-agent.
+func (c *Client) SetDisplay(ctx context.Context, device string, a api.DisplayArgs) (*api.DisplayResult, error) {
+	var out api.DisplayResult
+	return &out, c.do(ctx, "POST", "/api/devices/"+url.PathEscape(device)+"/display", jsonBody(a), &out)
+}
+
 // CreateSet makes a Package set (Maintainers); labd resolves every file to
 // its sha256 and the set never changes.
 func (c *Client) CreateSet(ctx context.Context, req api.SetRequest) (*api.PackageSet, error) {

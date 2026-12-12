@@ -67,6 +67,9 @@ type SetupOptions struct {
 	GUIUser   string
 	Autologin bool // log GUIUser into the desktop on boot; implies StayAwake
 	StayAwake bool // turn GUIUser's idle lock and screensaver off
+	// IdleDisplayOffSec overrides how long a Lab-owned Mac's display stays on
+	// while idle before lab-agent turns DPMS off (nil: default 300s, 0: off).
+	IdleDisplayOffSec *int
 	// VolatileJournal leaves journald alone; preflight then warns that a
 	// failed lab boot's journal is lost.
 	VolatileJournal bool
@@ -289,6 +292,9 @@ func Setup(ctx context.Context, o SetupOptions) error {
 		if err := refuseOnVolunteer(o.Autologin, o.StayAwake); err != nil {
 			return err
 		}
+		if o.IdleDisplayOffSec != nil {
+			return fmt.Errorf("--idle-display-off is refused on a Volunteer's Mac: it manages its own display")
+		}
 	}
 	if err := m.SetUp(ctx, o, cfg); err != nil {
 		return err
@@ -509,6 +515,10 @@ func (l *Linux) SetUp(ctx context.Context, o SetupOptions, cfg *Config) error {
 	}
 	if o.GUIUser != "" {
 		cfg.GUIUser = o.GUIUser
+	}
+	if o.IdleDisplayOffSec != nil {
+		v := *o.IdleDisplayOffSec
+		cfg.IdleDisplayOffSec = &v
 	}
 	// Publish (or clear) the wait-for-test gate BEFORE writing agent.json so
 	// an existing lab-agent restarting in that window sees the gate as soon as

@@ -23,7 +23,7 @@ import (
 const usage = `lab-agent: the Mac side of Omarchy Mac Lab
 
   sudo lab-agent setup --server <Lab address> --token-stdin [--gui-user you] [--accept-terms <sha256>]
-        [--autologin|--stay-awake] [--volatile-journal] [--ca-file <pem>] [--allow-plain-http]
+        [--autologin|--stay-awake] [--idle-display-off 5m] [--volatile-journal] [--ca-file <pem>] [--allow-plain-http]
                                   what the Join command runs on the Mac: the pre-checks, the lab's terms and a
                                   typed yes, leaving any other lab and enrolling; the weekly Availability window
                                   is set on My Macs (a Volunteer's Mac refuses --autologin and --stay-awake)
@@ -104,6 +104,7 @@ func main() {
 		gui := fs.String("gui-user", "", "user whose Hyprland session GUI tests drive")
 		auto := fs.Bool("autologin", false, "log the GUI user into the desktop on boot and turn idle lock off")
 		stay := fs.Bool("stay-awake", false, "turn the GUI user's idle lock and screensaver off")
+		idleDisplayOff := fs.Duration("idle-display-off", -1, "turn a Lab-owned Mac's display off via DPMS after this idle duration (default 5m; 0 disables)")
 		volatile := fs.Bool("volatile-journal", false, "leave journald alone: a failed lab boot's journal is lost")
 		noQR := fs.Bool("no-qr", false, "omit the ntfy topic QR code after setup")
 		promptTTY := fs.Bool("prompt-tty", false, "open /dev/tty for prompts even when --accept-terms is given")
@@ -145,7 +146,15 @@ func main() {
 				break
 			}
 		}
-		err = agent.Setup(ctx, agent.SetupOptions{Server: *server, Token: *token, GUIUser: *gui, Autologin: *auto, StayAwake: *stay, VolatileJournal: *volatile,
+		var idleDisplayOffSec *int
+		if *idleDisplayOff >= 0 {
+			sec := int((*idleDisplayOff + time.Second - 1) / time.Second)
+			if *idleDisplayOff == 0 {
+				sec = 0
+			}
+			idleDisplayOffSec = &sec
+		}
+		err = agent.Setup(ctx, agent.SetupOptions{Server: *server, Token: *token, GUIUser: *gui, Autologin: *auto, StayAwake: *stay, IdleDisplayOffSec: idleDisplayOffSec, VolatileJournal: *volatile,
 			CAFile: *caFile, AllowPlainHTTP: *plain, AcceptTerms: *acceptTerms, PromptTTY: *promptTTY, NoQR: *noQR, SignIn: signIn, WaitPID: *waitPID, ExpectedSHA256: *expectedSHA,
 			Log: func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) }})
 	case "move":

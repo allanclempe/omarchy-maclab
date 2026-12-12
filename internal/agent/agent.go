@@ -47,6 +47,11 @@ type Config struct {
 	// upload; a Mac far from labd needs both longer. Zero is the default.
 	HTTPTimeoutSec     int `json:"http_timeout_sec,omitempty"`
 	TransferTimeoutSec int `json:"transfer_timeout_sec,omitempty"`
+	// IdleDisplayOffSec is how long a Lab-owned Mac's display stays on without
+	// local input or visual lab work before lab-agent turns DPMS off. Nil uses
+	// DefaultIdleDisplayOffSec (300s); 0 disables idle blanking. Ignored on a
+	// Volunteer's Mac.
+	IdleDisplayOffSec *int `json:"idle_display_off_sec,omitempty"`
 	// ServerCA is PEM certificates trusted for labd's https besides the
 	// system's (setup --ca-file). AllowPlainHTTP is whether an http:// labd on
 	// another machine is allowed (setup --allow-plain-http); setup always
@@ -140,6 +145,7 @@ type Agent struct {
 	held              bool            // a job or lease holds the Mac, as labd's latest answer says
 	auditSent         int64           // how much of the Audit log labd's copy holds, in bytes
 	awake             awakeHold
+	display           displayState
 	wake              chan struct{}
 	life              context.Context    // commands outlive the poll that delivered them
 	stop              context.CancelFunc // ends Run: the Mac left the lab
@@ -244,6 +250,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	})
 	go a.sys.WatchSleep(ctx, a.sleeping)
+	if dc := a.displayController(); dc != nil {
+		a.initDisplay()
+		go dc.WatchInput(ctx, a.onLocalInput)
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			a.displayLoop(ctx)
+		}()
+	}
 	loops.Add(1)
 	go func() {
 		defer loops.Done()
@@ -528,7 +543,11 @@ func (a *Agent) poke() {
 
 func (a *Agent) poll(ctx context.Context) error {
 	bootID, kernel, cmdline := a.sys.Identity()
-	ci := api.Checkin{BootID: bootID, Kernel: kernel, Cmdline: cmdline, Health: a.sys.Health(),
+	health := a.sys.Health()
+	if on := a.displayHealth(); on != nil {
+		health.DisplayOn = on
+	}
+	ci := api.Checkin{BootID: bootID, Kernel: kernel, Cmdline: cmdline, Health: health,
 		SnapshotEligible: a.sys.SnapshotEligible() == nil, AgentStart: a.runID}
 	a.mu.Lock()
 	factsRevision := a.factsRevision
@@ -600,6 +619,7 @@ func (a *Agent) poll(ctx context.Context) error {
 	a.reachedLabd(bootID, cmdline)
 	a.keepAwake()
 	a.mu.Lock()
+	wasHeld := a.held
 	a.kind, a.held, a.auditSent = resp.Kind, resp.Held, resp.AuditHave
 	if ci.Facts != nil {
 		// Cleanup can finish while this request is in flight. Acknowledge
@@ -609,6 +629,7 @@ func (a *Agent) poll(ctx context.Context) error {
 		a.factsBoot = bootID
 	}
 	a.mu.Unlock()
+	a.onHeldChanged(wasHeld, resp.Held)
 	if resp.Window != nil && a.volunteer() {
 		a.takeWindow(*resp.Window)
 	}
@@ -1097,7 +1118,12 @@ func (a *Agent) exec(ctx context.Context, c api.Command) (any, *afterAck, error)
 		if t.Builtin != "" || t.Script == "" {
 			a.startBudget(tr)
 		}
+		releaseDisplay := func() {}
+		if needsDisplayForTest(t) {
+			releaseDisplay = a.holdDisplay(ctx)
+		}
 		res := a.runTest(ctx, c.JobID, t, budgetFetch(fetch, 1+len(t.Payload), func() { a.startBudget(tr) }), dir)
+		releaseDisplay()
 		a.endTest(tr)
 		if t.Bench != nil && t.Bench.Run > 0 && isBench(t.Builtin) {
 			benchUploaded(&res, a.benchUpload(ctx, t.Bench, dir))
@@ -1165,7 +1191,25 @@ func (a *Agent) exec(ctx context.Context, c api.Command) (any, *afterAck, error)
 	case api.CmdExec:
 		var args api.ExecArgs
 		_ = json.Unmarshal(c.Args, &args)
+		if !api.ValidDisplayMode(args.Display) {
+			return nil, nil, fmt.Errorf("display must be auto, on, or off (got %q)", args.Display)
+		}
+		releaseDisplay := func() {}
+		switch args.Display {
+		case api.DisplayOn:
+			releaseDisplay = a.holdDisplay(ctx)
+		case api.DisplayOff:
+			a.execDisplayOff(ctx)
+		}
+		defer releaseDisplay()
 		return a.sys.Exec(ctx, args), nil, nil
+	case api.CmdDisplay:
+		var args api.DisplayArgs
+		if err := json.Unmarshal(c.Args, &args); err != nil {
+			return nil, nil, err
+		}
+		res, err := a.setDisplayMode(ctx, args)
+		return res, nil, err
 	case api.CmdRecordKnownGood:
 		var args api.RecordKnownGoodArgs
 		if err := json.Unmarshal(c.Args, &args); err != nil {
@@ -1200,6 +1244,8 @@ func (a *Agent) exec(ctx context.Context, c api.Command) (any, *afterAck, error)
 var reCollectDir = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 
 func (a *Agent) screenshot(ctx context.Context, c api.Command, args api.ScreenArgs) (any, *afterAck, error) {
+	releaseDisplay := a.holdDisplay(ctx)
+	defer releaseDisplay()
 	dir, err := a.outDir(c)
 	if err != nil {
 		return nil, nil, err

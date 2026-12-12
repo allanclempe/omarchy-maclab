@@ -25,6 +25,10 @@ func (s *Server) hExec(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 400, "send {\"command\": \"...\"}")
 		return
 	}
+	if !api.ValidDisplayMode(a.Display) {
+		httpErr(w, 400, "display must be auto, on, or off")
+		return
+	}
 	if a.TimeoutSec <= 0 || a.TimeoutSec > 3600 {
 		a.TimeoutSec = 120
 	}

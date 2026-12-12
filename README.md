@@ -1620,7 +1620,7 @@ Its tools follow the commands one for one, each named after its command:
 `lab_status`, `lab_enroll`, `lab_remove`, `lab_device`, `lab_baseline`,
 `lab_crashtest`, `lab_run`, `lab_jobs`, `lab_job`, `lab_wait`, `lab_cancel`,
 `lab_logs`, `lab_retry`, `lab_publish`, `lab_gate`, `lab_exclude`,
-`lab_lease`, `lab_release`, `lab_exec`, `lab_reset`, `lab_oob`, `lab_audit`,
+`lab_lease`, `lab_release`, `lab_exec`, `lab_display`, `lab_reset`, `lab_oob`, `lab_audit`,
 `lab_upload`, `lab_build`, `lab_package`, `lab_builds`, `lab_build_log`,
 `lab_build_get`, `lab_installed_list`, `lab_installed_status`,
 `lab_installed_freeze_manifest`, `lab_installed_freeze_entry`,
