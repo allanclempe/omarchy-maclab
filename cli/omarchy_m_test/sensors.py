@@ -63,15 +63,16 @@ def _axes(values: dict) -> str:
     return ", ".join(f"{axis} {value}" for axis, value in sorted(values.items()))
 
 
-def _orientation_only(found: dict) -> list[str]:
-    seen = [
-        device.get("name") or "unnamed"
-        for device in found["iio"]
-        if "accel" not in device
-        and "gyro" not in device
-        and (device.get("quaternion") or device.get("name") == "aop-sensors-devmotion6")
-    ]
-    return list(dict.fromkeys(seen))
+def _orientation_only(found: dict) -> tuple[list[str], list[str]]:
+    quaternion = list(dict.fromkeys(
+        d["name"] for d in found["iio"]
+        if "accel" not in d and "gyro" not in d and d.get("quaternion")
+    ))
+    named = list(dict.fromkeys(
+        d["name"] for d in found["iio"]
+        if "accel" not in d and "gyro" not in d and not d.get("quaternion") and d.get("name") == "aop-sensors-devmotion6"
+    ))
+    return quaternion, named
 
 
 def _motion(found: dict, has_lid: bool | None) -> dict:
@@ -79,12 +80,13 @@ def _motion(found: dict, has_lid: bool | None) -> dict:
     if not accelerometers:
         result = _unexpected(MOTION, _why_absent(found, "accelerometer"), has_lid, "a desktop Mac has no motion sensors")
         if has_lid is not False:
-            fusion = _orientation_only(found)
-            if fusion:
-                verb = "exposes" if len(fusion) == 1 else "expose"
-                result["evidence"].append(
-                    f"{', '.join(fusion)} {verb} orientation quaternion only, not accelerometer or gyroscope channels"
-                )
+            quaternion, named = _orientation_only(found)
+            if quaternion:
+                verb = "exposes" if len(quaternion) == 1 else "expose"
+                result["evidence"].append(f"{', '.join(quaternion)} {verb} only an orientation quaternion, no accelerometer or gyroscope channels")
+            if named:
+                be, verb = ("is", "exposes") if len(named) == 1 else ("are", "expose")
+                result["evidence"].append(f"{', '.join(named)} {be} registered but {verb} no accelerometer or gyroscope channels")
         return result
     device = accelerometers[0]
     evidence = []

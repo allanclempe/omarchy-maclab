@@ -178,14 +178,14 @@ class MotionTest(unittest.TestCase):
 
         self.assertEqual(found["status"], "fail")
         self.assertIn("no accelerometer", found["evidence"][0])
-        self.assertIn("aop-sensors-devmotion6 exposes orientation quaternion only", found["evidence"][1])
+        self.assertIn("aop-sensors-devmotion6 exposes only an orientation quaternion", found["evidence"][1])
 
     def test_historical_devmotion6_without_quaternion_flag_also_explains_why(self):
         devmotion = {"name": "aop-sensors-devmotion6"}
         found = check(snapshot({**GOOD, "iio": [LAS, ALS, devmotion]}), sensors.MOTION)
 
         self.assertEqual(found["status"], "fail")
-        self.assertIn("aop-sensors-devmotion6 exposes orientation quaternion only", found["evidence"][1])
+        self.assertIn("aop-sensors-devmotion6 is registered but exposes no accelerometer or gyroscope channels", found["evidence"][1])
 
     def test_desktop_mac_with_devmotion6_still_skips(self):
         devmotion = {"name": "aop-sensors-devmotion6", "quaternion": True}
