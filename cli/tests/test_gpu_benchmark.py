@@ -414,6 +414,26 @@ class LauncherGuards(unittest.TestCase):
             self._write_supply(ps, 'ups-0', {'type': 'UPS', 'scope': 'System', 'online': '0'})
             self.assertEqual(op.read_ac(ps, mini_model), 'offline')
 
+            # Desktop with a system-scoped type=UPS missing online or with non-integer online -> unknown
+            ps = root / 'desktop_ups_missing_online'
+            self._write_supply(ps, 'ups-0', {'type': 'UPS', 'scope': 'System'})
+            self.assertEqual(op.read_ac(ps, mini_model), 'unknown')
+
+            ps = root / 'desktop_ups_bad_online'
+            self._write_supply(ps, 'ups-0', {'type': 'UPS', 'scope': 'System', 'online': 'bad'})
+            self.assertEqual(op.read_ac(ps, mini_model), 'unknown')
+
+            # Desktop with a system-scoped type=Mains missing online -> unknown;
+            # an online USB power supply next to an unreadable Mains still yields online.
+            ps = root / 'desktop_mains_missing_online'
+            self._write_supply(ps, 'mains-0', {'type': 'Mains', 'scope': 'System'})
+            self.assertEqual(op.read_ac(ps, mini_model), 'unknown')
+
+            ps = root / 'desktop_mains_unreadable_usb_online'
+            self._write_supply(ps, 'mains-0', {'type': 'Mains', 'scope': 'System'})
+            self._write_supply(ps, 'usb-pd-0', {'type': 'USB', 'online': '1'})
+            self.assertEqual(op.read_ac(ps, mini_model), 'online')
+
     def test_desktop_models_match_catalogue_battery_flag(self):
         cat = json.loads((Path(__file__).resolve().parents[2] / 'catalogue' / 'catalogue.json').read_text())
         for board in cat['boards'].values():

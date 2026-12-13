@@ -43,10 +43,10 @@ def read_text(path):
     except OSError:return ''
 
 def read_ac(power_supply=Path('/sys/class/power_supply'),model_path=Path('/proc/device-tree/model')):
-    # Matches system-battery selection in omarchy_m_test/hardware.py.
+    # Uses the same scope rule as omarchy_m_test/hardware.py.
     try:entries=sorted(power_supply.iterdir())
     except OSError:return 'unknown'
-    mains=[];ac=[];has_system_battery=False
+    mains=[];ac=[];has_system_battery=False;unreadable_authoritative=False
     for entry in entries:
         if read_text(entry/'scope')=='Device':continue
         kind=read_text(entry/'type')
@@ -57,8 +57,11 @@ def read_ac(power_supply=Path('/sys/class/power_supply'),model_path=Path('/proc/
         if value in (0,1):
             ac.append(value)
             if kind in ('Mains','UPS'):mains.append(value)
+        elif kind in ('Mains','UPS'):
+            unreadable_authoritative=True
     if mains:return 'online' if 1 in mains else 'offline'
     if 1 in ac:return 'online'
+    if unreadable_authoritative:return 'unknown'
     if has_system_battery:return 'offline' if ac else 'unknown'
     if read_text(model_path).startswith(DESKTOP_MODELS):return 'online'
     return 'offline' if ac else 'unknown'
