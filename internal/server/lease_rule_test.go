@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -512,6 +513,28 @@ func TestTheConfigurationComesFromTheTableElseTheKernelLog(t *testing.T) {
 	l.lrKernelLog("max-d", "j-d2", lrKnownGood, t0.Add(time.Hour), lrLog("12", ""))
 	if got := conf("max-d"); got != "j414c, 12 CPU and 38 GPU cores" {
 		t.Errorf("the GPU count from an older log: %q", got)
+	}
+	// A GPU count no Known-good log has comes from a test kernel's log; its
+	// CPU count never does.
+	l.lrMac("max-e", "j414c", nil)
+	l.lrKernelLog("max-e", "j-e1", lrKnownGood, t0, lrLog("12", ""))
+	l.lrKernelLog("max-e", "j-e2", "7.2.0-rc1-test", t0.Add(time.Hour), lrLog("4", "38"))
+	if got := conf("max-e"); got != "j414c, 12 CPU and 38 GPU cores" {
+		t.Errorf("the GPU count from a test kernel's log: %q", got)
+	}
+	// A GPU count labd kept stays when the Known-good logs it reads lack the
+	// line: a test kernel's count does not replace it.
+	l.lrMac("max-f", "j414c", nil)
+	l.lrKernelLog("max-f", "j-f0", lrKnownGood, t0, lrLog("12", "38"))
+	if got := conf("max-f"); got != "j414c, 12 CPU and 38 GPU cores" {
+		t.Errorf("max-f before: %q", got)
+	}
+	for i := 1; i <= kernelLogsRead; i++ {
+		l.lrKernelLog("max-f", fmt.Sprintf("j-f%d", i), lrKnownGood, t0.Add(time.Duration(i)*time.Hour), lrLog("12", ""))
+	}
+	l.lrKernelLog("max-f", "j-f-test", "7.2.0-rc1-test", t0.Add(20*time.Hour), lrLog("4", "2"))
+	if got := conf("max-f"); got != "j414c, 12 CPU and 38 GPU cores" {
+		t.Errorf("a kept GPU count after %d logs without it: %q", kernelLogsRead, got)
 	}
 }
 
