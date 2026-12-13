@@ -202,6 +202,7 @@ type fakeDevtools struct {
 	mu       sync.Mutex
 	renderer string
 	hz       float64
+	drawHz   float64
 	navErr   string
 	// mmStates, when set, is MotionMark's page as each readiness check
 	// finds it, one entry used per check: "absent" (no controller yet),
@@ -233,7 +234,7 @@ func (d *fakeDevtools) servedPages() []string {
 }
 
 func newFakeDevtools(t *testing.T) *fakeDevtools {
-	d := &fakeDevtools{renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max, Unspecified Version)", hz: 60}
+	d := &fakeDevtools{renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max, Unspecified Version)", hz: 60, drawHz: 60}
 	d.srv = httptest.NewServer(http.HandlerFunc(d.serve))
 	t.Cleanup(d.srv.Close)
 	return d
@@ -308,6 +309,8 @@ func (d *fakeDevtools) value(expr string) any {
 	switch {
 	case strings.Contains(expr, "UNMASKED_RENDERER"):
 		return d.renderer
+	case strings.Contains(expr, "fillRect"):
+		return d.drawHz
 	case strings.Contains(expr, "requestAnimationFrame"):
 		return d.hz
 	case strings.Contains(expr, "benchmarkClient._metrics"):

@@ -5,4 +5,4 @@ package sets
 // none is the current or the newest set, so no Performance run, macOS
 // result or figure takes it on its own. A set leaves trial by leaving this
 // list, which changes no set.
-var Trial = map[string]bool{}
+var Trial = map[string]bool{"bench-4": true}
