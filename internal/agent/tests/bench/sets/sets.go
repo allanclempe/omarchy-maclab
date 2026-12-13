@@ -393,19 +393,25 @@ func Load(name string) (*Set, error) {
 	return nil, fmt.Errorf("no Benchmark set %q", name)
 }
 
-// Newest is the newest set, placeholders or not.
+// Newest is the newest set not on trial, placeholders or not.
 func Newest() (*Set, error) {
 	all, err := All()
 	if err != nil {
 		return nil, err
 	}
-	if len(all) == 0 {
-		return nil, errors.New("no Benchmark set")
-	}
-	return all[len(all)-1], nil
+	return newest(all)
 }
 
-// Current is the newest set without a placeholder.
+func newest(all []*Set) (*Set, error) {
+	for i := len(all) - 1; i >= 0; i-- {
+		if !Trial[all[i].Name] {
+			return all[i], nil
+		}
+	}
+	return nil, errors.New("no Benchmark set")
+}
+
+// Current is the newest set without a placeholder and not on trial.
 func Current() (*Set, error) {
 	all, err := All()
 	if err != nil {
@@ -416,7 +422,7 @@ func Current() (*Set, error) {
 
 func current(all []*Set) (*Set, error) {
 	for i := len(all) - 1; i >= 0; i-- {
-		if len(all[i].Placeholders()) == 0 {
+		if len(all[i].Placeholders()) == 0 && !Trial[all[i].Name] {
 			return all[i], nil
 		}
 	}

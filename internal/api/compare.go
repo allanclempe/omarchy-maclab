@@ -20,6 +20,7 @@ type CompareRequest struct {
 	ForceMacOS bool   `json:"force_macos,omitempty"`
 	Tier       string `json:"tier,omitempty"` // TierDefault or TierExtended
 	Hands      bool   `json:"hands,omitempty"`
+	Bench      string `json:"bench,omitempty"` // a Benchmark set's name; "" is the current set
 }
 
 // CompareSpec is a Compare job's part of its JobSpec: what was asked, and
@@ -30,9 +31,9 @@ type CompareSpec struct {
 	MacOS      bool        `json:"macos,omitempty"`
 	ForceMacOS bool        `json:"force_macos,omitempty"`
 	Tier       string      `json:"tier"`
-	Hands     bool        `json:"hands,omitempty"`
-	BeforeSet *PackageSet `json:"before_set,omitempty"` // nil for CompareCurrent
-	AfterSet  *PackageSet `json:"after_set"`
+	Hands      bool        `json:"hands,omitempty"`
+	BeforeSet  *PackageSet `json:"before_set,omitempty"` // nil for CompareCurrent
+	AfterSet   *PackageSet `json:"after_set"`
 	// Bench is the Benchmark set current when the Compare was asked: both
 	// sides run its Quick list (TierDefault) or Full list (TierExtended),
 	// and with MacOS its macOS side is the Mac's macOS result of this set.

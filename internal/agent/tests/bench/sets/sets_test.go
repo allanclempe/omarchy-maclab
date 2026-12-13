@@ -156,6 +156,36 @@ func TestAMetricsAddsAreOneWord(t *testing.T) {
 	}
 }
 
+func TestASetOnTrialIsNeitherCurrentNorNewestButLoads(t *testing.T) {
+	old, tried := valid(), valid()
+	old.Name, old.N = "bench-1", 1
+	tried.Name, tried.N = "bench-2", 2
+	Trial["bench-2"] = true
+	t.Cleanup(func() { delete(Trial, "bench-2") })
+	if c, err := current([]*Set{old, tried}); err != nil || c.Name != "bench-1" {
+		t.Errorf("current %v %v, want bench-1", c, err)
+	}
+	if n, err := newest([]*Set{old, tried}); err != nil || n.Name != "bench-1" {
+		t.Errorf("newest %v %v, want bench-1", n, err)
+	}
+	if _, err := current([]*Set{tried}); !errors.Is(err, ErrNoSet) {
+		t.Errorf("a set on trial was current: %v", err)
+	}
+	all, err := All()
+	if err != nil || len(all) == 0 {
+		t.Fatal(all, err)
+	}
+	last := all[len(all)-1].Name
+	Trial[last] = true
+	defer delete(Trial, last)
+	if s, err := Load(last); err != nil || s.Name != last {
+		t.Errorf("Load(%q) of a set on trial: %v %v", last, s, err)
+	}
+	if c, err := Current(); err == nil && c.Name == last {
+		t.Errorf("Current is %s, which is on trial", last)
+	}
+}
+
 func TestASetWithAPlaceholderIsNeverCurrent(t *testing.T) {
 	pinned, held := valid(), valid()
 	pinned.Name, pinned.N = "bench-1", 1

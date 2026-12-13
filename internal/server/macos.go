@@ -90,10 +90,18 @@ type macosState struct {
 	Enrolled map[string]macosRunner   `json:"enrolled"` // hash of a runner's secret
 	Runs     map[string]*api.MacOSRun `json:"runs"`     // the Mac's latest run
 	Builds   map[string]macosBuild    `json:"builds,omitempty"`
+	// Aside is, per Mac, the run a Compare of another set set aside: its
+	// set is not queued again until an Omarchy side ends after it.
+	Aside map[string]macosAside `json:"aside,omitempty"`
 	// Runners are the secrets of before they belonged to an enrollment
 	// (hash -> Mac). They are dropped as labd opens the file: such a
 	// runner enrolls again.
 	Runners map[string]string `json:"runners,omitempty"`
+}
+
+type macosAside struct {
+	Set string    `json:"set"`
+	At  time.Time `json:"at"`
 }
 
 type macosRuns struct {
@@ -128,7 +136,37 @@ func openMacOSRuns(dir string) *macosRuns {
 	if m.st.Builds == nil {
 		m.st.Builds = map[string]macosBuild{}
 	}
+	if m.st.Aside == nil {
+		m.st.Aside = map[string]macosAside{}
+	}
 	return m
+}
+
+// putAside keeps that the Mac's run of set was set aside at at.
+func (m *macosRuns) putAside(mac, set string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.st.Aside[mac] = macosAside{Set: set, At: at}
+	return m.saveLocked()
+}
+
+// asideOf is the Mac's run set aside, if any.
+func (m *macosRuns) asideOf(mac string) (macosAside, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.st.Aside[mac]
+	return a, ok
+}
+
+// takeBack forgets the Mac's run set aside, once its set may be queued.
+func (m *macosRuns) takeBack(mac string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.st.Aside[mac]; !ok {
+		return nil
+	}
+	delete(m.st.Aside, mac)
+	return m.saveLocked()
 }
 
 func (m *macosRuns) saveLocked() error {

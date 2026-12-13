@@ -52,9 +52,10 @@ func (s *Server) compareRoutes() []route {
 	}
 }
 
-// compareBenchSet is the Benchmark set a Compare runs, read when it is
-// asked: the current set, or the newest while no set is current, as the
-// bench builtins take it.
+// compareBenchSet is the Benchmark set a Compare runs when it names none,
+// read when it is asked: the current set, or the newest while no set is
+// current, as the bench builtins take it. A Compare may name any set, one
+// on trial too.
 var compareBenchSet = bench.Set
 
 // compareList is the tier's list of the job's Benchmark set.
@@ -129,8 +130,12 @@ func (s *Server) queueCompare(p Person, req api.CompareRequest) (*api.Job, error
 	if cs.AfterSet, err = s.compareSet(cs.After); err != nil {
 		return nil, err
 	}
-	set, err := compareBenchSet()
-	if err != nil {
+	var set *sets.Set
+	if req.Bench != "" {
+		if set, err = sets.Load(req.Bench); err != nil {
+			return nil, refuse(400, "--bench: %v", err)
+		}
+	} else if set, err = compareBenchSet(); err != nil {
 		return nil, refuse(409, "no Benchmark set to run: %v", err)
 	}
 	cs.Bench = set.Name
