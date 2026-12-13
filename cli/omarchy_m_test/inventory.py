@@ -33,13 +33,17 @@ register-block containers (simple-bus, simple-mfd, syscon: their children are
 the hardware, e.g. the power manager's power domains) usually have no driver
 of their own and are never unclaimed. Nor are the nodes no driver ever binds
 by design: the CPU frequency clusters (apple-soc-cpufreq drives them through
-the CPUs' performance domains; the CPU section checks it works), the DRAM OPP
-table (operating-points-v2-apple-dram, consumed via phandle), the
-architected timer (the kernel core sets it up) and U-Boot's SMBIOS node
-(the boot loader's, nothing for Linux). Nor is a node whose driver the
-running kernel builds as a module that loads only on request: the SEP
-(apple-sep has no module alias; Omarchy loads it when Touch ID is turned on,
-and the Touch ID section checks it then).
+the CPUs' performance domains; the CPU section checks it works), early-initcall
+cluster power gates (apple-cluster-pwrgate.c), phandle-consumed DCP
+display-power descriptors, DT root cache descriptors, the DRAM OPP table
+(operating-points-v2-apple-dram, consumed via phandle), the architected timer
+(the kernel core sets it up), U-Boot's SMBIOS node (the boot loader's, nothing
+for Linux), bootloader ATC handoff nodes (apple,atc-handoff), and Apple N1
+Centauri Alpha PCI function 1 (pci106b,1902) when sibling function 0 is bound
+to apple_centauri_t6050 (which rejects binding function 1 and manages it
+directly). Nor is a node whose driver the running kernel builds as a module
+that loads only on request: the SEP (apple-sep has no module alias; Omarchy
+loads it when Touch ID is turned on, and the Touch ID section checks it then).
 
 The report's inventory block carries only node types, statuses, driver-bound
 states and counts, never a property value or a node's path; kernel-log lines
@@ -87,13 +91,11 @@ UNBOUND_BY_DESIGN = frozenset({
 # Apple SoC-specific unbound-by-design nodes: CPU frequency clusters, early-initcall cluster
 # power gates (apple-cluster-pwrgate.c), and phandle-consumed DCP display-power descriptors.
 UNBOUND_BY_DESIGN_PATTERN = re.compile(r"apple,t[0-9]{4}-(cluster-cpufreq|cluster-pwrgate|display-power)")
-# PMGR power-state domains that return -ENODEV by design when apple,auto-managed is set and
-# the domain is fused off at boot (e.g. inactive DRAM channels on binned SoCs).
-AUTO_MANAGED_PMGR = frozenset({"apple,t8103-pmgr-pwrstate", "apple,pmgr-pwrstate"})
 # Apple N1 Centauri Alpha (Wi-Fi, 0x1902, PCI function 1): on T6050, apple_centauri_t6050
-# binds function 0 (0x1900/0x1901) and requires function 1 to remain unbound while owning
-# its BAR0, DMA/IOMMU, PM domain, and MSIs directly. Non-T6050 N1 Macs bind 0x1902 directly
-# via apple_centauri, so 0x1902 is by-design only when sibling .0 is bound to apple_centauri_t6050.
+# binds function 0 (0x1900/0x1901), explicitly returns -ENODEV for non-zero functions
+# (centauri_pci.c), and owns function 1's BAR0, DMA/IOMMU, PM domain, and MSIs directly
+# (centauri_ipc.c). Non-T6050 N1 Macs bind 0x1902 directly via apple_centauri, so 0x1902 is
+# by-design only when sibling .0 is bound to apple_centauri_t6050.
 CENTAURI_ALPHA = "pci106b,1902"
 CENTAURI_T6050_DRIVER = "apple_centauri_t6050"
 _PCI_FN1 = re.compile(r"^(.*/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2})\.1$")
@@ -133,7 +135,7 @@ class Node:
     driver: str  # bound, unbound or none
     opt_in: bool = False  # its driver is a module the running kernel loads only on request (OPT_IN_DRIVERS)
     deferred: str = ""  # why its device is still waiting for its driver (devices_deferred), if the kernel says
-    by_design: bool = False  # unbound by design via DT property or sibling PCI driver ownership
+    by_design: bool = False  # unbound by design via sibling PCI driver ownership
 
     @property
     def type(self) -> str:
@@ -383,9 +385,9 @@ def _nodes(host: Host) -> tuple[list[Node] | None, str, set[str], bool]:
         deferred = deferred_at.get(path, "") if driver == "unbound" else ""
         by_design = False
         if node_status == "okay" and driver == "unbound" and path not in deferred_at:
+            # Function 0 bound to apple_centauri_t6050 proves fn1 is intentionally unbound
+            # (centauri_pci.c returns -ENODEV for fn != 0), so deferral readability is not needed.
             if CENTAURI_ALPHA in compatibles and _is_centauri_t6050_alpha(devices_of, driver_of, path):
-                by_design = True
-            elif deferrals_read and bool(AUTO_MANAGED_PMGR.intersection(compatibles)) and _is_auto_managed_off(host, path):
                 by_design = True
         nodes.append(Node(compatibles, node_status, driver, deferred=deferred, by_design=by_design))
     return nodes, "", names, deferrals_read
@@ -401,19 +403,6 @@ def _is_centauri_t6050_alpha(devices_of: dict[str, list[str]], driver_of: dict[s
         if not match or driver_of.get(f"{match[1]}.0") != CENTAURI_T6050_DRIVER:
             return False
     return True
-
-
-def _is_auto_managed_off(host: Host, path: str) -> bool:
-    """True when an unbound PMGR power-state node is apple,auto-managed (and not apple,always-on).
-
-    apple-pmgr-pwrstate intentionally returns -ENODEV for auto-managed domains that are off
-    at boot (fused-off DRAM channels on binned SoCs), unless apple,always-on is also set.
-    """
-    try:
-        props = set(host.regular_files(f"{DT_BASE}{path}"))
-    except OSError:
-        return False
-    return "apple,auto-managed" in props and "apple,always-on" not in props
 
 
 def _status(values: list[str]) -> str:
