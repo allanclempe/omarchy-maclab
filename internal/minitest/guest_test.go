@@ -30,6 +30,7 @@ case "$1" in
   key) [[ -s $4 ]] || exit 1 ;;
   snapshots) cat "$STUB_STATE/snapshots.json" 2>/dev/null || echo '[]' ;;
   forget) [[ ! -f $STUB_STATE/forget.fails ]] || exit 1 ;;
+  prune) [[ ! -f $STUB_STATE/prune.fails ]] || exit 1 ;;
 esac
 `
 
@@ -409,10 +410,14 @@ func TestTheGuestKeepsTheHouseCopyToTheRetention(t *testing.T) {
 	}
 	write(t, filepath.Join(g.state, "snapshots.json"), `[{"id":"aaaa1111","time":"`+day(200)+`"},{"id":"bbbb2222","time":"`+day(150)+`"},{"id":"cccc3333","time":"`+day(1)+`"}]`, 0o644)
 	old, fresh := g.path("srv/lab-backup/sftp/db/labd/ltx/0/old.ltx"), g.path("srv/lab-backup/sftp/db/labd/ltx/0/fresh.ltx")
+	oldTmp, freshTmp := g.path("srv/lab-backup/sftp/db/labd/ltx/0/abandoned.ltx.tmp"), g.path("srv/lab-backup/sftp/db/labd/ltx/0/in-flight.ltx.tmp")
 	write(t, old, "x", 0o600)
 	write(t, fresh, "x", 0o600)
+	write(t, oldTmp, "x", 0o600)
+	write(t, freshTmp, "x", 0o600)
 	then := time.Now().AddDate(0, 0, -200)
 	os.Chtimes(old, then, then)
+	os.Chtimes(oldTmp, then, then)
 	// Litestream's folder is the SFTP account's alone: the restic account,
 	// which prunes, cannot enter it. A folder nobody enters stands in for it.
 	db := g.path("srv/lab-backup/sftp/db")
@@ -427,14 +432,27 @@ func TestTheGuestKeepsTheHouseCopyToTheRetention(t *testing.T) {
 
 	g.ok("prune")
 	opened := " [repository=" + g.path("srv/lab-backup/restic/mini") + " password-file=" + g.path("etc/lab-backup/restic-password") + "]\n"
-	want := "restic forget --group-by host --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune" + opened +
+	want := "restic forget --group-by host --keep-daily 7" + opened +
 		"restic snapshots --json" + opened +
-		"restic forget --prune aaaa1111" + opened
+		"restic forget aaaa1111" + opened +
+		"restic prune --max-unused 5%" + opened
 	if g.calls() != want {
 		t.Errorf("the pruning ran\n%s\nwant\n%s", g.calls(), want)
 	}
 	if s := g.status("prune"); len(s) != 3 || s[0] != "ok" {
 		t.Errorf("the pruning's own line is %v", s)
+	}
+
+	// Even when no snapshot ages out, restic prune still runs so aborted
+	// backups cannot strand unreferenced packs.
+	write(t, filepath.Join(g.state, "snapshots.json"), `[{"id":"cccc3333","time":"`+day(1)+`"}]`, 0o644)
+	os.Remove(g.log)
+	g.ok("prune")
+	wantNoOld := "restic forget --group-by host --keep-daily 7" + opened +
+		"restic snapshots --json" + opened +
+		"restic prune --max-unused 5%" + opened
+	if g.calls() != wantNoOld {
+		t.Errorf("the pruning with no expired snapshots ran\n%s\nwant\n%s", g.calls(), wantNoOld)
 	}
 
 	// Litestream's files are kept to six months by a job of the SFTP
@@ -452,14 +470,34 @@ func TestTheGuestKeepsTheHouseCopyToTheRetention(t *testing.T) {
 		t.Fatal("the pruning, or a failed clean-up, removed a Litestream file")
 	}
 	g.ok("trim")
-	if exists(old) || !exists(fresh) {
-		t.Error("a Litestream file older than six months stays, or a fresh one went")
+	if exists(old) || exists(oldTmp) || !exists(fresh) || !exists(freshTmp) {
+		t.Error("a Litestream file older than six months stays, or a fresh file went")
 	}
 	if s := g.status("trim"); len(s) != 3 || s[0] != "ok" {
 		t.Errorf("the clean-up's own line is %v", s)
 	}
 	if s := g.status("prune"); len(s) != 3 || s[0] != "ok" {
 		t.Errorf("the clean-up wrote over the pruning's line: %v", s)
+	}
+
+	// When find supports -ignore_readdir_race (GNU find on Debian), trim probes
+	// it and passes it to the real scan.
+	stubDir := t.TempDir()
+	findLog := filepath.Join(stubDir, "find.log")
+	write(t, filepath.Join(stubDir, "find"), "#!/bin/sh\necho \"$*\" >> \""+findLog+"\"\nexit 0\n", 0o755)
+	savedEnv := g.env
+	g.env = append([]string{}, savedEnv...)
+	for i, kv := range g.env {
+		if strings.HasPrefix(kv, "PATH=") {
+			g.env[i] = "PATH=" + stubDir + ":" + strings.TrimPrefix(kv, "PATH=")
+		}
+	}
+	g.ok("trim")
+	g.env = savedEnv
+	wantFind := "/dev/null -maxdepth 0 -ignore_readdir_race\n" +
+		g.path("srv/lab-backup/sftp/db") + " -ignore_readdir_race -type f -mtime +183 -delete\n"
+	if got := read(t, findLog); got != wantFind {
+		t.Errorf("trim with GNU find ran\n%s\nwant\n%s", got, wantFind)
 	}
 	account := strings.TrimSpace(must(t, nil, "id", "-un"))
 	if unit := read(t, g.path("etc/systemd/system/lab-backup-trim.service")); !strings.Contains(unit, "\nUser="+account+"\nExecStart=/usr/local/lib/lab-backup/trim\n") {
@@ -473,26 +511,41 @@ func TestTheGuestKeepsTheHouseCopyToTheRetention(t *testing.T) {
 	if s := strings.Join(g.status("prune"), " "); !strings.HasPrefix(s, "failed ") || !strings.HasSuffix(s, " restic forget by the keep rules") {
 		t.Errorf("after a failed forget the line is %q", s)
 	}
+	os.Remove(filepath.Join(g.state, "forget.fails"))
 
-	// The mini and the guest keep by the same rules.
-	rule := regexp.MustCompile(`(?m)^KEEP=\(--keep-daily 7 --keep-weekly 4 --keep-monthly 6\)\n(#.*\n)*KEEP_DAYS=183$`)
-	for _, f := range []string{"scripts/mini/backup", "scripts/mini/guest/lib.sh"} {
-		if !rule.MatchString(read(t, filepath.Join(repo(t), f))) {
-			t.Errorf("%s does not keep 7 daily, 4 weekly, 6 monthly and at most 183 days", f)
-		}
+	write(t, filepath.Join(g.state, "prune.fails"), "", 0o644)
+	if out, code := g.run("prune"); code == 0 {
+		t.Errorf("a failed restic prune passed:\n%s", out)
+	}
+	if s := strings.Join(g.status("prune"), " "); !strings.HasPrefix(s, "failed ") || !strings.HasSuffix(s, " restic prune of unreferenced data") {
+		t.Errorf("after a failed prune the line is %q", s)
+	}
+	os.Remove(filepath.Join(g.state, "prune.fails"))
+
+	// Off-site R2 keeps 7 daily, 4 weekly, 6 monthly (at most 183 days);
+	// the house copy keeps 7 daily snapshots (and at most 183 days).
+	offsiteRule := regexp.MustCompile(`(?m)^KEEP=\(--keep-daily 7 --keep-weekly 4 --keep-monthly 6\)\n(#.*\n)*KEEP_DAYS=183$`)
+	if !offsiteRule.MatchString(read(t, filepath.Join(repo(t), "scripts/mini/backup"))) {
+		t.Error("scripts/mini/backup does not keep 7 daily, 4 weekly, 6 monthly and at most 183 days")
+	}
+	houseRule := regexp.MustCompile(`(?m)^KEEP=\(--keep-daily 7\)\nKEEP_DAYS=183\n(#.*\n)*MIRROR_KEEP_RELEASES=10$`)
+	if !houseRule.MatchString(read(t, filepath.Join(repo(t), "scripts/mini/guest/lib.sh"))) {
+		t.Error("scripts/mini/guest/lib.sh does not keep 7 daily, at most 183 days, and 10 mirrored releases")
 	}
 }
 
 // hub plays GitHub for the mirror: a repository to clone, the list of
 // releases and their files.
 type hub struct {
-	t        *testing.T
-	repo     string
-	srv      *httptest.Server
-	mu       sync.Mutex
-	releases []map[string]any
-	fetched  map[string]int
-	down     bool
+	t         *testing.T
+	repo      string
+	srv       *httptest.Server
+	mu        sync.Mutex
+	releases  []map[string]any
+	pages     [][]map[string]any
+	fetched   map[string]int
+	down      bool
+	emptyBody bool
 }
 
 func newHub(t *testing.T, g *guest) *hub {
@@ -508,6 +561,19 @@ func newHub(t *testing.T, g *guest) *hub {
 		case h.down:
 			http.Error(w, "no", http.StatusBadGateway)
 		case r.URL.Path == "/api":
+			if h.emptyBody {
+				return
+			}
+			if len(h.pages) > 0 {
+				var p int
+				fmt.Sscanf(r.URL.Query().Get("page"), "%d", &p)
+				if p >= 1 && p <= len(h.pages) {
+					json.NewEncoder(w).Encode(h.pages[p-1])
+				} else {
+					w.Write([]byte("[]"))
+				}
+				return
+			}
 			if r.URL.Query().Get("page") != "1" {
 				w.Write([]byte("[]"))
 				return
@@ -549,11 +615,12 @@ func (h *hub) release(tag string, names ...string) {
 		assets = append(assets, map[string]any{"name": name, "size": len("the file " + path + "\n"), "browser_download_url": h.srv.URL + path})
 	}
 	h.mu.Lock()
-	h.releases = append(h.releases, map[string]any{"tag_name": tag, "assets": assets})
+	published := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(len(h.releases)) * 24 * time.Hour).Format(time.RFC3339)
+	h.releases = append(h.releases, map[string]any{"tag_name": tag, "published_at": published, "assets": assets})
 	h.mu.Unlock()
 }
 
-func TestTheOwnersCopyIsAMirrorOfTheRepositoryAndOfEveryReleasesFiles(t *testing.T) {
+func TestTheOwnersCopyIsAMirrorOfTheRepositoryAndNewestReleases(t *testing.T) {
 	g := newGuest(t)
 	g.ok("setup")
 	h := newHub(t, g)
@@ -587,11 +654,124 @@ func TestTheOwnersCopyIsAMirrorOfTheRepositoryAndOfEveryReleasesFiles(t *testing
 		t.Errorf("the second night fetched %v", fetched)
 	}
 
-	// A file whose name would leave the mirror's folder stops the run.
-	h.release("v0.2.1", "../../../../etc/cron.d/x")
+	// When more than 10 releases exist, only the newest 10 releases' files are
+	// kept on disk while all tags remain in the git mirror.
+	for i := 1; i <= 10; i++ {
+		h.commit(fmt.Sprintf("rel-%d", i))
+		h.release(fmt.Sprintf("v0.3.%d", i), "lab-server-darwin-arm64.tar.gz")
+	}
+	g.ok("mirror")
+	for _, old := range []string{"v0.2.0-rc.1", "v0.2.0"} {
+		if exists(mirror + "/releases/" + old) {
+			t.Errorf("older release %s was not pruned from mirror/releases", old)
+		}
+		if got := h.git("--git-dir", mirror+"/omarchy-maclab.git", "rev-parse", old); got == "" {
+			t.Errorf("git mirror lost tag %s", old)
+		}
+	}
+	for i := 1; i <= 10; i++ {
+		tag := fmt.Sprintf("v0.3.%d", i)
+		if !exists(mirror + "/releases/" + tag + "/lab-server-darwin-arm64.tar.gz") {
+			t.Errorf("kept release %s missing from mirror/releases", tag)
+		}
+	}
+
+	// Malformed release responses (missing tag_name, missing/invalid
+	// published_at, empty assets, duplicate tags, or empty HTTP body) fail
+	// before pruning any existing mirrored releases.
+	h.mu.Lock()
+	saved := h.releases
+	h.mu.Unlock()
+	for _, bad := range []struct {
+		name      string
+		releases  []map[string]any
+		emptyBody bool
+	}{
+		{"empty body", nil, true},
+		{"missing tag", []map[string]any{{"published_at": "2026-02-01T00:00:00Z", "assets": saved[len(saved)-1]["assets"]}}, false},
+		{"missing published_at", []map[string]any{{"tag_name": "v0.3.10", "assets": saved[len(saved)-1]["assets"]}}, false},
+		{"invalid published_at", []map[string]any{{"tag_name": "v0.3.10", "published_at": "2026-02-30T00:00:00Z", "assets": saved[len(saved)-1]["assets"]}}, false},
+		{"empty assets", []map[string]any{{"tag_name": "v0.3.10", "published_at": "2026-02-01T00:00:00Z", "assets": []any{}}}, false},
+		{"duplicate tags", []map[string]any{
+			{"tag_name": "v0.3.10", "published_at": "2026-02-02T00:00:00Z", "assets": saved[len(saved)-1]["assets"]},
+			{"tag_name": "v0.3.10", "published_at": "2026-02-01T00:00:00Z", "assets": saved[len(saved)-1]["assets"]},
+		}, false},
+	} {
+		h.mu.Lock()
+		h.releases = bad.releases
+		h.emptyBody = bad.emptyBody
+		h.mu.Unlock()
+		out, code := g.run("mirror")
+		if s := strings.Join(g.status("mirror"), " "); code == 0 || !strings.HasPrefix(s, "failed ") || !strings.HasSuffix(s, " the list of Lab releases") {
+			t.Errorf("%s: %q\n%s", bad.name, s, out)
+		}
+		if !exists(mirror + "/releases/v0.3.1/lab-server-darwin-arm64.tar.gz") {
+			t.Errorf("%s pruned existing releases", bad.name)
+		}
+	}
+	h.mu.Lock()
+	h.emptyBody = false
+	// A short response (<10 releases) never prunes already-mirrored releases.
+	h.releases = saved[len(saved)-1:]
+	h.mu.Unlock()
+	g.ok("mirror")
+	if !exists(mirror + "/releases/v0.3.1/lab-server-darwin-arm64.tar.gz") {
+		t.Error("a short release response pruned existing releases")
+	}
+	h.mu.Lock()
+	h.releases = saved
+	h.mu.Unlock()
+
+	// Multi-page pagination: a full 100-item page 1 with older releases plus a
+	// newer release on page 2 accumulates both pages and selects the newest 10.
+	h.commit("rel-11")
+	h.release("v0.3.11", "lab-server-darwin-arm64.tar.gz")
+	page1 := make([]map[string]any, 100)
+	for i := range page1 {
+		ts := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * 24 * time.Hour).Format(time.RFC3339)
+		page1[i] = map[string]any{
+			"tag_name":     fmt.Sprintf("v0.1.%d", i),
+			"published_at": ts,
+			"assets":       []any{},
+		}
+	}
+	h.mu.Lock()
+	page2 := append([]map[string]any{}, h.releases...)
+	h.pages = [][]map[string]any{page1, page2}
+	h.mu.Unlock()
+	g.ok("mirror")
+	if !exists(mirror+"/releases/v0.3.11/lab-server-darwin-arm64.tar.gz") || exists(mirror+"/releases/v0.3.1") {
+		t.Error("multi-page mirror did not select v0.3.11 from page 2 and prune v0.3.1")
+	}
+
+	// Exhausting all 20 full pages fails before pruning any existing releases.
+	fullPages := make([][]map[string]any, 20)
+	for i := range fullPages {
+		fullPages[i] = page1
+	}
+	h.mu.Lock()
+	h.pages = fullPages
+	h.mu.Unlock()
 	out, code := g.run("mirror")
+	if s := strings.Join(g.status("mirror"), " "); code == 0 || !strings.HasPrefix(s, "failed ") || !strings.HasSuffix(s, " the list of Lab releases") {
+		t.Errorf("20 full pages: %q\n%s", s, out)
+	}
+	if !exists(mirror + "/releases/v0.3.2/lab-server-darwin-arm64.tar.gz") {
+		t.Error("20 full pages pruned existing releases")
+	}
+	h.mu.Lock()
+	h.pages = nil
+	h.mu.Unlock()
+
+	// A file whose name would leave the mirror's folder stops the run
+	// without pruning existing mirrored releases.
+	h.release("v0.4.0", "../../../../etc/cron.d/x")
+	out, code = g.run("mirror")
 	if s := strings.Join(g.status("mirror"), " "); code == 0 || !strings.HasPrefix(s, "failed ") || !strings.HasSuffix(s, " a release file whose name is no file name") {
 		t.Errorf("a release file named ../..: %q\n%s", s, out)
+	}
+	if !exists(mirror + "/releases/v0.3.2/lab-server-darwin-arm64.tar.gz") {
+		t.Error("a failed mirror pruned existing releases")
 	}
 }
 

@@ -1,9 +1,9 @@
 #!/bin/bash
 # Nightly on the backup guest, as the mirror account: the owner's copy. A
-# mirror of the repository with every branch and tag, and every file of
-# every Lab release, under /srv/lab-backup/mirror. A release that is later
-# removed on GitHub stays here. How it went is written where the mini reads
-# it, and the mini tells the owner when it failed or stopped running.
+# mirror of the repository with every branch and tag, and the files of the
+# newest Lab releases (MIRROR_KEEP_RELEASES), under /srv/lab-backup/mirror.
+# How it went is written where the mini reads it, and the mini tells the
+# owner when it failed or stopped running.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,14 +21,46 @@ else
 fi
 
 WHAT="the list of Lab releases"
-: > "$work/files"
+: > "$work/pages"
+count=0
 for (( page = 1; page <= 20; page++ )); do
   curl -fsS --retry 2 --max-time 60 -H 'Accept: application/vnd.github+json' "$RELEASES_API?per_page=100&page=$page" > "$work/page"
-  jq -r '.[] | .tag_name as $tag | .assets[] | [$tag, .name, (.size | tostring), .browser_download_url] | @tsv' "$work/page" >> "$work/files"
-  [[ "$(jq length "$work/page")" == 100 ]] || break
+  count="$(jq -sr 'if length != 1 or (.[0] | type) != "array" then error("expected releases array") else .[0] | length end' "$work/page")"
+  cat "$work/page" >> "$work/pages"
+  printf '\n' >> "$work/pages"
+  (( count == 100 )) || break
 done
+(( count < 100 )) || exit 1
+
+jq -sr --argjson keep "$MIRROR_KEEP_RELEASES" '
+  add
+  | if all(.[]; (.tag_name | type) == "string"
+        and (.published_at | type) == "string"
+        and (.published_at as $ts | (try (($ts | fromdateiso8601 | todateiso8601) == $ts) catch false))
+        and (.assets | type) == "array")
+    then sort_by(.published_at) | reverse | .[0:$keep]
+    else error("malformed release")
+    end
+  | if (map(.tag_name) | length) != (map(.tag_name) | unique | length) then error("duplicate release tag")
+    elif any(.[]; (.assets | length) == 0) then error("release has no assets")
+    else .[] | .tag_name
+    end
+' "$work/pages" > "$work/tags"
+jq -sr --argjson keep "$MIRROR_KEEP_RELEASES" '
+  add
+  | sort_by(.published_at) | reverse | .[0:$keep]
+  | .[] | .tag_name as $tag | .assets[]
+  | if (.name | type) != "string" or (.size | type) != "number" or (.browser_download_url | type) != "string" then error("malformed asset")
+    else [$tag, .name, (.size | tostring), .browser_download_url] | @tsv
+    end
+' "$work/pages" > "$work/files"
 
 name_ok='^[A-Za-z0-9_][A-Za-z0-9._+-]*$'
+while IFS= read -r tag; do
+  WHAT="a release file whose name is no file name"
+  [[ $tag =~ $name_ok ]] || exit 1
+done < "$work/tags"
+
 while IFS=$'\t' read -r tag name size url; do
   WHAT="a release file whose name is no file name"
   [[ $tag =~ $name_ok && $name =~ $name_ok && $size =~ ^[0-9]+$ && $url == "$RELEASES_FILES"* ]] || exit 1
@@ -40,3 +72,31 @@ while IFS=$'\t' read -r tag name size url; do
   [[ "$(wc -c < "$file.part" | tr -d ' ')" == "$size" ]] || exit 1
   mv -f "$file.part" "$file"
 done < "$work/files"
+
+WHAT="the repository"
+all_tags_present() {
+  local tag
+  while IFS= read -r tag; do
+    git -C "$MIRROR_DIR/omarchy-maclab.git" rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || return 1
+  done < "$work/tags"
+}
+if ! all_tags_present; then
+  git -C "$MIRROR_DIR/omarchy-maclab.git" remote update --prune >/dev/null
+  all_tags_present || exit 1
+fi
+
+WHAT="pruning older Lab releases"
+kept_count="$(wc -l < "$work/tags" | tr -d ' ')"
+if (( kept_count >= MIRROR_KEEP_RELEASES )) && [[ -d $MIRROR_DIR/releases ]]; then
+  for dir in "$MIRROR_DIR/releases"/*; do
+    [[ -d $dir ]] || continue
+    tag="$(basename "$dir")"
+    rc=0
+    grep -Fxq -- "$tag" "$work/tags" || rc=$?
+    if (( rc == 1 )); then
+      rm -rf "$dir"
+    elif (( rc != 0 )); then
+      exit "$rc"
+    fi
+  done
+fi

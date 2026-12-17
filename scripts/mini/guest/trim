@@ -12,4 +12,8 @@ JOB=trim
 trap report EXIT
 
 WHAT="removing Litestream files older than six months"
-find "$SFTP_DIR/db" -type f -mtime +"$KEEP_DAYS" -delete
+if find /dev/null -maxdepth 0 -ignore_readdir_race >/dev/null 2>&1; then
+  find "$SFTP_DIR/db" -ignore_readdir_race -type f -mtime +"$KEEP_DAYS" -delete
+else
+  find "$SFTP_DIR/db" -type f -mtime +"$KEEP_DAYS" -delete
+fi

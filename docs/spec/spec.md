@@ -658,7 +658,7 @@ Unchanged: the running agent, and `window`, `pause`, `open`, `notify`, `access`,
 - Accepted: the owner is a member of `omacom`, not one of its owners; they can administer, transfer or delete the repository. ("Fork mechanics and upstream policy")
 - **Licence.** MIT. One `LICENSE` keeping `Copyright (c) 2026 Chris Kearney` and adding `Copyright (c) 2026 Marcelo Alcantara and contributors`; `THIRD_PARTY_NOTICES.md` extended; one README line saying the code began as maclab. ("Fork mechanics and upstream policy")
 - **Who develops.** The owner is admin. Write access only for Maintainers; everyone else by pull request from a fork. `main` is protected: a pull request, green CI and the Codex review. The repository's Issues is the only tracker. ("Fork mechanics and upstream policy")
-- **The owner's copy** is a nightly mirror of the repository and of every Lab release's files on the backup guest on `pve2`, alerting when it fails. ("Repository layout and release pipeline")
+- **The owner's copy** is a nightly mirror of the repository and of the newest 10 Lab releases' files on the backup guest on `pve2`, alerting when it fails. ("Repository layout and release pipeline")
 
 | Path | Holds |
 |---|---|
@@ -765,7 +765,7 @@ The bar: the lab comes back from anything planned by itself, and from anything u
 - **What is backed up.** Litestream replicates both databases continuously, about a second behind. Nightly, restic (encrypted, deduplicated) takes the data directory, carrying a `VACUUM INTO` copy of each database and excluding the live database files.
 - **In the house.** A small guest on `pve2` receives restic through `rest-server` in append-only mode (pruning runs on the guest) and Litestream over SFTP. The Proxmox Backup Server on `pve2` backs that guest up.
 - **Off-site, the databases only.** The nightly `VACUUM INTO` snapshots of `labd.db` and `reports.db`, restic-encrypted, also go to a bucket in Cloudflare R2's free tier.
-- **Retention.** restic keeps 7 daily, 4 weekly, 6 monthly; Litestream reaches back 30 days. No copy of the lab's data is kept longer than 6 months, the Proxmox Backup Server's copies of the guest and the R2 snapshots included.
+- **Retention.** On the house guest, restic keeps 7 daily snapshots; off-site in R2 (databases only), restic keeps 7 daily, 4 weekly, 6 monthly; Litestream reaches back 30 days. No copy of the lab's data is kept longer than 6 months, the Proxmox Backup Server's copies of the guest and the R2 snapshots included.
 - **Keys.** The mini holds its own restic key, which can be revoked alone. The owner's restic key, the mini's account password, the guest's keys and the R2, Cloudflare and Porkbun credentials, the standing Cloudflare API token among them (decision S2), live in Bitwarden, plus one printed sheet kept in the house. The machine-id key sits with the server's secrets and in the off-machine copy.
 - **Restore drill.** Monthly, scripted, on the mini: both databases and one artifact restored to a scratch directory, with integrity and freshness checks, compared with live, alert on failure. Quarterly: a full restore on another machine, once with Litestream and once from the restic snapshots alone. Order in a real loss: files, then databases, then the server, then Litestream.
 - A restore from a backup older than a forgetting brings that person back; no list of forgettings is kept.

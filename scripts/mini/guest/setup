@@ -9,7 +9,7 @@
 # append-only mode, where the mini can add to its repository and delete
 # nothing; an SFTP account that sees one folder, for Litestream; the nightly
 # pruning of the house copy and clean-up of Litestream's files; the nightly
-# mirror of the repository and of every Lab release's files. Makes the keys
+# mirror of the repository and of the newest Lab releases' files. Makes the keys
 # the mini needs and leaves them in /root/for-the-mini, to be carried to the
 # mini once and removed here. Safe to run again: it changes only what is not
 # yet as it should be.
@@ -278,7 +278,7 @@ WantedBy=multi-user.target
 EOF
   unit lab-backup-prune.service <<EOF
 [Unit]
-Description=Omarchy Mac Lab: keep the house copy to 7 daily, 4 weekly, 6 monthly and to six months
+Description=Omarchy Mac Lab: keep the house copy to 7 daily snapshots and to six months
 
 [Service]
 Type=oneshot
@@ -320,7 +320,7 @@ WantedBy=timers.target
 EOF
   unit lab-backup-mirror.service <<EOF
 [Unit]
-Description=Omarchy Mac Lab: the owner's copy, a mirror of the repository and of every Lab release's files
+Description=Omarchy Mac Lab: the owner's copy, a mirror of the repository and of the newest Lab releases' files
 After=network-online.target
 Wants=network-online.target
 

@@ -15,7 +15,7 @@ trap report EXIT
 export RESTIC_REPOSITORY="$REPOSITORY" RESTIC_PASSWORD_FILE="$ETC/restic-password" RESTIC_CACHE_DIR="$RESTIC_DIR/.cache"
 
 WHAT="restic forget by the keep rules"
-restic forget --group-by host "${KEEP[@]}" --prune
+restic forget --group-by host "${KEEP[@]}"
 
 WHAT="reading the snapshots' ages"
 cut="$(days_ago "$KEEP_DAYS")"
@@ -23,5 +23,8 @@ ids="$(restic snapshots --json | jq -r --arg cut "$cut" '.[] | select(.time[0:10
 if [[ -n $ids ]]; then
   WHAT="restic forget of snapshots made before $cut"
   # shellcheck disable=SC2086
-  restic forget --prune $ids
+  restic forget $ids
 fi
+
+WHAT="restic prune of unreferenced data"
+restic prune --max-unused 5%

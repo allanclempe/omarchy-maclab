@@ -132,8 +132,8 @@ func TestRealToolsTheNightlyRunAgainstRestServer(t *testing.T) {
 		t.Errorf("the Restore drill left %v", left)
 	}
 
-	// The guest's pruning: of 400 nights, 7 daily, 4 weekly, 6 monthly stay,
-	// and none older than six months.
+	// The guest's pruning: of 400 nights, 7 daily snapshots stay, and none
+	// older than six months.
 	for ago := 2; ago <= 400; ago++ {
 		at := time.Now().AddDate(0, 0, -ago).Format("2006-01-02 15:04:05")
 		must(t, keeper, "restic", "backup", "--host", "lab-mini", "--time", at, data+"/snapshots")
@@ -149,16 +149,15 @@ func TestRealToolsTheNightlyRunAgainstRestServer(t *testing.T) {
 	moved := []string{"RESTIC_REPOSITORY=" + g.path("srv/lab-backup/restic/mini"), keeper[1], keeper[2]}
 	var kept []struct{ Time time.Time }
 	json.Unmarshal([]byte(must(t, moved, "restic", "snapshots", "--json")), &kept)
-	week := 0
+	days := map[string]bool{}
 	for _, s := range kept {
-		if age := time.Since(s.Time); age > 183*24*time.Hour {
-			t.Errorf("a snapshot %d days old stays", int(age.Hours()/24))
-		} else if age < 7*24*time.Hour {
-			week++
+		days[s.Time.Format("2006-01-02")] = true
+		if age := time.Since(s.Time); age > 8*24*time.Hour {
+			t.Errorf("a snapshot %d days old stays; want only the 7 newest daily backups", int(age.Hours()/24))
 		}
 	}
-	if len(kept) < 12 || len(kept) > 17 || week < 6 {
-		t.Errorf("%d snapshots stay, %d of them from the last week; want 7 daily, 4 weekly, 6 monthly", len(kept), week)
+	if len(kept) != 7 || len(days) != 7 {
+		t.Errorf("%d snapshots (%d distinct days) stay; want 7 daily", len(kept), len(days))
 	}
 }
 

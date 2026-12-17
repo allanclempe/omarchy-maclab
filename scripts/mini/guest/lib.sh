@@ -37,10 +37,12 @@ ETC="$GUEST_ROOT/etc/lab-backup"
 LIB="$GUEST_ROOT/usr/local/lib/lab-backup"
 BIN="$GUEST_ROOT/usr/local/bin"
 
-# restic keeps 7 daily, 4 weekly, 6 monthly; and no copy of the lab's data is
-# kept longer than 6 months, whatever those rules leave.
-KEEP=(--keep-daily 7 --keep-weekly 4 --keep-monthly 6)
+# restic keeps 7 daily snapshots on the house copy; and no copy of the lab's
+# data is kept longer than 6 months, whatever those rules leave.
+KEEP=(--keep-daily 7)
 KEEP_DAYS=183
+# The mirror keeps the full git repository and the newest 10 releases' files.
+MIRROR_KEEP_RELEASES=10
 
 umask 022
 ME="$(basename "$0")"
