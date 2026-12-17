@@ -385,8 +385,11 @@ func (s *Server) lookLitestream(now time.Time, mini *Mini) {
 		fixed("Litestream copies the databases to the house again."))
 }
 
-// builderAlive reports whether the builder named name asked labd for work
-// within the last minute, and when it last did.
+// builderAlive reports whether the builder named name asked labd for work,
+// or reported on the build it runs, within the last minute, and when it last
+// did. A builder asks every 25 s while idle (hBuilderPoll's long poll) and
+// reports every second while it builds, and asks nothing then: a build takes
+// minutes.
 func (s *Server) builderAlive(name string) (alive bool, seen time.Time) {
 	s.builds.mu.Lock()
 	defer s.builds.mu.Unlock()

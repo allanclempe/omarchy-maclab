@@ -37,7 +37,7 @@ type buildMgr struct {
 	s        *Server
 	mu       sync.Mutex
 	changed  chan struct{}
-	builders map[string]time.Time // host -> last poll
+	builders map[string]time.Time // host -> last poll, or report on the build it runs
 	cancel   map[string]bool
 	beat     map[string]time.Time // build id -> last progress
 
@@ -448,6 +448,9 @@ func (s *Server) hBuilderProgress(w http.ResponseWriter, r *http.Request) {
 	}
 	s.builds.mu.Lock()
 	s.builds.beat[b.ID] = s.now()
+	// A builder running a build reports on it instead of asking for work:
+	// that keeps it alive too (see builderAlive).
+	s.builds.builders[b.Builder] = s.now()
 	cancel := s.builds.cancel[b.ID]
 	s.builds.mu.Unlock()
 	s.saveBuild(b)
@@ -483,6 +486,7 @@ func (s *Server) hBuilderDone(w http.ResponseWriter, r *http.Request) {
 	b.Seconds = d.Seconds
 	b.ETA = 0
 	s.builds.mu.Lock()
+	s.builds.builders[b.Builder] = s.now()
 	canceled := s.builds.cancel[b.ID]
 	delete(s.builds.cancel, b.ID)
 	delete(s.builds.beat, b.ID)

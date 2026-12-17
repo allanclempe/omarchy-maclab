@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/agent"
+	"github.com/omacom/omarchy-maclab/internal/api"
 	"github.com/omacom/omarchy-maclab/internal/oob"
 )
 
@@ -340,6 +343,93 @@ func TestTheBuilderUnhealthyIsToldOnce(t *testing.T) {
 		o.later(30 * time.Second)
 	}
 	o.wantTold(trouble, "The Builder asks labd for work again.")
+}
+
+// builder sends one request as the test Builder (token "bld") to labd's
+// handler, as lab-builder does, giving up when ctx ends.
+func (o *opsLab) builder(ctx context.Context, method, path string, body any) *httptest.ResponseRecorder {
+	o.t.Helper()
+	var rd io.Reader = http.NoBody
+	if body != nil {
+		j, _ := json.Marshal(body)
+		rd = bytes.NewReader(j)
+	}
+	r := httptest.NewRequest(method, "http://127.0.0.1"+path, rd).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer bld")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	o.s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+// takeBuild queues a kernel build and has the Builder take it with its poll.
+func (o *opsLab) takeBuild() string {
+	o.t.Helper()
+	in, _, err := o.s.storeArtifact(strings.NewReader("config"))
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	bd := &api.Build{ID: "b0001", Key: "key0001", ConfigSHA: in, State: api.BuildQueued, Created: o.s.now(),
+		Source: api.Source{Repo: "https://github.com/labtest/linux", SHA: strings.Repeat("a", 40)}}
+	if _, err := o.s.queueBuild(bd, true); err != nil {
+		o.t.Fatal(err)
+	}
+	w := o.builder(context.Background(), "POST", "/api/builder/poll?kinds=kernel", nil)
+	var a api.BuildAssignment
+	if err := json.Unmarshal(w.Body.Bytes(), &a); w.Code != 200 || err != nil || a.Build.ID != bd.ID {
+		o.t.Fatalf("the Builder did not take build %s: %d %s", bd.ID, w.Code, w.Body)
+	}
+	return bd.ID
+}
+
+// building has the Builder report on build id every 30 s for d, as
+// lab-builder does (every second) while a build runs, asking for no work.
+func (o *opsLab) building(id string, d time.Duration) {
+	o.t.Helper()
+	for t := time.Duration(0); t < d; t += 30 * time.Second {
+		if w := o.builder(context.Background(), "POST", "/api/builder/builds/"+id+"/progress", api.BuildProgress{Lines: []string{"CC a.o"}}); w.Code != 200 {
+			o.t.Fatalf("progress: %d %s", w.Code, w.Body)
+		}
+		o.later(30 * time.Second)
+	}
+}
+
+// A Builder running a long build asks labd for no work until it is done, and
+// is healthy all along: the night of 12 to 13 Dec 2026 told "Agents" it was
+// not 17 times, once for every build of over about three minutes.
+func TestTheBuilderRunningABuildIsNotToldOfAsSilent(t *testing.T) {
+	o := newOps(t, nil)
+	testBuilder(t, o.s)
+	o.seen()
+	id := o.takeBuild()
+	o.building(id, 10*time.Minute)
+	if w := o.builder(context.Background(), "POST", "/api/builder/builds/"+id+"/done", api.BuildResult{Error: "test"}); w.Code >= 300 {
+		t.Fatalf("done: %d %s", w.Code, w.Body)
+	}
+	// Back to asking for work: long polls that find none.
+	for i := 0; i < 10; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		o.builder(ctx, "POST", "/api/builder/poll?kinds=kernel", nil)
+		cancel()
+		o.later(30 * time.Second)
+	}
+	o.wantTold()
+}
+
+// A Builder that stops in the middle of a build is still told of in time:
+// within six minutes of the last it was heard from.
+func TestTheBuilderStoppingMidBuildIsTold(t *testing.T) {
+	o := newOps(t, nil)
+	testBuilder(t, o.s)
+	id := o.takeBuild()
+	o.building(id, 3*time.Minute)
+	o.wantTold()
+	last := o.s.now().Add(-30 * time.Second)
+	for o.s.now().Sub(last) < 6*time.Minute && len(o.told()) == 0 {
+		o.later(time.Minute)
+	}
+	trouble := "The Builder is not healthy: it has not asked labd for work since " + when(last) + ". Builds wait until it does."
+	o.wantTold(trouble)
 }
 
 func TestALabWithNoBuilderNamedIsNotToldOfOne(t *testing.T) {
