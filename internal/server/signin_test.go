@@ -669,6 +669,7 @@ func TestAnAdminIsWhoeverTheConfigurationNamesNow(t *testing.T) {
 	}
 	again := labServer(t, labAddress, func(c *Config) {
 		c.DataDir = l.dir
+		c.Clock = l.clock // the session's own time: on the wall clock it ended 30 days after it began
 		c.GitHub = l.s.cfg.GitHub
 		c.Admins = []int64{4711}
 	})

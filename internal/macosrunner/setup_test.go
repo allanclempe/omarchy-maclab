@@ -78,8 +78,9 @@ func TestSetupAsksTwiceAndChangesOnlyWhatIsAnsweredYes(t *testing.T) {
 		{"nothing typed", "", ""},
 		{"anything but yes", "sure\nok\n", ""},
 	} {
+		// Not parallel: on Linux a fork in one subtest can hold another's fake
+		// script open for writing, and exec then fails with "text file busy".
 		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
 			m := newFakeMac(t, "true", "")
 			out, err := m.setUp(t, "ada", c.answers)
 			if err != nil {

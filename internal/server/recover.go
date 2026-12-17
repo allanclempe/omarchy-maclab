@@ -160,7 +160,7 @@ func (v *dev) climb(ctx context.Context, reason string, bootTimeout time.Duratio
 	if alive {
 		steps = append(steps, "soft reboot via agent")
 		t0 := v.s.now()
-		v.send(api.CmdReboot, "", nil)
+		v.sendForBoot(caller{}, stuck, api.CmdReboot, "", nil) // the stuck boot only, never one that replaced it
 		if v.waitFor(ctx, bootTimeout, backSince(t0)) == nil {
 			return done()
 		}

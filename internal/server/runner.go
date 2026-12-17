@@ -1841,7 +1841,12 @@ func (r *jobRun) rebootToKnownGood(ctx context.Context) (api.Device, error) {
 			r.ev("lab-agent reboots once it has put back what the canceled script changed of the boot")
 		}
 		t0 := r.s.now()
-		v.send(api.CmdReboot, r.j.ID, nil)
+		// The reboot is for the boot just seen on a lab entry, never the one
+		// after it: the Mac may come up on its known-good system between that
+		// look and this send (a reboot asked for earlier, by a cancel), and a
+		// reboot sent to whichever boot is current would then take that one
+		// down, and the clean-up sent to it next.
+		v.sendForBoot(caller{}, d.BootID, api.CmdReboot, r.j.ID, nil)
 		// A Lab boot that can't hear the reboot (no network) is reset by
 		// lab-agent's watchdog: give it that before asking for hands.
 		steps, ok, _, err := v.waitBack(ctx, d.BootID, t0, t0.Add(r.s.cfg.RebootGrace), wait, r.watchdogRecovery(r.boot))
