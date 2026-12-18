@@ -20,6 +20,7 @@ MAC_FIRST_BOOT_PENDING = "/var/lib/omarchy/mac-first-boot/pending"
 IMAGE_QUEUE = "/var/lib/omarchy/image/deferred-steps"
 MAC_FIRST_BOOT_INCOMPLETE = "Some hardware setup could not finish yet"
 _MAC_FIRST_BOOT_LINE = re.compile(r"(systemd\[1\]: .*(Omarchy first boot|omarchy-mac-first-boot)|omarchy-mac-first-boot\[\d+\]: )")
+_ZINK_APPLE_RENDERER = re.compile(r"zink (?:Vulkan \d+\.\d+)?\(Apple ")
 MAC_FIRST_BOOT_DONE = ("Finished Omarchy first boot", "omarchy-mac-first-boot.service: Deactivated successfully")
 ASAHI_GPU_DRIVER = "/sys/bus/platform/drivers/asahi"
 # Aurora's 7.3 kernels register the GPU driver under other names: the module's own name for the
@@ -240,7 +241,7 @@ def gpu_opengl(host: Host) -> dict:
         if sep and key.startswith("OpenGL"):
             fields.setdefault(key, []).append(value.strip())
     renderers = fields.get("OpenGL core profile renderer", []) + fields.get("OpenGL ES profile renderer", [])
-    apple = next((r for r in renderers if r.startswith("Apple")), None)
+    apple = next((r for r in renderers if r.startswith("Apple") or _ZINK_APPLE_RENDERER.match(r)), None)
     if apple is None:
         return _result("gpu.opengl", "fail", [f"no Apple GPU renderer; renderers: {', '.join(dict.fromkeys(renderers)) or 'none'}"])
     evidence = [f"renderer: {apple}"]
