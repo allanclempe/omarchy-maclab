@@ -150,17 +150,100 @@ class GoldenInventoryTest(unittest.TestCase):
 
     def test_soc_specific_cpu_frequency_clusters_are_unbound_by_design(self):
         # The MacBook Neo's device tree names only apple,t8140-cluster-cpufreq; the M3 names t8112's.
-        # Linux 7.3+ also exposes /opp-table-dram (operating-points-v2-apple-dram) as a phandle-only OPP table.
+        # Linux 7.3+ also exposes /opp-table-dram (operating-points-v2-apple-dram), early-initcall
+        # cluster power gates, phandle-only DCP display-power nodes, DT root cache descriptors, and
+        # bootloader ATC debug-port handoff nodes (/firmware/atc0-handoff).
         from omarchy_m_test.inventory import Node
         for compatibles in (
             ("apple,t8140-cluster-cpufreq",),
             ("apple,t8122-cluster-cpufreq", "apple,t8112-cluster-cpufreq"),
+            ("apple,t6041-cluster-pwrgate", "apple,cluster-pwrgate"),
+            ("apple,t6050-cluster-pwrgate", "apple,cluster-pwrgate"),
+            ("apple,t6041-cluster-pwrgate",),
+            ("apple,t6050-cluster-pwrgate",),
+            ("apple,t6041-display-power",),
+            ("apple,t6040-display-power",),
+            ("apple,atc-handoff",),
+            ("cache",),
             ("operating-points-v2-apple-dram",),
         ):
-            node = Node(compatibles, "okay", "unbound")
-            self.assertTrue(node.unbound_by_design)
-            self.assertFalse(node.unclaimed)
+            with self.subTest(compatibles=compatibles):
+                node = Node(compatibles, "okay", "unbound")
+                self.assertTrue(node.unbound_by_design)
+                self.assertFalse(node.unclaimed)
         self.assertTrue(Node(("apple,t8140-dart",), "okay", "unbound").unclaimed)
+        self.assertTrue(Node(("pci106b,1902",), "okay", "unbound").unclaimed)
+
+    def test_linux_7_3_by_design_unbound_nodes_are_not_unclaimed(self):
+        # Cluster power gates, DCP display-power descriptors, DT root cache descriptors,
+        # and bootloader ATC handoff nodes are unbound by design on Linux 7.3+ kernels.
+        rec = copy.deepcopy(M2_MAX)
+        rec = edit(rec, NODE_PROPERTIES, lambda s: s + (
+            f"{DT}/power-gate@50282c000/compatible:apple,t6041-cluster-pwrgate\0apple,cluster-pwrgate\0\n"
+            f"{DT}/display-power@502800000/compatible:apple,t6041-display-power\0\n"
+            f"{DT}/l2-cache-cluster0/compatible:cache\0\n"
+            f"{DT}/firmware/atc0-handoff/compatible:apple,atc-handoff\0\n"
+        ))
+        rec = edit(rec, DEVICES, lambda s: s + (
+            "/sys/devices/platform/50282c000.power-gate/uevent:OF_FULLNAME=/power-gate@50282c000\n"
+            "/sys/devices/platform/502800000.display-power/uevent:OF_FULLNAME=/display-power@502800000\n"
+            "/sys/devices/platform/l2-cache-cluster0/uevent:OF_FULLNAME=/l2-cache-cluster0\n"
+            "/sys/devices/platform/firmware:atc0-handoff/uevent:OF_FULLNAME=/firmware/atc0-handoff\n"
+        ))
+
+        _, _, report = run(rec)
+
+        unclaimed = {e["compatible"]: e for e in report["inventory"]["unclaimed"]}
+        self.assertNotIn("apple,t6041-cluster-pwrgate", unclaimed)
+        self.assertNotIn("apple,t6041-display-power", unclaimed)
+        self.assertNotIn("apple,atc-handoff", unclaimed)
+        self.assertNotIn("cache", unclaimed)
+        self.assertEqual(errors(SCHEMA, report), [])
+
+    def test_t6050_centauri_alpha_is_by_design_only_when_sibling_fn0_uses_t6050_driver(self):
+        # On T6050, apple_centauri_t6050 binds function 0 (0x1900) and requires function 1 (0x1902,
+        # Wi-Fi Alpha) to remain unbound while owning its BAR0/DMA/MSIs directly. Non-T6050 N1 Macs
+        # bind 0x1902 with apple_centauri, so 0x1902 must stay unclaimed unless sibling .0 is bound
+        # to apple_centauri_t6050 and function 1 is not deferred.
+        pci_root = "/sys/devices/platform/1cb0000000.pcie/pci0000:00/0000:00:00.0"
+
+        def build(fn0_driver: str | None, fn1_path: str = f"{pci_root}/0000:01:00.1",
+                  deferred_out: str | None = "", deferred_rc: int = 0):
+            rec = copy.deepcopy(M2_MAX)
+            rec = edit(rec, NODE_PROPERTIES, lambda s: s + (
+                f"{DT}/pcie@1cb0000000/pci@0,0/control@0,0/compatible:pci106b,1900\0\n"
+                f"{DT}/pcie@1cb0000000/pci@0,0/wifi@0,1/compatible:pci106b,1902\0\n"
+                f"{DT}/pcie@1cb0000000/pci@0,0/bluetooth@0,2/compatible:pci106b,1903\0\n"
+            ))
+            fn0_drv = f"{pci_root}/0000:01:00.0/uevent:DRIVER={fn0_driver}\n" if fn0_driver else ""
+            rec = edit(rec, DEVICES, lambda s: s + (
+                f"{fn0_drv}"
+                f"{pci_root}/0000:01:00.0/uevent:OF_FULLNAME=/pcie@1cb0000000/pci@0,0/control@0,0\n"
+                f"{fn1_path}/uevent:OF_FULLNAME=/pcie@1cb0000000/pci@0,0/wifi@0,1\n"
+                f"{pci_root}/0000:01:00.2/uevent:DRIVER=btcentauri_t6050\n"
+                f"{pci_root}/0000:01:00.2/uevent:OF_FULLNAME=/pcie@1cb0000000/pci@0,0/bluetooth@0,2\n"
+            ))
+            if deferred_out is not None:
+                answer(rec, inventory.DEFERRED, stdout=deferred_out, returncode=deferred_rc)
+            return rec
+
+        for label, rec, expect_unclaimed in (
+            ("t6050 sibling bound (with deferrals)", build("apple_centauri_t6050"), False),
+            ("t6050 sibling bound (without root deferrals)", build("apple_centauri_t6050", deferred_out="", deferred_rc=1), False),
+            ("t6050 sibling unbound", build(None), True),
+            ("non-t6050 apple_centauri on fn0", build("apple_centauri"), True),
+            ("fn1 deferred with reason", build("apple_centauri_t6050", deferred_out="0000:01:00.1\tprobe deferred\n"), True),
+            ("fn1 deferred with empty reason", build("apple_centauri_t6050", deferred_out="0000:01:00.1\t\n"), True),
+            ("wrong pci function (.3)", build("apple_centauri_t6050", fn1_path=f"{pci_root}/0000:01:00.3"), True),
+            ("non-pci platform device", build("apple_centauri_t6050", fn1_path="/sys/devices/platform/wifi-1902"), True),
+        ):
+            with self.subTest(label=label):
+                _, _, report = run(rec)
+                unclaimed = {e["compatible"] for e in report["inventory"]["unclaimed"]}
+                self.assertEqual("pci106b,1902" in unclaimed, expect_unclaimed)
+                nodes = {(n["compatible"], n["status"], n["driver"]): n["count"] for n in report["inventory"]["nodes"]}
+                self.assertEqual(nodes[("pci106b,1902", "okay", "unbound")], 1)
+                self.assertEqual(errors(SCHEMA, report), [])
 
     def test_the_sep_is_unclaimed_only_when_the_kernel_has_no_on_request_module_for_it(self):
         # apple-sep has no module alias: Omarchy loads it when Touch ID is turned on (the Touch ID section checks it).

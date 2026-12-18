@@ -33,13 +33,17 @@ register-block containers (simple-bus, simple-mfd, syscon: their children are
 the hardware, e.g. the power manager's power domains) usually have no driver
 of their own and are never unclaimed. Nor are the nodes no driver ever binds
 by design: the CPU frequency clusters (apple-soc-cpufreq drives them through
-the CPUs' performance domains; the CPU section checks it works), the DRAM OPP
-table (operating-points-v2-apple-dram, consumed via phandle), the
-architected timer (the kernel core sets it up) and U-Boot's SMBIOS node
-(the boot loader's, nothing for Linux). Nor is a node whose driver the
-running kernel builds as a module that loads only on request: the SEP
-(apple-sep has no module alias; Omarchy loads it when Touch ID is turned on,
-and the Touch ID section checks it then).
+the CPUs' performance domains; the CPU section checks it works), early-initcall
+cluster power gates (apple-cluster-pwrgate.c), phandle-consumed DCP
+display-power descriptors, DT root cache descriptors, the DRAM OPP table
+(operating-points-v2-apple-dram, consumed via phandle), the architected timer
+(the kernel core sets it up), U-Boot's SMBIOS node (the boot loader's, nothing
+for Linux), bootloader ATC handoff nodes (apple,atc-handoff), and Apple N1
+Centauri Alpha PCI function 1 (pci106b,1902) when sibling function 0 is bound
+to apple_centauri_t6050 (which rejects binding function 1 and manages it
+directly). Nor is a node whose driver the running kernel builds as a module
+that loads only on request: the SEP (apple-sep has no module alias; Omarchy
+loads it when Touch ID is turned on, and the Touch ID section checks it then).
 
 The report's inventory block carries only node types, statuses, driver-bound
 states and counts, never a property value or a node's path; kernel-log lines
@@ -73,16 +77,28 @@ SKIPPED_SUBTREES = ("/cpus", "/chosen", "/reserved-memory")
 # Containers: their children are the hardware; simple-pm-bus binds them only when this is their first compatible.
 CONTAINERS = frozenset({"simple-bus", "simple-mfd", "simple-pm-bus", "syscon"})
 # Nodes whose device no driver binds by design (seen unbound on the M1 Pro, 2026-09-27;
-# expanded for Linux 7.3 Apple DRAM OPP table /opp-table-dram, consumed via phandle).
+# expanded for Linux 7.3+ Apple DRAM OPP table, early-initcall cluster power gates,
+# DT root L2/L3 cache descriptors, and bootloader ATC debug-port handoff nodes).
 UNBOUND_BY_DESIGN = frozenset({
+    "apple,atc-handoff",
     "apple,cluster-cpufreq",
+    "apple,cluster-pwrgate",
     "arm,armv8-timer",
+    "cache",
     "operating-points-v2-apple-dram",
     "u-boot,sysinfo-smbios",
 })
-# Apple's CPU frequency clusters by SoC: newer device trees name only the SoC's own cluster compatible (the
-# MacBook Neo's t8140) or an older SoC's, without apple,cluster-cpufreq.
-UNBOUND_BY_DESIGN_PATTERN = re.compile(r"apple,t[0-9]{4}-cluster-cpufreq")
+# Apple SoC-specific unbound-by-design nodes: CPU frequency clusters, early-initcall cluster
+# power gates (apple-cluster-pwrgate.c), and phandle-consumed DCP display-power descriptors.
+UNBOUND_BY_DESIGN_PATTERN = re.compile(r"apple,t[0-9]{4}-(cluster-cpufreq|cluster-pwrgate|display-power)")
+# Apple N1 Centauri Alpha (Wi-Fi, 0x1902, PCI function 1): on T6050, apple_centauri_t6050
+# binds function 0 (0x1900/0x1901), explicitly returns -ENODEV for non-zero functions
+# (centauri_pci.c), and owns function 1's BAR0, DMA/IOMMU, PM domain, and MSIs directly
+# (centauri_ipc.c). Non-T6050 N1 Macs bind 0x1902 directly via apple_centauri, so 0x1902 is
+# by-design only when sibling .0 is bound to apple_centauri_t6050.
+CENTAURI_ALPHA = "pci106b,1902"
+CENTAURI_T6050_DRIVER = "apple_centauri_t6050"
+_PCI_FN1 = re.compile(r"^(.*/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2})\.1$")
 # Compatible -> the kernel option whose module drives it but loads only on request (no module alias).
 OPT_IN_DRIVERS = {"apple,sep": "CONFIG_APPLE_SEP"}
 
@@ -119,6 +135,7 @@ class Node:
     driver: str  # bound, unbound or none
     opt_in: bool = False  # its driver is a module the running kernel loads only on request (OPT_IN_DRIVERS)
     deferred: str = ""  # why its device is still waiting for its driver (devices_deferred), if the kernel says
+    by_design: bool = False  # unbound by design via sibling PCI driver ownership
 
     @property
     def type(self) -> str:
@@ -135,7 +152,7 @@ class Node:
 
     @property
     def unbound_by_design(self) -> bool:
-        return bool(UNBOUND_BY_DESIGN.intersection(self.compatibles)) or any(
+        return self.by_design or bool(UNBOUND_BY_DESIGN.intersection(self.compatibles)) or any(
             UNBOUND_BY_DESIGN_PATTERN.fullmatch(compatible) for compatible in self.compatibles)
 
 
@@ -338,6 +355,7 @@ def _nodes(host: Host) -> tuple[list[Node] | None, str, set[str], bool]:
 
     devices = host.run(DEVICES)
     node_of: dict[str, str] = {}
+    driver_of: dict[str, str] = {}
     bound: set[str] = set()
     for line in devices.stdout.splitlines():
         match = _UEVENT.match(line)
@@ -345,12 +363,15 @@ def _nodes(host: Host) -> tuple[list[Node] | None, str, set[str], bool]:
             node_of[match[1]] = match[3].strip()
         elif match:
             bound.add(match[1])
+            driver_of[match[1]] = match[3].strip()
     names = {device.rsplit("/", 1)[-1] for device in bound}
     if not node_of:
         return None, "couldn't read which drivers are bound to the Mac's devices (/sys/devices)", names, False
     claimed: dict[str, bool] = {}
+    devices_of: dict[str, list[str]] = {}
     for device, node in node_of.items():
         claimed[node] = claimed.get(node, False) or device in bound
+        devices_of.setdefault(node, []).append(device)
     reasons, deferrals_read = _deferrals(host)
     deferred_at = {node: reasons[device.rsplit("/", 1)[-1]] for device, node in node_of.items()
                    if device.rsplit("/", 1)[-1] in reasons and device not in bound}
@@ -359,9 +380,29 @@ def _nodes(host: Host) -> tuple[list[Node] | None, str, set[str], bool]:
     for path, compatibles in compatible.items():
         if path == "/" or not compatibles or any(path == s or path.startswith(s + "/") for s in SKIPPED_SUBTREES):
             continue
+        node_status = status.get(path, "okay")
         driver = "none" if path not in claimed else ("bound" if claimed[path] else "unbound")
-        nodes.append(Node(compatibles, status.get(path, "okay"), driver, deferred=deferred_at.get(path, "") if driver == "unbound" else ""))
+        deferred = deferred_at.get(path, "") if driver == "unbound" else ""
+        by_design = False
+        if node_status == "okay" and driver == "unbound" and path not in deferred_at:
+            # Function 0 bound to apple_centauri_t6050 proves fn1 is intentionally unbound
+            # (centauri_pci.c returns -ENODEV for fn != 0), so deferral readability is not needed.
+            if CENTAURI_ALPHA in compatibles and _is_centauri_t6050_alpha(devices_of, driver_of, path):
+                by_design = True
+        nodes.append(Node(compatibles, node_status, driver, deferred=deferred, by_design=by_design))
     return nodes, "", names, deferrals_read
+
+
+def _is_centauri_t6050_alpha(devices_of: dict[str, list[str]], driver_of: dict[str, str], path: str) -> bool:
+    """True when an unbound pci106b,1902 node is owned by apple_centauri_t6050 on PCI function 0."""
+    devices = devices_of.get(path)
+    if not devices:
+        return False
+    for device in devices:
+        match = _PCI_FN1.match(device)
+        if not match or driver_of.get(f"{match[1]}.0") != CENTAURI_T6050_DRIVER:
+            return False
+    return True
 
 
 def _status(values: list[str]) -> str:
