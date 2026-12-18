@@ -176,8 +176,10 @@ def cooled(host,target):
 def fingerprint(run):
     return {key:run[key] for key in ('identity','helper_sha256','driver_libraries')}
 
-def execute(host,block=1,seed=0,repetitions=7):
-    machine=identify(host);scrubber=scrubber_for(host);before=stack(host,scrubber);start=snapshot(host)
+def execute(host,block=1,seed=0,repetitions=7,machine=None,start=None):
+    machine=identify(host) if machine is None else machine
+    scrubber=scrubber_for(host);before=stack(host,scrubber)
+    start=snapshot(host) if start is None else start
     target=min(60000,max(start.get('temperatures_mc',[55000]))+5000)
     controls=[];stable=None;stopped=None;runs={name:[] for name in WORKLOADS}
     for negative in (False,True):
@@ -254,17 +256,32 @@ def cli(args,host:Host):
         try:accepted=host.prompt('Run the GPU-only benchmark? [y/N] ').strip().lower() in ('y','yes')
         except EOFError:accepted=False
         if not accepted:return 1
-    try:document=execute(host,args.benchmark_block,args.benchmark_seed,args.benchmark_repetitions)
+    try:
+        machine=identify(host)
+        start=snapshot(host)
+        ac=start.get('ac')
+        if ac=='offline':
+            host.show('GPU benchmarks require AC power, but AC power is not confirmed. Plug in AC power and run again. Nothing ran.');return 2
+        if ac!='online':
+            host.show('GPU benchmarks require confirmed AC power, but AC status could not be determined. Plug in AC power and run again. Nothing ran.');return 2
+        document=execute(host,args.benchmark_block,args.benchmark_seed,args.benchmark_repetitions,machine=machine,start=start)
     except NotAppleSilicon:host.show('GPU benchmarks require an Apple Silicon Linux machine. Nothing ran.');return 2
     except KeyboardInterrupt:host.show('GPU benchmark interrupted; owned work stopped and nothing uploaded.');return 130
-    if gpu_schema.errors(schema,document):
-        host.show('Benchmark result failed its privacy/schema boundary; nothing was signed, written or uploaded.');return 4
+    problems=gpu_schema.errors(schema,document)
+    if problems:
+        host.show('Benchmark result failed its privacy/schema boundary; nothing was signed, written or uploaded.')
+        for problem in problems[:5]:host.show('  - '+problem)
+        return 4
     signed,why=signing.sign_document(host,document,NAMESPACE)
-    if gpu_schema.errors(schema,signed):
-        host.show('Benchmark result failed its privacy/schema boundary; no document was written or uploaded.');return 4
+    problems=gpu_schema.errors(schema,signed)
+    if problems:
+        host.show('Benchmark result failed its privacy/schema boundary; no document was written or uploaded.')
+        for problem in problems[:5]:host.show('  - '+problem)
+        return 4
     output='omarchy-m-test-gpu-benchmark.json' if args.output=='omarchy-m-test-report.json' else args.output
     host.write_file(output,json.dumps(signed,indent=2,ensure_ascii=False)+'\n',private=True)
     host.show('GPU benchmark saved locally. No upload. '+('Signed with the machine key.' if not why else 'Machine signature unavailable.'))
     for case in document['cases']:
-        host.show(case['workload']['id']+': '+case['status'])
+        detail='' if case['status']=='pass' else f" ({case['reason']})"
+        host.show(case['workload']['id']+': '+case['status']+detail)
     return 0 if document['status']=='pass' else 2
