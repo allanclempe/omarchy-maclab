@@ -92,9 +92,11 @@ def journal(*events: tuple[str, float] | tuple[str, float, str], lines: int = 12
 
 
 BOOT = "0e7c2b9a-4f1d-4a36-8c5e-1b9d7f3a6c20"  # made up
-# logind with no external display (the suspend step) and with an HDMI display it counts (a good clamshell).
-LOGIND_UNDOCKED = 'b false\ns "suspend"\ns "ignore"\n'
-LOGIND_DOCKED = 'b true\ns "suspend"\ns "ignore"\n'
+# logind with no external display (the suspend step), on AC power with external-power ignore (Omarchy 4.6.1+),
+# and with an HDMI display it counts (a good clamshell).
+LOGIND_UNDOCKED = 'b false\ns "suspend"\ns "ignore"\ns "ignore"\nb false\n'
+LOGIND_EXTERNAL_POWER = 'b false\ns "suspend"\ns "ignore"\ns "ignore"\nb true\n'
+LOGIND_DOCKED = 'b true\ns "suspend"\ns "ignore"\ns "ignore"\nb false\n'
 
 # A good suspend: the lid closes 3 s after the prompt, the Mac sleeps (s2idle) 0.7 s later, for 12 s,
 # wakes when the lid opens and Wi-Fi has its address 3 s later.
@@ -225,7 +227,8 @@ class MacState:
     journal: str = WHOLE_JOURNAL
     links: list[str] = field(default_factory=lambda: [BEFORE_SUSPEND, AWAKE_AGAIN, BEFORE_CLAMSHELL])
     monitors: str = "eDP-1=on HDMI-A-1=on "  # Hyprland's, when the clamshell step looks for an external display
-    logind: list[str] = field(default_factory=lambda: [LOGIND_UNDOCKED, LOGIND_DOCKED])  # in turn
+    logind: list[str] = field(default_factory=lambda: [LOGIND_UNDOCKED, LOGIND_UNDOCKED, LOGIND_DOCKED])  # in turn
+    unplug_power: str | None = None  # what UNPLUG_POWER_SCRIPT returns ("unplugged", "timeout", "skipped", "unknown")
     boot_id: str | None = BOOT
     # The Power section: macsmc-battery's status, the SMC's end threshold (it takes 80 or 100), the saved limit
     # (/etc/udev/macsmc-battery.conf's text, None: no file), whether a write sticks, whether asahi-scripts' path
@@ -425,6 +428,10 @@ class LiveMac(RecordedHost):
             return CommandResult(0 if count else 1, f"{count}\n", "")
         if argv[:3] == sleep.lid_watch_argv()[:3]:
             return CommandResult(0, _take(s.lid_watches), "")
+        if argv[:3] == sleep.unplug_power_argv()[:3]:
+            if s.unplug_power is not None:
+                return CommandResult(0, f"{s.unplug_power}\n", "")
+            return CommandResult(0, f"{'skipped' if s.key_pressed and argv[5] != '0' else 'timeout'}\n", "")
         if argv[:3] == ["sh", "-c", sleep.JOURNAL_SCRIPT]:
             return CommandResult(0, s.journal, "")
         if argv == sleep.LINKS:
@@ -442,7 +449,7 @@ class LiveMac(RecordedHost):
         return None
 
     def run_tty(self, argv, env=None):
-        if list(argv[:3]) in (["sh", "-c", sleep.LID_WATCH_SCRIPT], ["sh", "-c", power.UNPLUG_SCRIPT]):
+        if list(argv[:3]) in (["sh", "-c", sleep.LID_WATCH_SCRIPT], ["sh", "-c", sleep.UNPLUG_POWER_SCRIPT], ["sh", "-c", power.UNPLUG_SCRIPT]):
             self.transcript.append(("tty", list(argv), None))  # the watches' countdown, on the terminal
             return self.run(argv)
         result = super().run_tty(argv, env)

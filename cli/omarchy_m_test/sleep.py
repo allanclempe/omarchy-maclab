@@ -22,9 +22,13 @@ Each lid step, while the human closes and opens the lid:
 
 Suspend (sleep.lid-suspend), with no external display: it passes when the
 kernel entered suspend after the lid closed; the evidence says how soon, in
-which mode (s2idle) and for how long. No suspend in the time the lid was
-closed fails, unless an external display was on (the Mac is meant to stay
-awake then) or logind is set not to suspend on the lid: those are skipped.
+which mode (s2idle) and for how long. When logind is set not to sleep on
+external power (HandleLidSwitchExternalPower=ignore/lock, Omarchy's default
+since omarchy-settings 4.6.1) and the Mac is on AC power, the step waits up to
+UNPLUG_POWER_SECONDS for the charger to come out before watching the lid. No
+suspend in the time the lid was closed fails, unless an external display was on
+(the Mac is meant to stay awake then) or logind is set not to suspend on the
+lid (including on external power while still plugged in): those are skipped.
 
 Clamshell (sleep.clamshell, Omarchy's integration), with an external display
 on: it passes when the Mac didn't suspend, the built-in screen was off and
@@ -75,6 +79,7 @@ CHECK_IDS = (LID_SUSPEND, CLAMSHELL, WIFI_AFTER, THUNDERBOLT_AFTER)
 CLOSE_SECONDS = 60   # to close the lid after answering y (15 s was too short to reach for it: M2 Max, 2026-09-27)
 CLOSED_SECONDS = 20  # the lid may stay closed (with the Mac awake) this long before the watch stops
 AFTER_OPEN_SECONDS = 3  # the displays are watched this long after the lid opens
+UNPLUG_POWER_SECONDS = 60  # to unplug the charger when HandleLidSwitchExternalPower ignores lid close
 CLAMSHELL_MIN_CLOSED = 3.0  # a clamshell closed for less says nothing
 RECOVERY_SECONDS = 30
 RECOVERY_POLLS = 40
@@ -169,7 +174,24 @@ done
 echo "tbdevices $n"
 """
 
-LOGIND_PROPERTIES = ("Docked", "HandleLidSwitch", "HandleLidSwitchDocked")
+# Run as `sh -c SCRIPT sh SECONDS TTY LABEL` (TTY the terminal's width, 0 off one):
+# "unplugged", "timeout", "skipped" (a key) or "unknown".
+UNPLUG_POWER_SCRIPT = TICK_FUNCTION + r"""wait=$(($1 * 2)) tty=$2 label=$3 n=0
+while :; do
+  case "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager OnExternalPower 2>/dev/null)" in
+    "b false") done_ticking; echo "unplugged"; exit 0 ;;
+    "b true") ;;
+    *) done_ticking; echo "unknown"; exit 0 ;;
+  esac
+  if [ "$n" -ge "$wait" ]; then done_ticking; echo "timeout"; exit 0; fi
+  if tick "$label: unplug the charger now, $(( (wait - n + 1) / 2 )) s left (any key skips)"; then done_ticking; echo "skipped"; exit 0; fi
+  n=$((n + 1))
+done"""
+
+LOGIND_PROPERTIES = (
+    "Docked", "HandleLidSwitch", "HandleLidSwitchDocked",
+    "HandleLidSwitchExternalPower", "OnExternalPower",
+)
 LOGIND = [
     "busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
     *LOGIND_PROPERTIES,
@@ -184,7 +206,18 @@ SUSPEND_WARNING = (
     f"After it wakes up the run waits up to {RECOVERY_SECONDS} s for Wi-Fi and Thunderbolt to come back. "
     f"If it doesn't carry on after the lid opens, run {COMMAND} again: it resumes here."
 )
+SUSPEND_UNPLUG_WARNING = (
+    "Sleep: unplug any external display first, and keep the lid open while you unplug the charger "
+    "(logind is set not to sleep on external power: HandleLidSwitchExternalPower={handle}). "
+    f"When you answer y, the run waits up to {UNPLUG_POWER_SECONDS} s for the charger to come out, "
+    f"then waits up to {CLOSE_SECONDS} s for you to close the lid, count to ten, and open it again. "
+    f"After it wakes up the run waits up to {RECOVERY_SECONDS} s for Wi-Fi and Thunderbolt to come back. "
+    f"If it doesn't carry on after the lid opens, run {COMMAND} again: it resumes here."
+)
 SUSPEND_QUESTION = "Close the lid to put the Mac to sleep now?"
+SUSPEND_UNPLUG_QUESTION = "Unplug the charger and close the lid to put the Mac to sleep now?"
+ON_BATTERY = "On battery. Keep the charger out until the Mac has woken up, and close the lid now."
+PLUG_BACK = "You can plug the charger back in."
 CLAMSHELL_CONNECT = (
     "Clamshell: connect an external display (USB-C or HDMI) and wait until the desktop shows on it. Is it showing?"
 )
@@ -218,6 +251,7 @@ class Lid:
     monitors: list[tuple[float, dict[str, bool]]] = field(default_factory=list)
     angles: list[float] = field(default_factory=list)  # the lid-angle sensor's raw readings, as they changed
     end: str = ""  # "end", "timeout", "nolid" or "skipped" (a key while waiting for the lid)
+    ended: float | None = None
 
     def first_displays(self) -> dict[str, bool] | None:
         """The monitors when the watch started."""
@@ -264,6 +298,7 @@ def parse_lid(stdout: str) -> Lid:
             lid.angles.append(float(tail))
         elif word in ("end", "timeout", "nolid", "skipped"):
             lid.end = word
+            lid.ended = t
     return lid
 
 
@@ -365,6 +400,29 @@ def lid_watch_argv(close: int = CLOSE_SECONDS, closed: int = CLOSED_SECONDS, aft
     return ["sh", "-c", LID_WATCH_SCRIPT, "sh", str(close), str(closed), str(after), str(tty), label]
 
 
+def unplug_power_argv(seconds: int = UNPLUG_POWER_SECONDS, tty: int = 0, label: str = "") -> list[str]:
+    return ["sh", "-c", UNPLUG_POWER_SCRIPT, "sh", str(seconds), str(tty), label]
+
+
+def _wait_for_unplug_power(ctx: Context) -> str:
+    terminal = ctx.host.terminal()
+    if terminal is not None:
+        pad = getattr(_ui(ctx), "pad", "")
+        out = ctx.host.run_tty(unplug_power_argv(tty=terminal.width, label=pad + "Sleep")).stdout
+    else:
+        out = ctx.host.run(unplug_power_argv()).stdout
+    return out.strip().rpartition("\n")[-1].strip()
+
+
+def _external_power_blocks_lid(logind: dict[str, str]) -> bool:
+    return (
+        logind.get("Docked") != "true"
+        and logind.get("OnExternalPower") == "true"
+        and logind.get("HandleLidSwitchExternalPower") in ("ignore", "lock")
+        and logind.get("HandleLidSwitch") not in ("ignore", "lock")
+    )
+
+
 def watch_lid(ctx: Context, label: str, closed: int = CLOSED_SECONDS) -> Lid:
     """The lid watch: on the terminal when there is one (a countdown, and any key skips), else in the background."""
     ui = _ui(ctx)
@@ -441,17 +499,51 @@ def _ui(ctx: Context) -> Ui:
 
 def _suspend(ctx: Context, progress: dict, results: dict) -> None:
     ui = _ui(ctx)
-    ui.text(SUSPEND_WARNING)
-    if not ui.confirm(SUSPEND_QUESTION):
-        results[LID_SUSPEND] = _result(LID_SUSPEND, "skip", ["skipped: you chose not to close the lid"])
-        return
-    step = _begin(ctx, progress, "suspend", {"logind": _logind(ctx)})
+    logind = _logind(ctx)
+    needs_unplug = _external_power_blocks_lid(logind)
+    if needs_unplug:
+        handle = logind["HandleLidSwitchExternalPower"]
+        ui.text(SUSPEND_UNPLUG_WARNING.format(handle=handle))
+        if not ui.confirm(SUSPEND_UNPLUG_QUESTION):
+            results[LID_SUSPEND] = _result(LID_SUSPEND, "skip", ["skipped: you chose not to close the lid"])
+            return
+    else:
+        ui.text(SUSPEND_WARNING)
+        if not ui.confirm(SUSPEND_QUESTION):
+            results[LID_SUSPEND] = _result(LID_SUSPEND, "skip", ["skipped: you chose not to close the lid"])
+            return
+    logind = _logind(ctx)
+    unplugged = False
+    if _external_power_blocks_lid(logind):
+        handle = logind["HandleLidSwitchExternalPower"]
+        if not needs_unplug:
+            ui.text(
+                f"On external power (HandleLidSwitchExternalPower={handle}): "
+                f"unplug the charger (waiting up to {UNPLUG_POWER_SECONDS} s) before closing the lid."
+            )
+        outcome = _wait_for_unplug_power(ctx)
+        if outcome != "unplugged":
+            line = _logind_line(logind)
+            if outcome == "skipped":
+                why = f"skipped: logind is set not to sleep on external power (HandleLidSwitchExternalPower={handle}) and you chose not to unplug the charger"
+            elif outcome == "timeout":
+                why = f"skipped: logind is set not to sleep on external power (HandleLidSwitchExternalPower={handle}) and the charger stayed plugged in for {UNPLUG_POWER_SECONDS} s"
+            else:
+                why = f"skipped: logind is set not to sleep on external power (HandleLidSwitchExternalPower={handle}) and OnExternalPower couldn't be confirmed"
+            results[LID_SUSPEND] = _result(LID_SUSPEND, "skip", [*([line] if line else []), why])
+            return
+        ui.text(ON_BATTERY)
+        logind = {**logind, "OnExternalPower": "false"}
+        unplugged = True
+    step = _begin(ctx, progress, "suspend", {"logind": logind})
     lid = watch_lid(ctx, "Sleep")
     _note_angle(ctx, lid)
     journal = read_journal(ctx, step.since)
     results[LID_SUSPEND] = judge_suspend(lid, journal, step.before.get("logind", {}))
     _after_resume(ctx, results, step, _resumed(lid, journal))
     _finish(ctx, progress)
+    if unplugged:
+        ui.text(PLUG_BACK)
 
 
 def _clamshell(ctx: Context, progress: dict, results: dict) -> None:
@@ -615,9 +707,16 @@ def judge_suspend(lid: Lid, journal: Journal | None, logind: dict[str, str], sto
     handle = logind.get("HandleLidSwitch")
     if handle in ("ignore", "lock"):
         return _result(LID_SUSPEND, "skip", [*evidence, f"skipped: logind is set not to sleep on the lid (HandleLidSwitch={handle})"])
-    end = lid.opened if lid.opened is not None else (lid.monitors[-1][0] if lid.monitors else lid.closed)
-    closed_for = max((end or 0) - (lid.closed or 0), 0)
     line = _logind_line(logind)
+    if _external_power_blocks_lid(logind):
+        ext_handle = logind["HandleLidSwitchExternalPower"]
+        return _result(LID_SUSPEND, "skip", [
+            *evidence, *([line] if line else []),
+            f"skipped: the Mac is on external power and logind is set not to sleep on the lid then "
+            f"(HandleLidSwitchExternalPower={ext_handle}); unplug the charger for this check",
+        ])
+    end = lid.opened if lid.opened is not None else (lid.ended if lid.ended is not None else (lid.monitors[-1][0] if lid.monitors else lid.closed))
+    closed_for = max((end or 0) - (lid.closed or 0), 0)
     return _result(LID_SUSPEND, "fail", [*evidence, *([line] if line else []), f"lid closed: the Mac didn't go to sleep in the {closed_for:.1f} s it was closed"])
 
 
@@ -654,7 +753,7 @@ def judge_clamshell(lid: Lid, journal: Journal | None, before: dict[str, bool], 
         return _result(CLAMSHELL, "fail", evidence)
     if stopped:
         return _result(CLAMSHELL, "skip", [*evidence, "skipped: the run stopped before the displays could be seen with the lid closed"])
-    end = lid.opened if lid.opened is not None else (lid.monitors[-1][0] if lid.monitors else lid.closed)
+    end = lid.opened if lid.opened is not None else (lid.ended if lid.ended is not None else (lid.monitors[-1][0] if lid.monitors else lid.closed))
     closed_for = max((end or 0) - (lid.closed or 0), 0)
     if closed_for < CLAMSHELL_MIN_CLOSED:
         return _result(CLAMSHELL, "skip", [*evidence, f"skipped: the lid was open again after {closed_for:.1f} s; keep it closed for about ten seconds"])
@@ -672,6 +771,12 @@ def judge_clamshell(lid: Lid, journal: Journal | None, before: dict[str, bool], 
         evidence.append(f"after the lid opened: {describe(after_view or {})}")
         if not any(on for name, on in (after_view or {}).items() if built_in(name)):
             problems.append(f"the built-in screen didn't come back within {AFTER_OPEN_SECONDS} s of the lid opening")
+    elif not problems:
+        return _result(CLAMSHELL, "skip", [
+            *evidence,
+            f"skipped: the lid was still closed when the watch stopped after {closed_for:.0f} s, "
+            "so the built-in screen coming back wasn't seen; open it after about ten seconds",
+        ])
     return _result(CLAMSHELL, "fail" if problems else "pass", [*evidence, *problems])
 
 
