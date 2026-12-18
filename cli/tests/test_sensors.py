@@ -79,6 +79,41 @@ class CollectTest(unittest.TestCase):
     def test_no_iio_at_all_is_empty(self):
         self.assertEqual(hwread.collect(FakeSysfs({}, {}), "sensors"), {"observed": True, "iio": [], "aop_node": False})
 
+    def test_aop_node_is_found_under_addressed_soc_bus(self):
+        mac = FakeSysfs(
+            {},
+            {
+                "/sys/firmware/devicetree/base": ["soc", "soc@200000000"],
+                "/sys/firmware/devicetree/base/soc": ["isp@580000000"],
+                "/sys/firmware/devicetree/base/soc@200000000": ["aop@290c00000"],
+            },
+        )
+        found = hwread.collect(mac, "sensors")
+
+        self.assertTrue(found["aop_node"])
+
+    def test_devmotion6_quaternion_is_noted_without_reading_raw(self):
+        class NoReadQuaternionSysfs(FakeSysfs):
+            def read_file(self, path: str) -> bytes:
+                if path.endswith("in_rot_quaternion_raw"):
+                    raise AssertionError("in_rot_quaternion_raw must not be read during snapshot")
+                return super().read_file(path)
+
+        base = "/sys/bus/iio/devices/iio:device3"
+        mac = NoReadQuaternionSysfs(
+            {f"{base}/name": "aop-sensors-devmotion6\n"},
+            {
+                "/sys/bus/iio/devices": ["iio:device3"],
+                base: ["in_rot_quaternion_raw", "in_rot_quaternion_scale", "name", "sampling_frequency"],
+                "/sys/firmware/devicetree/base": ["soc@200000000"],
+                "/sys/firmware/devicetree/base/soc@200000000": ["aop@290c00000"],
+            },
+        )
+        found = hwread.collect(mac, "sensors")
+
+        self.assertEqual(found["iio"], [{"name": "aop-sensors-devmotion6", "quaternion": True}])
+        self.assertTrue(found["aop_node"])
+
 
 class MotionTest(unittest.TestCase):
     def test_gravity_and_stillness_pass(self):
@@ -136,6 +171,35 @@ class MotionTest(unittest.TestCase):
         found = check(with_board(snapshot({**GOOD, "iio": []}), "j274"), sensors.MOTION)
 
         self.assertEqual((found["status"], found["evidence"]), ("skip", ["a desktop Mac has no motion sensors"]))
+
+    def test_quaternion_only_devmotion6_still_fails_and_explains_why(self):
+        devmotion = {"name": "aop-sensors-devmotion6", "quaternion": True}
+        found = check(snapshot({**GOOD, "iio": [LAS, ALS, devmotion]}), sensors.MOTION)
+
+        self.assertEqual(found["status"], "fail")
+        self.assertIn("no accelerometer", found["evidence"][0])
+        self.assertIn("aop-sensors-devmotion6 exposes only an orientation quaternion", found["evidence"][1])
+
+    def test_historical_devmotion6_without_quaternion_flag_also_explains_why(self):
+        devmotion = {"name": "aop-sensors-devmotion6"}
+        found = check(snapshot({**GOOD, "iio": [LAS, ALS, devmotion]}), sensors.MOTION)
+
+        self.assertEqual(found["status"], "fail")
+        self.assertIn("aop-sensors-devmotion6 is registered but exposes no accelerometer or gyroscope channels", found["evidence"][1])
+
+    def test_desktop_mac_with_devmotion6_still_skips(self):
+        devmotion = {"name": "aop-sensors-devmotion6", "quaternion": True}
+        found = check(with_board(snapshot({**GOOD, "iio": [devmotion]}), "j274"), sensors.MOTION)
+
+        self.assertEqual((found["status"], found["evidence"]), ("skip", ["a desktop Mac has no motion sensors"]))
+
+    def test_m5_accel_and_gyro_pass_alongside_devmotion6(self):
+        devmotion = {"name": "aop-sensors-devmotion6", "quaternion": True}
+        found = check(snapshot({**GOOD, "iio": [LAS, ALS, devmotion, ACCEL, GYRO]}), sensors.MOTION)
+
+        self.assertEqual(found["status"], "pass")
+        self.assertIn("magnitude 9.79", found["evidence"][0])
+        self.assertIn("gyroscope aop-sensors-gyro", found["evidence"][1])
 
 
 class LidAngleTest(unittest.TestCase):

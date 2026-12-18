@@ -63,10 +63,28 @@ def _axes(values: dict) -> str:
     return ", ".join(f"{axis} {value}" for axis, value in sorted(values.items()))
 
 
+def _orientation_only(found: dict) -> tuple[list[str], list[str]]:
+    other = [d for d in found["iio"] if "accel" not in d and "gyro" not in d]
+    quaternion = list(dict.fromkeys(d["name"] for d in other if d.get("quaternion")))
+    named = list(dict.fromkeys(
+        d["name"] for d in other
+        if not d.get("quaternion") and d.get("name") == "aop-sensors-devmotion6"
+    ))
+    return quaternion, named
+
+
 def _motion(found: dict, has_lid: bool | None) -> dict:
     accelerometers = _devices(found, "accel")
     if not accelerometers:
-        return _unexpected(MOTION, _why_absent(found, "accelerometer"), has_lid, "a desktop Mac has no motion sensors")
+        result = _unexpected(MOTION, _why_absent(found, "accelerometer"), has_lid, "a desktop Mac has no motion sensors")
+        if has_lid is not False:
+            quaternion, named = _orientation_only(found)
+            if quaternion:
+                verb = "exposes" if len(quaternion) == 1 else "expose"
+                result["evidence"].append(f"{', '.join(quaternion)} {verb} only an orientation quaternion, no accelerometer or gyroscope channels")
+            if named:
+                result["evidence"].append(f"{named[0]} is registered but exposes no accelerometer or gyroscope channels")
+        return result
     device = accelerometers[0]
     evidence = []
     if not device["accel"]:
