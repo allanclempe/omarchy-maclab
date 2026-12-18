@@ -16,7 +16,8 @@ reproduces a first join the way a boot does, by reloading the driver
 
   - only with a rejoin path (changes.wifi_link): never over SSH (so never
     over an SSH session on this Wi-Fi) and only at a local seat, Wi-Fi
-    associated on brcmfmac with an address, on a NetworkManager connection
+    associated on a supported Mac driver (brcmfmac or warm-reset-capable
+    apple_centauri_t6050) with an address, on a NetworkManager connection
     that connects automatically, which NetworkManager then rejoins by itself;
   - only on a 5 GHz (or 6 GHz) network: on 2.4 GHz it's skipped;
   - only after the human agrees (Wi-Fi drops for up to a minute) and sudo
@@ -78,6 +79,10 @@ RELOAD_WARNING = (
     "The first-join check reloads the Wi-Fi driver, as a boot does, and times how the Mac joins this network again: "
     f"Wi-Fi drops now and is watched for {WATCH_SECONDS} s; it should come back by itself, and if it doesn't, "
     "the connection is brought back up afterwards (up to about two minutes without Wi-Fi in all)."
+)
+RELOAD_WARNING_CENTAURI = (
+    RELOAD_WARNING
+    + " On Apple N1 Macs this also warm-resets the shared radio, so Bluetooth drops during the check and is loaded again when the check ends."
 )
 RELOAD_QUESTION = "Reload the Wi-Fi driver now?"
 PAIRING_QUESTION = (
@@ -152,14 +157,14 @@ def first_join(ctx: Context) -> dict:
         return _automatic(FIRST_JOIN, "skip", [*evidence, "skipped: the check needs a 5 GHz network; join one and run it again"])
 
     ui = ctx.ui or Ui(ctx.host)
-    ui.text(RELOAD_WARNING)
+    ui.text(RELOAD_WARNING_CENTAURI if link.driver == changes.CENTAURI_T6050_DRIVER else RELOAD_WARNING)
     if not ui.confirm(RELOAD_QUESTION):
         return _automatic(FIRST_JOIN, "skip", [*evidence, "skipped: you chose not to reload the Wi-Fi driver"])
 
     why, broke = changes.reload_wifi_driver(ctx, link)
     if why:
         return _automatic(FIRST_JOIN, "fail" if broke else "skip", [*evidence, why if broke else f"skipped: {why}"])
-    evidence.append(f"reloaded the Wi-Fi driver ({changes.WIFI_DRIVER}); watched the rejoin for {WATCH_SECONDS} s")
+    evidence.append(f"reloaded the Wi-Fi driver ({link.driver}); watched the rejoin for {WATCH_SECONDS} s")
     watched = parse_watch(ctx.host.run(watch_argv(link)).stdout)
     return _automatic(FIRST_JOIN, *_judge(watched, evidence))
 
