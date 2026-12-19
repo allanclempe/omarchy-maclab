@@ -25,7 +25,7 @@ NATIVE_DRIVER_IDS = (26, 35)  # VK_DRIVER_ID_MESA_HONEYKRISP, VK_DRIVER_ID_AUROR
 ROOT = Path(__file__).resolve().parent
 LIMIT = 262144
 NAME = re.compile(r"Apple (?:M[0-9]+(?: Pro| Max| Ultra)?|A[0-9]+(?: Pro)?) \([A-Z][A-Z0-9]+ [A-Z][0-9]+\)\Z")
-FAULTS = {"gpu-fault": r"(?:asahi|agx).*(?:fault|timed? ?out|reset|hang)",
+FAULTS = {"gpu-fault": r"(?:asahi|aurora|agx).*\b(?:fault|timed? ?out|reset|hang)\b",
           "kernel-fault": r"BUG:|Oops:|Kernel panic|soft lockup|RCU.*stall",
           "memory-oom": r"Out of memory:|oom-kill:", "dart-fault": r"(?:DART|apple-dart).*fault"}
 
@@ -107,7 +107,7 @@ def mappings(pid):
         path=line.split()[-1]
         if not path.startswith('/'):continue
         name=Path(path).name
-        role='implementation' if re.fullmatch(r'libvulkan_(?:asahi|honeykrisp|borealis)\.so(?:\.[0-9]+)*',name) else 'loader' if re.fullmatch(r'libvulkan\.so(?:\.[0-9]+)*',name) else None
+        role='implementation' if re.fullmatch(r'libvulkan_(?:asahi|honeykrisp|borealis|aurora)\.so(?:\.[0-9]+)*',name) else 'loader' if re.fullmatch(r'libvulkan\.so(?:\.[0-9]+)*',name) else None
         if role is None:continue
         canonical=Path(path).resolve()
         system=any(str(canonical).startswith(base) for base in ('/usr/lib/','/usr/lib64/'))

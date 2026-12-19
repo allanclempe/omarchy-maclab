@@ -11,7 +11,6 @@ from unittest import mock
 import tempfile
 import subprocess
 import importlib.util
-from unittest import mock
 from omarchy_m_test import signing
 from omarchy_m_test.host import RealHost
 
@@ -511,5 +510,60 @@ class LauncherGuards(unittest.TestCase):
                 res = run_with_driver_id(bad_id)
                 self.assertEqual(res['status'], 'fail', bad_id)
                 self.assertEqual(res['reason'], 'probe-protocol-or-correctness', bad_id)
+
+    def test_mappings_recognizes_aurora_and_legacy_vulkan_providers(self):
+        op = self.operation
+        maps_text = '\n'.join([
+            '1000-2000 r-xp 0000 00:00 1 /usr/lib/libvulkan.so.1.4.363',
+            '2000-3000 r-xp 0000 00:00 2 /usr/lib/libvulkan_aurora.so',
+            '3000-4000 r-xp 0000 00:00 3 /usr/lib/libvulkan_lvp.so',
+            '4000-5000 r-xp 0000 00:00 4 /tmp/libvulkan_aurora.so',
+        ]) + '\n'
+        hashes = {
+            '/usr/lib/libvulkan.so.1.4.363': 'a' * 64,
+            '/usr/lib/libvulkan_aurora.so': 'b' * 64,
+            '/tmp/libvulkan_aurora.so': 'c' * 64,
+        }
+        orig_read_text = Path.read_text
+        def fake_read_text(self, *args, **kwargs):
+            if str(self) == '/proc/4242/maps':
+                return maps_text
+            return orig_read_text(self, *args, **kwargs)
+        with mock.patch.object(Path, 'read_text', fake_read_text), \
+             mock.patch.object(Path, 'resolve', lambda self: self), \
+             mock.patch.object(op, 'digest', side_effect=lambda p: hashes[str(p)]):
+            got = op.mappings(4242)
+        self.assertEqual(got, [
+            {'role': 'implementation', 'sha256': 'b' * 64, 'system_provider': True},
+            {'role': 'implementation', 'sha256': 'c' * 64, 'system_provider': False},
+            {'role': 'loader', 'sha256': 'a' * 64, 'system_provider': True},
+        ])
+        for legacy in ('libvulkan_asahi.so', 'libvulkan_honeykrisp.so', 'libvulkan_borealis.so', 'libvulkan_aurora.so.1'):
+            single = f'1000-2000 r-xp 0000 00:00 1 /usr/lib/{legacy}\n'
+            with mock.patch.object(Path, 'read_text', lambda self, *a, s=single, **kw: s), \
+                 mock.patch.object(Path, 'resolve', lambda self: self), \
+                 mock.patch.object(op, 'digest', return_value='d' * 64):
+                self.assertEqual(
+                    op.mappings(4242),
+                    [{'role': 'implementation', 'sha256': 'd' * 64, 'system_provider': True}],
+                    legacy,
+                )
+
+    def test_fault_counts_matches_aurora_gpu_faults_and_ignores_benign_default(self):
+        op = self.operation
+        journal = '\n'.join([
+            'aurora: using default configuration',
+            'aurora: power state changed',
+            'aurora: command timeout',
+            'aurora: GPU fault at 0x1000',
+            'asahi: timed out waiting for firmware',
+            'agx: reset requested',
+        ]).encode()
+        done = subprocess.CompletedProcess(['journalctl'], 0, stdout=journal, stderr=b'')
+        with mock.patch.object(op.subprocess, 'run', return_value=done):
+            res = op.fault_counts()
+        self.assertTrue(res['available'])
+        self.assertEqual(res['counts']['gpu-fault'], 4)
+        self.assertEqual(res['counts']['kernel-fault'], 0)
 
 if __name__=='__main__':unittest.main()
